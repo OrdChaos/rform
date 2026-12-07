@@ -307,3 +307,13 @@ when the push is on the default branch.
 
 No extra repository secret is needed. The `packages: write` permission on the
 workflow job is what allows `GITHUB_TOKEN` to push to GHCR.
+
+## Configuration and secrets
+
+`docker-compose.yml` contains normal configuration and references values with
+`${...}`. Actual secrets stay in `.env` (mode `0600`) or a secret manager;
+Compose reads that file automatically for interpolation. Do not commit `.env`.
+
+The app receives only the variables listed in the compose `environment:` block.
+In particular, `POSTGRES_PASSWORD` is used by Compose and PostgreSQL but is not
+injected into the rform container; the app gets a fully formed `DATABASE_URL`.
