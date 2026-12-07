@@ -41,7 +41,7 @@
           <td><input name="field_{{ loop.index0 }}_label" value="{{ field.label }}"></td>
           <td>
             <select name="field_{{ loop.index0 }}_type">
-              {% for kind in ["text", "textarea", "email", "url", "select"] %}
+              {% for kind in ["text", "textarea", "email", "url", "select", "checkbox"] %}
                 <option value="{{ kind }}" {% if field.kind == kind %}selected{% endif %}>{{ kind }}</option>
               {% endfor %}
             </select>
@@ -94,6 +94,7 @@
         <option value="email">email</option>
         <option value="url">url</option>
         <option value="select">select</option>
+        <option value="checkbox">checkbox</option>
       </select>
     </td>
     <td style="text-align:center"><input style="width:auto" type="checkbox" name="field___INDEX___required" value="1"></td>

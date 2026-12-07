@@ -70,7 +70,7 @@ pub fn parse_schema(value: &Value) -> Result<FormSchema, String> {
         }
         if !matches!(
             field.kind.as_str(),
-            "text" | "textarea" | "email" | "select" | "url"
+            "text" | "textarea" | "email" | "select" | "url" | "checkbox"
         ) {
             return Err(format!("字段 {} 的类型不支持", field.name));
         }
@@ -81,6 +81,22 @@ pub fn parse_schema(value: &Value) -> Result<FormSchema, String> {
 pub fn validate_payload(schema: &FormSchema, payload: &Map<String, Value>) -> Result<(), String> {
     for field in &schema.fields {
         let raw = payload.get(&field.name);
+
+        if field.kind == "checkbox" {
+            let checked = match raw {
+                Some(Value::Bool(value)) => *value,
+                Some(Value::String(value)) => matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true" | "yes" | "agree"
+                ),
+                _ => false,
+            };
+            if field.required && !checked {
+                return Err(format!("{} 必须勾选", field.label_or_name()));
+            }
+            continue;
+        }
+
         let text = raw.and_then(Value::as_str).unwrap_or("").trim();
 
         if field.required && text.is_empty() {

@@ -165,6 +165,7 @@ textarea
 email
 url
 select
+checkbox
 ```
 
 ## Cap

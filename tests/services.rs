@@ -104,3 +104,24 @@ fn urlencoded_map_is_plain_strings() {
     assert_eq!(values.get("a").map(String::as_str), Some("1"));
     assert_eq!(values.get("b").map(String::as_str), Some("two"));
 }
+
+#[test]
+fn checkbox_requires_explicit_consent() {
+    let value = json!({
+        "fields": [
+            {"name": "consent", "label": "同意声明", "type": "checkbox", "required": true}
+        ]
+    });
+    let schema = parse_schema(&value).expect("schema");
+
+    let missing = validate_payload(&schema, &Map::new()).unwrap_err();
+    assert!(missing.contains("必须勾选"));
+
+    let mut checked = Map::new();
+    checked.insert("consent".to_string(), Value::Bool(true));
+    validate_payload(&schema, &checked).expect("checked");
+
+    let mut checked_form = Map::new();
+    checked_form.insert("consent".to_string(), Value::String("on".to_string()));
+    validate_payload(&schema, &checked_form).expect("html checkbox");
+}
