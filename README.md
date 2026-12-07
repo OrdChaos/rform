@@ -63,7 +63,7 @@ cp .env.example .env
 cargo run -- start
 ```
 
-Open:
+Open (the root redirects to `/admin`):
 
 ```text
 http://127.0.0.1:5150/admin

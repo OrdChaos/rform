@@ -8,6 +8,8 @@ COOKIE="$(mktemp)"
 trap 'rm -f "$COOKIE"' EXIT
 
 curl -fsS "$BASE/_health" >/dev/null
+code=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/")
+test "$code" = "303"
 curl -fsS "$BASE/admin/login" >/dev/null
 curl -fsS -D /tmp/rform-smoke-login.headers -c "$COOKIE" -b "$COOKIE" -X POST "$BASE/admin/login" \
   --data-urlencode "email=$EMAIL" --data-urlencode "password=$PASSWORD" >/dev/null

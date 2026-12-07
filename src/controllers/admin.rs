@@ -272,6 +272,7 @@ fn form_context(
 
 pub fn routes() -> Routes {
     Routes::new()
+        .get("/", root_home)
         .get("/admin", admin_home)
         .get("/admin/login", login_form)
         .post("/admin/login", login_submit)
@@ -298,6 +299,10 @@ async fn admin_js() -> Response {
         include_str!("../../assets/static/admin.js"),
     )
         .into_response()
+}
+
+async fn root_home() -> Result<Response> {
+    format::redirect("/admin")
 }
 
 async fn admin_home(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
