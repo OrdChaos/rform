@@ -1,0 +1,22 @@
+[package]
+name = "migration"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "migration"
+path = "src/lib.rs"
+
+[dependencies]
+loco-rs = { version = "1.4.0", default-features = false, features = [
+  "with-db",
+  "db-sqlite",
+  "db-postgres",
+] }
+sea-orm-migration = { version = "2.0", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlx-sqlite",
+  "sqlx-postgres",
+] }
+async-trait = "0.1"

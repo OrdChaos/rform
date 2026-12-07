@@ -1,0 +1,251 @@
+use sea_orm_migration::prelude::*;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[derive(DeriveIden)]
+enum Admins {
+    Table,
+    Id,
+    Email,
+    PasswordHash,
+    CreatedAt,
+}
+
+#[derive(DeriveIden)]
+enum Sessions {
+    Table,
+    Id,
+    AdminId,
+    TokenHash,
+    Csrf,
+    ExpiresAt,
+    CreatedAt,
+}
+
+#[derive(DeriveIden)]
+enum Forms {
+    Table,
+    Id,
+    Slug,
+    Name,
+    Description,
+    Schema,
+    Settings,
+    IsActive,
+    CreatedBy,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum Submissions {
+    Table,
+    Id,
+    FormId,
+    Payload,
+    Ip,
+    UserAgent,
+    Status,
+    Notes,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Admins::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(Admins::Id)
+                            .string_len(36)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(Admins::Email).string_len(320).not_null())
+                    .col(ColumnDef::new(Admins::PasswordHash).text().not_null())
+                    .col(
+                        ColumnDef::new(Admins::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_admins_email")
+                    .table(Admins::Table)
+                    .col(Admins::Email)
+                    .unique()
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(Sessions::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(Sessions::Id)
+                            .string_len(36)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(Sessions::AdminId).string_len(36).not_null())
+                    .col(
+                        ColumnDef::new(Sessions::TokenHash)
+                            .string_len(64)
+                            .not_null(),
+                    )
+                    .col(ColumnDef::new(Sessions::Csrf).string_len(64).not_null())
+                    .col(
+                        ColumnDef::new(Sessions::ExpiresAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(Sessions::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_sessions_token_hash")
+                    .table(Sessions::Table)
+                    .col(Sessions::TokenHash)
+                    .unique()
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(Forms::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(Forms::Id)
+                            .string_len(36)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(Forms::Slug).string_len(64).not_null())
+                    .col(ColumnDef::new(Forms::Name).string_len(200).not_null())
+                    .col(ColumnDef::new(Forms::Description).text().null())
+                    .col(ColumnDef::new(Forms::Schema).json().not_null())
+                    .col(ColumnDef::new(Forms::Settings).json().not_null())
+                    .col(
+                        ColumnDef::new(Forms::IsActive)
+                            .boolean()
+                            .not_null()
+                            .default(true),
+                    )
+                    .col(ColumnDef::new(Forms::CreatedBy).string_len(36).not_null())
+                    .col(
+                        ColumnDef::new(Forms::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(Forms::UpdatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_forms_slug")
+                    .table(Forms::Table)
+                    .col(Forms::Slug)
+                    .unique()
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(Submissions::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(Submissions::Id)
+                            .string_len(36)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(Submissions::FormId)
+                            .string_len(36)
+                            .not_null(),
+                    )
+                    .col(ColumnDef::new(Submissions::Payload).json().not_null())
+                    .col(ColumnDef::new(Submissions::Ip).string_len(64).null())
+                    .col(ColumnDef::new(Submissions::UserAgent).text().null())
+                    .col(
+                        ColumnDef::new(Submissions::Status)
+                            .string_len(32)
+                            .not_null()
+                            .default("new"),
+                    )
+                    .col(ColumnDef::new(Submissions::Notes).text().null())
+                    .col(
+                        ColumnDef::new(Submissions::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(Submissions::UpdatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_submissions_form_created")
+                    .table(Submissions::Table)
+                    .col(Submissions::FormId)
+                    .col(Submissions::CreatedAt)
+                    .to_owned(),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Submissions::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Forms::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Sessions::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Admins::Table).to_owned())
+            .await?;
+        Ok(())
+    }
+}

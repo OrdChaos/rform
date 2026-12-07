@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{% if is_new %}新建表单{% else %}编辑表单{% endif %}</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<div class="card">
+<form method="post" action="{% if is_new %}/admin/forms{% else %}/admin/forms/{{ form_id }}{% endif %}">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <div class="row">
+    <div>
+      <label for="name">名称</label>
+      <input id="name" name="name" value="{{ form_name }}" required>
+    </div>
+    <div>
+      <label for="slug">Slug</label>
+      <input id="slug" name="slug" value="{{ slug }}" placeholder="feedback" required>
+    </div>
+  </div>
+  <label for="description">描述</label>
+  <input id="description" name="description" value="{{ description }}">
+  <label for="schema_json">字段 Schema（JSON）</label>
+  <textarea id="schema_json" name="schema_json" spellcheck="false">{{ schema_json }}</textarea>
+  <p class="muted">支持字段类型：text、textarea、email、url、select；select 需要 options 数组。</p>
+  <div class="row">
+    <div>
+      <label for="notify_emails">通知邮箱</label>
+      <input id="notify_emails" name="notify_emails" value="{{ notify_emails }}" placeholder="a@example.com, b@example.com">
+    </div>
+    <div>
+      <label for="honeypot">Honeypot 字段名</label>
+      <input id="honeypot" name="honeypot" value="{{ honeypot }}" placeholder="_gotcha">
+    </div>
+  </div>
+  <label style="display:flex;align-items:center;gap:.5rem;margin-top:1rem">
+    <input style="width:auto" type="checkbox" name="cap_enabled" value="1" {% if cap_enabled %}checked{% endif %}>
+    启用 Cap 验证码
+  </label>
+  <label style="display:flex;align-items:center;gap:.5rem">
+    <input style="width:auto" type="checkbox" name="is_active" value="1" {% if is_active %}checked{% endif %}>
+    启用公开提交
+  </label>
+  <div class="actions">
+    <button type="submit">保存</button>
+    <a class="button secondary" href="/admin/forms">取消</a>
+  </div>
+</form>
+</div>
+{% endblock %}

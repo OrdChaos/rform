@@ -1,0 +1,25 @@
+logger:
+  enable: false
+  level: error
+
+server:
+  port: 0
+  binding: 127.0.0.1
+  host: http://localhost
+  middlewares:
+    remote_ip:
+      enable: true
+
+workers:
+  mode: BackgroundAsync
+
+database:
+  uri: sqlite://rform_test.sqlite?mode=rwc
+  enable_logging: false
+  connect_timeout: <%= get_env(name="DB_CONNECT_TIMEOUT", default="500") %>
+  idle_timeout: <%= get_env(name="DB_IDLE_TIMEOUT", default="500") %>
+  auto_migrate: true
+  dangerously_truncate: true
+  dangerously_recreate: true
+  min_connections: 1
+  max_connections: 1

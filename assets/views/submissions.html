@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block content %}
+<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem">
+  <div>
+    <h1 style="margin:0">{{ form.name }}</h1>
+    <p class="muted"><code>{{ form.slug }}</code> · <a href="/admin/forms/{{ form.id }}">编辑表单</a></p>
+  </div>
+</div>
+<div class="card">
+{% if submissions | length == 0 %}
+  <p class="muted">还没有提交记录。</p>
+{% else %}
+  <table>
+    <thead><tr><th>时间</th><th>状态</th><th>IP</th><th></th></tr></thead>
+    <tbody>
+    {% for item in submissions %}
+      <tr>
+        <td class="muted">{{ item.created_at }}</td>
+        <td><span class="pill">{{ item.status }}</span></td>
+        <td class="muted">{{ item.ip }}</td>
+        <td><a href="/admin/submissions/{{ item.id }}">查看</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+{% endif %}
+</div>
+{% endblock %}

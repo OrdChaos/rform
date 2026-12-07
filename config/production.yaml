@@ -1,0 +1,32 @@
+logger:
+  enable: true
+  pretty_backtrace: false
+  level: <%= get_env(name="LOG_LEVEL", default="info") %>
+  format: json
+
+server:
+  port: <%= get_env(name="PORT", default="5150") %>
+  binding: <%= get_env(name="BINDING", default="0.0.0.0") %>
+  host: <%= get_env(name="APP_URL", default="https://forms.example.com") %>
+  middlewares:
+    cors:
+      enable: true
+      allow_origins: ["https://www.ordchaos.com", "http://localhost:4321"]
+      allow_headers: ["content-type"]
+      allow_methods: ["POST", "OPTIONS"]
+    remote_ip:
+      enable: true
+
+workers:
+  mode: BackgroundAsync
+
+database:
+  uri: <%= get_env(name="DATABASE_URL", default="postgres://rform:rform@127.0.0.1:5432/rform") %>
+  enable_logging: <%= get_env(name="DB_LOGGING", default="false") %>
+  connect_timeout: <%= get_env(name="DB_CONNECT_TIMEOUT", default="500") %>
+  idle_timeout: <%= get_env(name="DB_IDLE_TIMEOUT", default="500") %>
+  auto_migrate: true
+  dangerously_truncate: false
+  dangerously_recreate: false
+  min_connections: 1
+  max_connections: <%= get_env(name="DB_MAX_CONNECTIONS", default="5") %>
