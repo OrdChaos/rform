@@ -1,3 +1,8 @@
+# Production topology:
+#   client -> [ESA/CDN optional] -> nginx (required) -> rform -> PostgreSQL
+#
+# The app is published only on loopback, for a host nginx. Never map 5150 to
+# 0.0.0.0. See deploy/nginx/README.md.
 services:
   app:
     image: ${RFORM_IMAGE:-ghcr.io/ordchaos/rform:latest}
@@ -12,6 +17,8 @@ services:
       COOKIE_SECURE: "true"
     ports:
       - "127.0.0.1:8090:5150"
+    expose:
+      - "5150"
     depends_on:
       db:
         condition: service_healthy

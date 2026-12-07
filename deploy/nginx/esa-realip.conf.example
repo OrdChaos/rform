@@ -1,0 +1,9 @@
+# Copy to /etc/nginx/snippets/rform-esa-realip.conf only when ESA is enabled.
+# Include it inside the origin server{} before the location blocks.
+#
+# Replace these documentation ranges with the actual ESA origin/egress ranges.
+# NEVER use 0.0.0.0/0: that would let clients forge X-Forwarded-For.
+set_real_ip_from 203.0.113.0/24;
+set_real_ip_from 2001:db8::/32;
+real_ip_header X-Forwarded-For;
+real_ip_recursive on;

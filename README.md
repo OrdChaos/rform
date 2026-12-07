@@ -17,6 +17,17 @@ Astro / static site
    /admin (Tera)
 ```
 
+## Production topology
+
+```text
+client -> [ESA/CDN optional] -> nginx (required) -> rform container -> PostgreSQL
+```
+
+The app is never published directly. Compose binds rform to
+`127.0.0.1:8090`, and nginx is the only public ingress. nginx terminates
+TLS when no CDN is used, or accepts the ESA origin when a CDN is used.
+See [deploy/nginx/README.md](deploy/nginx/README.md).
+
 ## Features
 
 - Multiple forms per instance
@@ -85,7 +96,11 @@ For an existing PostgreSQL server, set:
 DATABASE_URL=postgres://rform:password@db-host:5432/rform
 ```
 
-Run the app image with `-e production` (the Compose file already does this).
+The Compose file already runs the image with `-e production`. It publishes rform
+only on `127.0.0.1:8090`; install one of the nginx configs from
+`deploy/nginx/` before exposing the service. Without a CDN, use `rform-tls.conf`.
+With ESA, use `rform-origin.conf` plus the real-IP snippet and firewall the
+origin to ESA addresses.
 
 ## Submit API
 
