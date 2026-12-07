@@ -258,3 +258,52 @@ and logout.
 - PostgreSQL and the Docker image are not covered by local tests in this
   checkout; use CI or a staging host before production.
 - No admin 2FA yet.
+
+## Publish a public image
+
+The workflow is `.github/workflows/docker.yml`. It uses the built-in
+`GITHUB_TOKEN`; no PAT or Docker Hub secret is required.
+
+1. Create the GitHub repository and push `master` or `main`:
+
+```bash
+git remote add origin git@github.com:YOUR_ACCOUNT/rform.git
+git push -u origin master
+```
+
+2. In the repository, open **Actions** and confirm the workflow runs.
+
+3. The first push creates a GHCR package:
+
+```text
+ghcr.io/YOUR_ACCOUNT/rform
+```
+
+GHCR packages start private even when the repository is public.
+
+4. Open your GitHub profile or organization:
+
+```text
+Packages -> rform -> Package settings -> Change visibility -> Public
+```
+
+Confirm the package is linked to the `rform` repository.
+
+5. Pull without authentication:
+
+```bash
+docker pull ghcr.io/YOUR_ACCOUNT/rform:latest
+```
+
+6. Publish a versioned image:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The workflow publishes `v0.1.0`, `0.1.0`, `0.1`, `sha-...`, and `latest`
+when the push is on the default branch.
+
+No extra repository secret is needed. The `packages: write` permission on the
+workflow job is what allows `GITHUB_TOKEN` to push to GHCR.
