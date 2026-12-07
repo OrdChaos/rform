@@ -5,12 +5,37 @@
     <h1 style="margin:0">提交详情</h1>
     <p class="muted">{{ form.name }} · <code>{{ form.slug }}</code></p>
   </div>
-  <a class="button secondary" href="/admin/forms/{{ form.id }}/submissions">返回列表</a>
+  <div class="actions">
+    <a class="button secondary" href="/admin/forms/{{ form.id }}/submissions">返回列表</a>
+  </div>
 </div>
 <div class="card">
-  <p class="muted">ID: {{ submission.id }} · {{ submission.created_at }} · IP: {{ submission.ip }}</p>
+  <p class="muted">ID: <code>{{ submission.id }}</code> · {{ submission.created_at }} · IP: {{ submission.ip }}</p>
   <h2>提交内容</h2>
-  <pre>{{ payload_pretty }}</pre>
+  {% if payload_rows | length == 0 %}
+    <p class="muted">没有可展示的字段。</p>
+  {% else %}
+    <table>
+      <thead><tr><th style="width:34%">字段</th><th>内容</th></tr></thead>
+      <tbody>
+      {% for row in payload_rows %}
+        <tr>
+          <td>
+            <strong>{{ row.label }}</strong>
+            <div class="muted"><code>{{ row.name }}</code> · {{ row.kind }}</div>
+          </td>
+          <td style="white-space:pre-wrap;word-break:break-word">{{ row.value }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+
+  <details style="margin-top:1rem">
+    <summary class="muted" style="cursor:pointer">查看原始 JSON</summary>
+    <pre>{{ payload_pretty }}</pre>
+  </details>
+
   <h2>处理</h2>
   <form method="post" action="/admin/submissions/{{ submission.id }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">

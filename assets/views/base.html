@@ -40,8 +40,14 @@
 <body>
 <header>
   <a href="/admin/forms">rform</a>
-  <a href="/admin/audit" class="who">审计</a>
-  <a href="/admin/outbox" class="who">邮件</a>
+  {% if admin_email %}
+    <form method="get" action="/admin/submissions" style="display:flex;gap:.35rem;margin:0">
+      <input name="q" placeholder="提交 ID" aria-label="提交 ID" style="width:180px;padding:.4rem .55rem;font-size:.85rem">
+      <button class="secondary" type="submit" style="padding:.4rem .65rem">查找</button>
+    </form>
+    <a href="/admin/audit" class="who">审计</a>
+    <a href="/admin/outbox" class="who">邮件</a>
+  {% endif %}
   <span class="spacer"></span>
   {% if admin_email %}
     <span class="who">{{ admin_email }}</span>

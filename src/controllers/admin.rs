@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use ::cookie::SameSite;
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
@@ -10,7 +10,7 @@ use chrono::{Duration, Utc};
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tera::{Context as TeraContext, Tera};
 use time::Duration as CookieDuration;
 use uuid::Uuid;
@@ -279,6 +279,7 @@ pub fn routes() -> Routes {
         .post("/admin/logout", logout)
         .get("/admin/audit", audit_index)
         .get("/admin/outbox", outbox_index)
+        .get("/admin/submissions", submission_lookup)
         .get("/admin/forms", forms_index)
         .get("/admin/forms/new", form_new)
         .post("/admin/forms", form_create)
@@ -749,6 +750,117 @@ async fn submissions_index(
     render("submissions.html", context)
 }
 
+#[derive(serde::Deserialize)]
+struct LookupQuery {
+    q: Option<String>,
+}
+
+fn submission_rows(form: &forms::Model, payload: &Map<String, Value>) -> Vec<Value> {
+    let mut rows = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    if let Ok(schema) = parse_schema(&form.schema) {
+        for field in schema.fields {
+            used.insert(field.name.clone());
+            let raw = payload.get(&field.name);
+            let value = match field.kind.as_str() {
+                "checkbox" => {
+                    let checked = match raw {
+                        Some(Value::Bool(v)) => *v,
+                        Some(Value::String(v)) => matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "on" | "true" | "yes" | "agree"
+                        ),
+                        _ => false,
+                    };
+                    if checked {
+                        "已勾选".to_string()
+                    } else {
+                        "未勾选".to_string()
+                    }
+                }
+                _ => match raw {
+                    Some(Value::String(v)) => v.clone(),
+                    Some(Value::Null) | None => "—".to_string(),
+                    Some(other) => other.to_string(),
+                },
+            };
+            rows.push(json!({
+                "name": field.name,
+                "label": if field.label.trim().is_empty() { field.name.clone() } else { field.label },
+                "kind": field.kind,
+                "value": value,
+            }));
+        }
+    }
+    for (key, value) in payload {
+        if used.contains(key) || key == "cap_token" || key == "_gotcha" {
+            continue;
+        }
+        let value = match value {
+            Value::String(v) => v.clone(),
+            Value::Null => "—".to_string(),
+            other => other.to_string(),
+        };
+        rows.push(json!({
+            "name": key,
+            "label": key,
+            "kind": "unknown",
+            "value": value,
+        }));
+    }
+    rows
+}
+
+async fn submission_lookup(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<LookupQuery>,
+) -> Result<Response> {
+    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
+        return format::redirect("/admin/login");
+    };
+    let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let mut context = base_context(&admin, &session, "查找提交");
+    context.insert("query", &q);
+    context.insert("error", "");
+    context.insert("matches", &Vec::<submissions::Model>::new());
+
+    if q.is_empty() {
+        return render("lookup.html", context);
+    }
+    if !q.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        context.insert("error", "提交 ID 只能包含字母、数字和连字符");
+        return render("lookup.html", context);
+    }
+
+    if let Some(submission) = submissions::Entity::find_by_id(q.clone())
+        .one(&ctx.db)
+        .await?
+    {
+        return format::redirect(&format!("/admin/submissions/{}", submission.id));
+    }
+
+    if q.len() < 8 {
+        context.insert("error", "没有找到该提交；前缀查找至少需要 8 位");
+        return render("lookup.html", context);
+    }
+
+    let matches = submissions::Entity::find()
+        .filter(submissions::Column::Id.starts_with(&q))
+        .order_by_desc(submissions::Column::CreatedAt)
+        .limit(20)
+        .all(&ctx.db)
+        .await?;
+    if matches.len() == 1 {
+        return format::redirect(&format!("/admin/submissions/{}", matches[0].id));
+    }
+    if matches.is_empty() {
+        context.insert("error", "没有找到匹配的提交");
+    }
+    context.insert("matches", &matches);
+    render("lookup.html", context)
+}
+
 async fn submission_show(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -774,10 +886,13 @@ async fn submission_show(
     };
     let payload_pretty =
         serde_json::to_string_pretty(&submission.payload).unwrap_or_else(|_| "{}".to_string());
+    let payload = submission.payload.as_object().cloned().unwrap_or_default();
+    let payload_rows = submission_rows(&form, &payload);
     let mut context = base_context(&admin, &session, "提交详情");
     context.insert("form", &form);
     context.insert("submission", &submission);
     context.insert("payload_pretty", &payload_pretty);
+    context.insert("payload_rows", &payload_rows);
     context.insert("statuses", &json!(["new", "read", "handled", "archived"]));
     render("submission.html", context)
 }
