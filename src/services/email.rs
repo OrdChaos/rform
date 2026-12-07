@@ -130,11 +130,11 @@ fn visible_payload(payload: &Map<String, Value>) -> Vec<(&str, String)> {
         .iter()
         .filter(|(key, _)| key.as_str() != "cap_token" && key.as_str() != "_gotcha")
         .map(|(key, value)| {
-            let text = match value {
+            let raw = match value {
                 Value::String(v) => v.clone(),
                 other => other.to_string(),
             };
-            (key.as_str(), text)
+            (key.as_str(), strip_html_tags(&raw))
         })
         .collect()
 }
@@ -215,6 +215,28 @@ fn fallback_html(plain: &str) -> String {
     )
 }
 
+fn strip_html_tags(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut output = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '<' {
+            let next = chars.get(index + 1).copied();
+            let tag_like = matches!(next, Some('/') | Some('!') | Some('?'))
+                || next.map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
+            if tag_like {
+                if let Some(offset) = chars[index + 1..].iter().position(|c| *c == '>') {
+                    index += offset + 2;
+                    continue;
+                }
+            }
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    output
+}
+
 fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -285,23 +307,32 @@ async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{build_bodies, escape_html};
+    use super::{build_bodies, escape_html, strip_html_tags};
     use serde_json::{Map, Value};
 
     #[test]
-    fn html_body_escapes_user_content() {
+    fn html_body_strips_user_tags() {
         let mut payload = Map::new();
         payload.insert(
             "message".to_string(),
-            Value::String("<script>alert(\"x\")</script>\nline 2".to_string()),
+            Value::String("<b>应转义</b>\n<script>alert(\"x\")</script>".to_string()),
         );
         let (plain, html) = build_bodies("反馈 <测试>", "sub-1", &payload);
 
         assert!(plain.contains("反馈 <测试>"));
         assert!(html.contains("反馈 &lt;测试&gt;"));
-        assert!(html.contains("&lt;script&gt;"));
-        assert!(!html.contains("<script>alert"));
-        assert!(html.contains("line 2"));
+        assert!(html.contains("应转义"));
+        assert!(html.contains("alert(&quot;x&quot;)"));
+        assert!(!html.contains("<b>"));
+        assert!(!html.contains("&lt;b&gt;"));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn html_tag_stripper_keeps_plain_angle_brackets() {
+        assert_eq!(strip_html_tags("<b>应转义</b>"), "应转义");
+        assert_eq!(strip_html_tags("2 < 3"), "2 < 3");
+        assert_eq!(strip_html_tags("<a href=\"x\">link</a>"), "link");
     }
 
     #[test]
