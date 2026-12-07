@@ -125,6 +125,7 @@ pub mod email_outbox {
         pub recipients: String,
         pub subject: String,
         pub body: String,
+        pub html_body: Option<String>,
         pub status: String,
         pub attempts: i32,
         pub last_error: Option<String>,

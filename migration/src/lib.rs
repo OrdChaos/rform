@@ -6,6 +6,7 @@ pub use sea_orm_migration::prelude::*;
 mod m20261207_000001_init;
 mod m20261207_000002_audit;
 mod m20261207_000003_email_outbox;
+mod m20261207_000004_email_html;
 
 pub struct Migrator;
 
@@ -16,6 +17,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261207_000001_init::Migration),
             Box::new(m20261207_000002_audit::Migration),
             Box::new(m20261207_000003_email_outbox::Migration),
+            Box::new(m20261207_000004_email_html::Migration),
         ]
     }
 }

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use lettre::{
-    message::Mailbox,
+    message::{Mailbox, MultiPart},
     transport::smtp::{authentication::Credentials, AsyncSmtpTransport},
     AsyncTransport, Message, Tokio1Executor,
 };
@@ -44,17 +44,7 @@ pub async fn enqueue(
         return Ok(());
     }
 
-    let mut body = format!("Form: {form_name}\nSubmission: {submission_id}\n\n");
-    for (key, value) in payload {
-        if key == "cap_token" || key == "_gotcha" {
-            continue;
-        }
-        let text = match value {
-            Value::String(v) => v.clone(),
-            other => other.to_string(),
-        };
-        body.push_str(&format!("{key}: {text}\n"));
-    }
+    let (body, html_body) = build_bodies(form_name, submission_id, payload);
 
     let now = Utc::now();
     let row = email_outbox::ActiveModel {
@@ -64,6 +54,7 @@ pub async fn enqueue(
         recipients: Set(recipients),
         subject: Set(format!("新表单提交：{form_name}")),
         body: Set(body),
+        html_body: Set(Some(html_body)),
         status: Set("pending".to_string()),
         attempts: Set(0),
         last_error: Set(None),
@@ -103,7 +94,11 @@ async fn process_due(db: &DatabaseConnection) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     for row in due {
-        let result = send_mail(&row.recipients, &row.subject, &row.body).await;
+        let html = row
+            .html_body
+            .clone()
+            .unwrap_or_else(|| fallback_html(&row.body));
+        let result = send_mail(&row.recipients, &row.subject, &row.body, &html).await;
         let attempts = row.attempts + 1;
         let mut active: email_outbox::ActiveModel = row.into();
         match result {
@@ -130,7 +125,106 @@ async fn process_due(db: &DatabaseConnection) -> Result<(), String> {
     Ok(())
 }
 
-async fn send_mail(recipients: &str, subject: &str, body: &str) -> Result<(), String> {
+fn visible_payload(payload: &Map<String, Value>) -> Vec<(&str, String)> {
+    payload
+        .iter()
+        .filter(|(key, _)| key.as_str() != "cap_token" && key.as_str() != "_gotcha")
+        .map(|(key, value)| {
+            let text = match value {
+                Value::String(v) => v.clone(),
+                other => other.to_string(),
+            };
+            (key.as_str(), text)
+        })
+        .collect()
+}
+
+fn build_bodies(
+    form_name: &str,
+    submission_id: &str,
+    payload: &Map<String, Value>,
+) -> (String, String) {
+    let fields = visible_payload(payload);
+    let mut plain = format!("Form: {form_name}\nSubmission: {submission_id}\n\n");
+    for (key, value) in &fields {
+        plain.push_str(&format!("{key}: {value}\n"));
+    }
+
+    let rows = if fields.is_empty() {
+        "<tr><td colspan=\"2\" style=\"padding:16px 0;color:#94a3b8;font-size:14px;\">暂无字段</td></tr>".to_string()
+    } else {
+        fields
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "<tr><td style=\"width:34%;padding:12px 16px 12px 0;border-bottom:1px solid #eef2f7;vertical-align:top;font-size:13px;line-height:1.55;color:#64748b;\">{}</td><td style=\"padding:12px 0;border-bottom:1px solid #eef2f7;vertical-align:top;font-size:14px;line-height:1.55;color:#0f172a;white-space:pre-wrap;word-break:break-word;\">{}</td></tr>",
+                    escape_html(key),
+                    escape_html(value).replace('\n', "<br>")
+                )
+            })
+            .collect::<String>()
+    };
+
+    let form = escape_html(form_name);
+    let id = escape_html(submission_id);
+    let html = format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>新表单提交：{form}</title>
+</head>
+<body style="margin:0;padding:0;background:#f4f6f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei',sans-serif;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">来自 {form} 的新表单提交，提交编号 {id}。</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f8;padding:28px 12px;">
+<tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 10px 30px rgba(15,23,42,.08);">
+<tr><td style="background:#0f172a;padding:26px 30px;">
+<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#93c5fd;font-weight:700;">rform</div>
+<div style="margin-top:9px;font-size:23px;line-height:1.3;color:#ffffff;font-weight:700;">新的表单提交</div>
+<div style="margin-top:7px;font-size:13px;line-height:1.6;color:#cbd5e1;">来自 <span style="color:#ffffff;font-weight:600;">{form}</span></div>
+</td></tr>
+<tr><td style="padding:26px 30px 10px;">
+<div style="font-size:14px;line-height:1.7;color:#334155;">你好，rform 收到了一条新的表单提交。</div>
+</td></tr>
+<tr><td style="padding:0 30px 22px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0">{rows}</table>
+</td></tr>
+<tr><td style="padding:17px 30px;background:#f8fafc;border-top:1px solid #e2e8f0;">
+<div style="font-size:12px;line-height:1.8;color:#64748b;">提交编号：<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#334155;">{id}</span></div>
+<div style="font-size:12px;line-height:1.8;color:#94a3b8;">由 rform 自动发送 · 请勿直接回复此邮件</div>
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>"#,
+        form = form,
+        id = id,
+        rows = rows
+    );
+
+    (plain, html)
+}
+
+fn fallback_html(plain: &str) -> String {
+    format!(
+        "<!doctype html><html><body style=\"font-family:sans-serif;padding:24px;background:#f4f6f8;\"><pre style=\"white-space:pre-wrap;background:#fff;padding:20px;border-radius:12px;\">{}</pre></body></html>",
+        escape_html(plain)
+    )
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> Result<(), String> {
     let host = std::env::var("SMTP_HOST").map_err(|_| "SMTP_HOST missing".to_string())?;
     let port = std::env::var("SMTP_PORT")
         .ok()
@@ -163,7 +257,10 @@ async fn send_mail(recipients: &str, subject: &str, body: &str) -> Result<(), St
     }
 
     let email = builder
-        .body(body.to_string())
+        .multipart(MultiPart::alternative_plain_html(
+            plain.to_string(),
+            html.to_string(),
+        ))
         .map_err(|e| format!("could not build email: {e}"))?;
 
     let mut transport = if port == 465 {
@@ -184,4 +281,34 @@ async fn send_mail(recipients: &str, subject: &str, body: &str) -> Result<(), St
         .await
         .map_err(|e| format!("SMTP send failed: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_bodies, escape_html};
+    use serde_json::{Map, Value};
+
+    #[test]
+    fn html_body_escapes_user_content() {
+        let mut payload = Map::new();
+        payload.insert(
+            "message".to_string(),
+            Value::String("<script>alert(\"x\")</script>\nline 2".to_string()),
+        );
+        let (plain, html) = build_bodies("反馈 <测试>", "sub-1", &payload);
+
+        assert!(plain.contains("反馈 <测试>"));
+        assert!(html.contains("反馈 &lt;测试&gt;"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("line 2"));
+    }
+
+    #[test]
+    fn html_escaper_handles_quotes() {
+        assert_eq!(
+            escape_html("<a href=\"x\">'&'</a>"),
+            "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
+        );
+    }
 }
