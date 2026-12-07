@@ -166,9 +166,15 @@ async fn send_mail(recipients: &str, subject: &str, body: &str) -> Result<(), St
         .body(body.to_string())
         .map_err(|e| format!("could not build email: {e}"))?;
 
-    let mut transport = AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
-        .map_err(|e| format!("invalid SMTP host: {e}"))?
-        .port(port);
+    let mut transport = if port == 465 {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
+            .map_err(|e| format!("invalid SMTP host: {e}"))?
+            .port(port)
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)
+            .map_err(|e| format!("invalid SMTP host: {e}"))?
+            .port(port)
+    };
     if !username.is_empty() {
         transport = transport.credentials(Credentials::new(username, password));
     }
