@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::models::{admins, forms, sessions, submissions};
 use crate::services::auth::{hash_token, random_hex, verify_password};
 use crate::services::ratelimit;
-use crate::services::schema::{default_schema_value, parse_schema};
+use crate::services::schema::{default_schema_value, parse_schema, Field, FormSchema};
 use crate::services::settings::FormSettings;
 
 const SESSION_COOKIE: &str = "rform_session";
@@ -100,8 +100,100 @@ fn valid_slug(slug: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-fn parse_form_schema(raw: &str) -> Result<(Value, crate::services::schema::FormSchema), String> {
-    let value: Value = serde_json::from_str(raw).map_err(|e| format!("JSON 无效: {e}"))?;
+#[derive(Debug, Clone, serde::Serialize)]
+struct BuilderField {
+    name: String,
+    label: String,
+    kind: String,
+    required: bool,
+    max_length: usize,
+    options: String,
+}
+
+impl From<&Field> for BuilderField {
+    fn from(field: &Field) -> Self {
+        Self {
+            name: field.name.clone(),
+            label: field.label.clone(),
+            kind: field.kind.clone(),
+            required: field.required,
+            max_length: field.max_length,
+            options: field.options.join(", "),
+        }
+    }
+}
+
+fn fields_from_schema(value: &Value) -> Vec<BuilderField> {
+    parse_schema(value)
+        .map(|schema| schema.fields.iter().map(BuilderField::from).collect())
+        .unwrap_or_else(|_| {
+            FormSchema::default()
+                .fields
+                .iter()
+                .map(BuilderField::from)
+                .collect()
+        })
+}
+
+fn fields_from_form(form: &HashMap<String, String>) -> Result<(Value, FormSchema), String> {
+    let count = form
+        .get("field_count")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(100);
+    let mut fields = Vec::new();
+    for index in 0..count {
+        let prefix = format!("field_{index}_");
+        let name = form
+            .get(&format!("{prefix}name"))
+            .cloned()
+            .unwrap_or_default();
+        let label = form
+            .get(&format!("{prefix}label"))
+            .cloned()
+            .unwrap_or_default();
+        if name.trim().is_empty() && label.trim().is_empty() {
+            continue;
+        }
+        let kind = form
+            .get(&format!("{prefix}type"))
+            .cloned()
+            .unwrap_or_else(|| "text".to_string());
+        let max_length = form
+            .get(&format!("{prefix}max_length"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2000)
+            .clamp(1, 20_000);
+        let options = form
+            .get(&format!("{prefix}options"))
+            .map(String::as_str)
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        fields.push(Field {
+            name: name.trim().to_string(),
+            label: label.trim().to_string(),
+            kind,
+            required: form.contains_key(&format!("{prefix}required")),
+            max_length,
+            options,
+        });
+    }
+
+    if fields.is_empty() {
+        return Err("至少添加一个字段".to_string());
+    }
+    let mut names = std::collections::HashSet::new();
+    for field in &fields {
+        if !names.insert(field.name.clone()) {
+            return Err(format!("字段名重复: {}", field.name));
+        }
+    }
+    let schema = FormSchema { fields };
+    let value = serde_json::to_value(&schema).map_err(|e| format!("schema 序列化失败: {e}"))?;
     let schema = parse_schema(&value)?;
     Ok((value, schema))
 }
@@ -125,7 +217,7 @@ fn form_context(
     name: &str,
     slug: &str,
     description: &str,
-    schema_json: &str,
+    fields: &[BuilderField],
     settings: &FormSettings,
     is_active: bool,
     error: &str,
@@ -136,7 +228,7 @@ fn form_context(
     context.insert("form_name", name);
     context.insert("slug", slug);
     context.insert("description", description);
-    context.insert("schema_json", schema_json);
+    context.insert("fields", fields);
     context.insert("notify_emails", &settings.notify_emails);
     context.insert("honeypot", &settings.honeypot);
     context.insert("cap_enabled", &settings.cap_enabled);
@@ -296,7 +388,7 @@ async fn form_new(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Respo
         "",
         "",
         "",
-        &serde_json::to_string_pretty(&default_schema_value()).unwrap_or_default(),
+        &fields_from_schema(&default_schema_value()),
         &FormSettings {
             cap_enabled: false,
             notify_emails: String::new(),
@@ -326,7 +418,6 @@ async fn form_create(
     let name = form.get("name").cloned().unwrap_or_default();
     let slug = form.get("slug").cloned().unwrap_or_default();
     let description = form.get("description").cloned().unwrap_or_default();
-    let schema_raw = form.get("schema_json").cloned().unwrap_or_default();
     let settings = settings_from_form(&form);
 
     let mut error = String::new();
@@ -336,22 +427,19 @@ async fn form_create(
         error = "slug 只能包含小写字母、数字和连字符，且必须以字母或数字开头".to_string();
     }
 
-    let parsed = if error.is_empty() {
-        parse_form_schema(&schema_raw)
-    } else {
-        Err(String::new())
-    };
-
-    let (schema_value, _schema) = match parsed {
-        Ok(value) => value,
+    let parsed = fields_from_form(&form);
+    let (schema_value, fields) = match parsed {
+        Ok((value, _)) => {
+            let fields = fields_from_schema(&value);
+            (value, fields)
+        }
         Err(e) => {
             if error.is_empty() {
                 error = e;
             }
-            (
-                default_schema_value(),
-                crate::services::schema::FormSchema::default(),
-            )
+            let value = default_schema_value();
+            let fields = fields_from_schema(&value);
+            (value, fields)
         }
     };
 
@@ -363,7 +451,7 @@ async fn form_create(
             &name,
             &slug,
             &description,
-            &schema_raw,
+            &fields,
             &settings,
             form.contains_key("is_active"),
             &error,
@@ -392,7 +480,7 @@ async fn form_create(
             &name,
             &slug,
             &description,
-            &schema_raw,
+            &fields,
             &settings,
             true,
             &format!("保存失败: {e}"),
@@ -416,7 +504,7 @@ async fn form_show(
             "表单不存在",
         ));
     };
-    let schema_json = serde_json::to_string_pretty(&form.schema).unwrap_or_default();
+    let fields = fields_from_schema(&form.schema);
     let settings = FormSettings::from_value(&form.settings);
     let context = form_context(
         base_context(&admin, &session, "编辑表单"),
@@ -425,7 +513,7 @@ async fn form_show(
         &form.name,
         &form.slug,
         form.description.as_deref().unwrap_or(""),
-        &schema_json,
+        &fields,
         &settings,
         form.is_active,
         "",
@@ -458,7 +546,6 @@ async fn form_update(
     let name = form.get("name").cloned().unwrap_or_default();
     let slug = form.get("slug").cloned().unwrap_or_default();
     let description = form.get("description").cloned().unwrap_or_default();
-    let schema_raw = form.get("schema_json").cloned().unwrap_or_default();
     let settings = settings_from_form(&form);
 
     let mut error = String::new();
@@ -467,14 +554,19 @@ async fn form_update(
     } else if !valid_slug(slug.trim()) {
         error = "slug 只能包含小写字母、数字和连字符，且必须以字母或数字开头".to_string();
     }
-    let parsed = parse_form_schema(&schema_raw);
-    let schema_value = match parsed {
-        Ok((value, _)) => value,
+    let parsed = fields_from_form(&form);
+    let (schema_value, fields) = match parsed {
+        Ok((value, _)) => {
+            let fields = fields_from_schema(&value);
+            (value, fields)
+        }
         Err(e) => {
             if error.is_empty() {
                 error = e;
             }
-            existing.schema.clone()
+            let value = existing.schema.clone();
+            let fields = fields_from_schema(&value);
+            (value, fields)
         }
     };
 
@@ -486,7 +578,7 @@ async fn form_update(
             &name,
             &slug,
             &description,
-            &schema_raw,
+            &fields,
             &settings,
             form.contains_key("is_active"),
             &error,
@@ -510,7 +602,7 @@ async fn form_update(
             &name,
             &slug,
             &description,
-            &schema_raw,
+            &fields,
             &settings,
             form.contains_key("is_active"),
             &format!("保存失败: {e}"),

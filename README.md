@@ -191,3 +191,15 @@ Email is sent asynchronously after the submission is stored.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Admin schema builder
+
+The admin form editor no longer exposes the raw schema JSON. Fields are edited
+as rows:
+
+```text
+name / label / type / required / max_length / options
+```
+
+Select options are comma-separated. The server still stores the validated
+schema as JSON, and the public API continues to use it for validation.

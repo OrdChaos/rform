@@ -3,8 +3,9 @@
 <h1>{% if is_new %}新建表单{% else %}编辑表单{% endif %}</h1>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 <div class="card">
-<form method="post" action="{% if is_new %}/admin/forms{% else %}/admin/forms/{{ form_id }}{% endif %}">
+<form method="post" id="form-editor" action="{% if is_new %}/admin/forms{% else %}/admin/forms/{{ form_id }}{% endif %}">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="field_count" id="field_count" value="{{ fields | length }}">
   <div class="row">
     <div>
       <label for="name">名称</label>
@@ -17,9 +18,45 @@
   </div>
   <label for="description">描述</label>
   <input id="description" name="description" value="{{ description }}">
-  <label for="schema_json">字段 Schema（JSON）</label>
-  <textarea id="schema_json" name="schema_json" spellcheck="false">{{ schema_json }}</textarea>
-  <p class="muted">支持字段类型：text、textarea、email、url、select；select 需要 options 数组。</p>
+
+  <h2>字段</h2>
+  <p class="muted">字段按顺序展示。下拉选项用英文逗号分隔。</p>
+  <div style="overflow-x:auto">
+    <table id="fields-table">
+      <thead>
+        <tr>
+          <th>字段名</th>
+          <th>标签</th>
+          <th>类型</th>
+          <th>必填</th>
+          <th>最大长度</th>
+          <th>选项</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="fields-body">
+      {% for field in fields %}
+        <tr>
+          <td><input name="field_{{ loop.index0 }}_name" value="{{ field.name }}" required></td>
+          <td><input name="field_{{ loop.index0 }}_label" value="{{ field.label }}"></td>
+          <td>
+            <select name="field_{{ loop.index0 }}_type">
+              {% for kind in ["text", "textarea", "email", "url", "select"] %}
+                <option value="{{ kind }}" {% if field.kind == kind %}selected{% endif %}>{{ kind }}</option>
+              {% endfor %}
+            </select>
+          </td>
+          <td style="text-align:center"><input style="width:auto" type="checkbox" name="field_{{ loop.index0 }}_required" value="1" {% if field.required %}checked{% endif %}></td>
+          <td><input type="number" min="1" max="20000" name="field_{{ loop.index0 }}_max_length" value="{{ field.max_length }}"></td>
+          <td><input name="field_{{ loop.index0 }}_options" value="{{ field.options }}" placeholder="a, b, c"></td>
+          <td><button class="secondary" type="button" data-remove>删除</button></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="actions"><button class="secondary" type="button" id="add-field">添加字段</button></div>
+
   <div class="row">
     <div>
       <label for="notify_emails">通知邮箱</label>
@@ -44,4 +81,49 @@
   </div>
 </form>
 </div>
+
+<template id="field-row-template">
+  <tr>
+    <td><input name="field___INDEX___name" placeholder="name" required></td>
+    <td><input name="field___INDEX___label" placeholder="显示名称"></td>
+    <td>
+      <select name="field___INDEX___type">
+        <option value="text">text</option>
+        <option value="textarea">textarea</option>
+        <option value="email">email</option>
+        <option value="url">url</option>
+        <option value="select">select</option>
+      </select>
+    </td>
+    <td style="text-align:center"><input style="width:auto" type="checkbox" name="field___INDEX___required" value="1"></td>
+    <td><input type="number" min="1" max="20000" name="field___INDEX___max_length" value="2000"></td>
+    <td><input name="field___INDEX___options" placeholder="a, b, c"></td>
+    <td><button class="secondary" type="button" data-remove>删除</button></td>
+  </tr>
+</template>
+
+<script>
+(function () {
+  const form = document.getElementById('form-editor');
+  const tbody = document.getElementById('fields-body');
+  const template = document.getElementById('field-row-template');
+  const countInput = document.getElementById('field_count');
+  let nextIndex = Number(countInput.value) || 0;
+
+  function bindRemove(row) {
+    const button = row.querySelector('[data-remove]');
+    if (button) button.addEventListener('click', () => row.remove());
+  }
+
+  tbody.querySelectorAll('tr').forEach(bindRemove);
+  document.getElementById('add-field').addEventListener('click', () => {
+    const html = template.innerHTML.replaceAll('__INDEX__', String(nextIndex++));
+    tbody.insertAdjacentHTML('beforeend', html);
+    bindRemove(tbody.lastElementChild);
+  });
+  form.addEventListener('submit', () => {
+    countInput.value = String(nextIndex);
+  });
+})();
+</script>
 {% endblock %}

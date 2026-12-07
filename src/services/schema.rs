@@ -1,7 +1,7 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Field {
     pub name: String,
     #[serde(default)]
@@ -24,7 +24,7 @@ fn default_max_length() -> usize {
     2000
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FormSchema {
     #[serde(default)]
     pub fields: Vec<Field>,
