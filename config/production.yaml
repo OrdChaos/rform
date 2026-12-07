@@ -14,6 +14,13 @@ server:
       allow_origins: ["https://www.ordchaos.com", "http://localhost:4321"]
       allow_headers: ["content-type"]
       allow_methods: ["POST", "OPTIONS"]
+    secure_headers:
+      enable: true
+      preset: github
+      overrides:
+        "Content-Security-Policy": "default-src 'self'; font-src 'self' data:; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+        "Referrer-Policy": "no-referrer"
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
     remote_ip:
       enable: true
 

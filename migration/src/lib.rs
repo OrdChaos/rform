@@ -4,12 +4,18 @@
 pub use sea_orm_migration::prelude::*;
 
 mod m20261207_000001_init;
+mod m20261207_000002_audit;
+mod m20261207_000003_email_outbox;
 
 pub struct Migrator;
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261207_000001_init::Migration)]
+        vec![
+            Box::new(m20261207_000001_init::Migration),
+            Box::new(m20261207_000002_audit::Migration),
+            Box::new(m20261207_000003_email_outbox::Migration),
+        ]
     }
 }

@@ -8,13 +8,14 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
 use chrono::{Duration, Utc};
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
+use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
 use serde_json::{json, Value};
 use tera::{Context as TeraContext, Tera};
 use time::Duration as CookieDuration;
 use uuid::Uuid;
 
-use crate::models::{admins, forms, sessions, submissions};
+use crate::models::{admins, audit_logs, email_outbox, forms, sessions, submissions};
 use crate::services::auth::{hash_token, random_hex, verify_password};
 use crate::services::ratelimit;
 use crate::services::schema::{default_schema_value, parse_schema, Field, FormSchema};
@@ -85,6 +86,27 @@ fn csrf_ok(session: &sessions::Model, form: &HashMap<String, String>) -> bool {
     form.get("_csrf")
         .map(|value| value == &session.csrf)
         .unwrap_or(false)
+}
+
+async fn audit(
+    ctx: &AppContext,
+    admin_id: &str,
+    action: &str,
+    target_type: &str,
+    target_id: Option<&str>,
+    detail: Option<&str>,
+) {
+    let _ = audit_logs::Entity::insert(audit_logs::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        admin_id: Set(admin_id.to_string()),
+        action: Set(action.to_string()),
+        target_type: Set(target_type.to_string()),
+        target_id: Set(target_id.map(ToString::to_string)),
+        detail: Set(detail.map(ToString::to_string)),
+        created_at: Set(Utc::now()),
+    })
+    .exec(&ctx.db)
+    .await;
 }
 
 fn valid_slug(slug: &str) -> bool {
@@ -164,7 +186,7 @@ fn fields_from_form(form: &HashMap<String, String>) -> Result<(Value, FormSchema
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(2000)
             .clamp(1, 20_000);
-        let options = form
+        let options: Vec<String> = form
             .get(&format!("{prefix}options"))
             .map(String::as_str)
             .unwrap_or("")
@@ -173,9 +195,20 @@ fn fields_from_form(form: &HashMap<String, String>) -> Result<(Value, FormSchema
             .filter(|v| !v.is_empty())
             .map(ToString::to_string)
             .collect();
+        let name = name.trim().to_string();
+        let label = label.trim().to_string();
+        if name.len() > 100 {
+            return Err(format!("字段名过长: {name}"));
+        }
+        if label.chars().count() > 200 {
+            return Err(format!("字段标签过长: {name}"));
+        }
+        if options.len() > 50 || options.iter().any(|v| v.len() > 100) {
+            return Err(format!("字段 {name} 的选项过多或过长"));
+        }
         fields.push(Field {
-            name: name.trim().to_string(),
-            label: label.trim().to_string(),
+            name,
+            label,
             kind,
             required: form.contains_key(&format!("{prefix}required")),
             max_length,
@@ -243,6 +276,8 @@ pub fn routes() -> Routes {
         .get("/admin/login", login_form)
         .post("/admin/login", login_submit)
         .post("/admin/logout", logout)
+        .get("/admin/audit", audit_index)
+        .get("/admin/outbox", outbox_index)
         .get("/admin/forms", forms_index)
         .get("/admin/forms/new", form_new)
         .post("/admin/forms", form_create)
@@ -251,6 +286,18 @@ pub fn routes() -> Routes {
         .get("/admin/forms/{id}/submissions", submissions_index)
         .get("/admin/submissions/{id}", submission_show)
         .post("/admin/submissions/{id}", submission_update)
+        .get("/static/admin.js", admin_js)
+}
+
+async fn admin_js() -> Response {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../../assets/static/admin.js"),
+    )
+        .into_response()
 }
 
 async fn admin_home(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
@@ -294,6 +341,9 @@ async fn login_submit(
 
     let email = form.get("email").map(String::as_str).unwrap_or("").trim();
     let password = form.get("password").map(String::as_str).unwrap_or("");
+    if email.len() > 320 || password.len() > 256 {
+        return render_login_error("邮箱或密码错误");
+    }
     let admin = admins::Entity::find()
         .filter(admins::Column::Email.eq(email))
         .one(&ctx.db)
@@ -306,6 +356,10 @@ async fn login_submit(
         return render_login_error("邮箱或密码错误");
     }
 
+    let _ = sessions::Entity::delete_many()
+        .filter(sessions::Column::ExpiresAt.lt(Utc::now()))
+        .exec(&ctx.db)
+        .await;
     let token = random_hex(32);
     let session = sessions::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
@@ -316,8 +370,12 @@ async fn login_submit(
         created_at: Set(Utc::now()),
     };
     sessions::Entity::insert(session).exec(&ctx.db).await?;
+    audit(&ctx, &admin.id, "login", "admin", Some(&admin.id), None).await;
 
-    let secure = crate::services::cap::env_bool("COOKIE_SECURE", false);
+    let secure = crate::services::cap::env_bool(
+        "COOKIE_SECURE",
+        matches!(ctx.environment, Environment::Production),
+    );
     let cookie = Cookie::build((SESSION_COOKIE, token))
         .path("/")
         .http_only(true)
@@ -343,7 +401,7 @@ async fn logout(
     jar: CookieJar,
     Form(form): Form<HashMap<String, String>>,
 ) -> Result<Response> {
-    let Some((_admin, session)) = current_admin(&ctx, &jar).await else {
+    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
         return format::redirect("/admin/login");
     };
     if !csrf_ok(&session, &form) {
@@ -355,6 +413,7 @@ async fn logout(
     sessions::Entity::delete_by_id(session.id)
         .exec(&ctx.db)
         .await?;
+    audit(&ctx, &admin.id, "logout", "admin", Some(&admin.id), None).await;
     let cookie = Cookie::build((SESSION_COOKIE, ""))
         .path("/")
         .http_only(true)
@@ -362,6 +421,34 @@ async fn logout(
         .max_age(CookieDuration::seconds(0))
         .build();
     Ok((jar.add(cookie), Redirect::to("/admin/login")).into_response())
+}
+
+async fn outbox_index(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
+    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
+        return format::redirect("/admin/login");
+    };
+    let rows = email_outbox::Entity::find()
+        .order_by_desc(email_outbox::Column::CreatedAt)
+        .limit(200)
+        .all(&ctx.db)
+        .await?;
+    let mut context = base_context(&admin, &session, "邮件队列");
+    context.insert("rows", &rows);
+    render("outbox.html", context)
+}
+
+async fn audit_index(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
+    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
+        return format::redirect("/admin/login");
+    };
+    let logs = audit_logs::Entity::find()
+        .order_by_desc(audit_logs::Column::CreatedAt)
+        .limit(200)
+        .all(&ctx.db)
+        .await?;
+    let mut context = base_context(&admin, &session, "审计日志");
+    context.insert("logs", &logs);
+    render("audit.html", context)
 }
 
 async fn forms_index(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
@@ -425,6 +512,14 @@ async fn form_create(
         error = "表单名称必填".to_string();
     } else if !valid_slug(slug.trim()) {
         error = "slug 只能包含小写字母、数字和连字符，且必须以字母或数字开头".to_string();
+    } else if name.chars().count() > 200 {
+        error = "表单名称过长".to_string();
+    } else if description.chars().count() > 2000 {
+        error = "描述过长".to_string();
+    } else if settings.notify_emails.chars().count() > 1000 {
+        error = "通知邮箱过长".to_string();
+    } else if settings.honeypot.chars().count() > 64 {
+        error = "Honeypot 字段名过长".to_string();
     }
 
     let parsed = fields_from_form(&form);
@@ -460,8 +555,9 @@ async fn form_create(
     }
 
     let now = Utc::now();
+    let form_id = Uuid::new_v4().to_string();
     let model = forms::ActiveModel {
-        id: Set(Uuid::new_v4().to_string()),
+        id: Set(form_id.clone()),
         slug: Set(slug.trim().to_string()),
         name: Set(name.trim().to_string()),
         description: Set(Some(description.clone()).filter(|v| !v.trim().is_empty())),
@@ -487,6 +583,7 @@ async fn form_create(
         );
         return render("form_form.html", context);
     }
+    audit(&ctx, &admin.id, "create", "form", Some(&form_id), None).await;
     format::redirect("/admin/forms")
 }
 
@@ -553,6 +650,14 @@ async fn form_update(
         error = "表单名称必填".to_string();
     } else if !valid_slug(slug.trim()) {
         error = "slug 只能包含小写字母、数字和连字符，且必须以字母或数字开头".to_string();
+    } else if name.chars().count() > 200 {
+        error = "表单名称过长".to_string();
+    } else if description.chars().count() > 2000 {
+        error = "描述过长".to_string();
+    } else if settings.notify_emails.chars().count() > 1000 {
+        error = "通知邮箱过长".to_string();
+    } else if settings.honeypot.chars().count() > 64 {
+        error = "Honeypot 字段名过长".to_string();
     }
     let parsed = fields_from_form(&form);
     let (schema_value, fields) = match parsed {
@@ -609,6 +714,7 @@ async fn form_update(
         );
         return render("form_form.html", context);
     }
+    audit(&ctx, &admin.id, "update", "form", Some(&id), None).await;
     format::redirect("/admin/forms")
 }
 
@@ -677,7 +783,7 @@ async fn submission_update(
     Path(id): Path<String>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Result<Response> {
-    let Some((_admin, session)) = current_admin(&ctx, &jar).await else {
+    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
         return format::redirect("/admin/login");
     };
     if !csrf_ok(&session, &form) {
@@ -711,5 +817,6 @@ async fn submission_update(
     active.notes = Set(Some(notes).filter(|v| !v.trim().is_empty()));
     active.updated_at = Set(Utc::now());
     active.update(&ctx.db).await?;
+    audit(&ctx, &admin.id, "update", "submission", Some(&id), None).await;
     format::redirect("/admin/forms")
 }

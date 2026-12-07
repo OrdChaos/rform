@@ -82,6 +82,7 @@
 </form>
 </div>
 
+<script src="/static/admin.js" defer></script>
 <template id="field-row-template">
   <tr>
     <td><input name="field___INDEX___name" placeholder="name" required></td>
@@ -102,28 +103,4 @@
   </tr>
 </template>
 
-<script>
-(function () {
-  const form = document.getElementById('form-editor');
-  const tbody = document.getElementById('fields-body');
-  const template = document.getElementById('field-row-template');
-  const countInput = document.getElementById('field_count');
-  let nextIndex = Number(countInput.value) || 0;
-
-  function bindRemove(row) {
-    const button = row.querySelector('[data-remove]');
-    if (button) button.addEventListener('click', () => row.remove());
-  }
-
-  tbody.querySelectorAll('tr').forEach(bindRemove);
-  document.getElementById('add-field').addEventListener('click', () => {
-    const html = template.innerHTML.replaceAll('__INDEX__', String(nextIndex++));
-    tbody.insertAdjacentHTML('beforeend', html);
-    bindRemove(tbody.lastElementChild);
-  });
-  form.addEventListener('submit', () => {
-    countInput.value = String(nextIndex);
-  });
-})();
-</script>
 {% endblock %}

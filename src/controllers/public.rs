@@ -168,7 +168,18 @@ async fn submit(
     };
     submissions::Entity::insert(model).exec(&ctx.db).await?;
 
-    email::spawn_submission_mail(&form.name, &settings.notify_emails, &id, &payload);
+    if let Err(e) = email::enqueue(
+        &ctx.db,
+        &form.name,
+        &form.id,
+        &id,
+        &settings.notify_emails,
+        &payload,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "could not enqueue notification email");
+    }
 
     Ok((StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response())
 }

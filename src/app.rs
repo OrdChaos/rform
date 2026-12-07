@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::controllers;
 use crate::models::admins;
 use crate::services::auth::hash_password;
+use crate::services::email;
 
 pub struct App;
 
@@ -58,6 +59,7 @@ impl Hooks for App {
     }
 
     async fn before_run(ctx: &AppContext) -> Result<()> {
+        email::spawn_worker(ctx.db.clone());
         let count = admins::Entity::find().count(&ctx.db).await?;
         if count > 0 {
             return Ok(());

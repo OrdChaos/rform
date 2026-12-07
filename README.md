@@ -27,7 +27,10 @@ Astro / static site
 - In-memory per-IP rate limiting
 - Admin login with HttpOnly session cookies and CSRF protection
 - Submission inbox, status and notes
-- Email notifications
+- Email notifications with a retrying outbox
+- Audit log
+- Security headers and CSP
+- Rust tests and smoke test
 - SQLite for local development, PostgreSQL for production
 - Docker image and Compose file
 - GitHub Actions image build
@@ -175,7 +178,8 @@ NOTIFY_EMAIL=you@example.com
 ```
 
 A form-specific `notify_emails` value overrides `NOTIFY_EMAIL`.
-Email is sent asynchronously after the submission is stored.
+Email notification rows are written to the `email_outbox` table and retried by a
+background worker. The public submit endpoint does not block on SMTP.
 
 ## Security notes
 
@@ -203,3 +207,39 @@ name / label / type / required / max_length / options
 
 Select options are comma-separated. The server still stores the validated
 schema as JSON, and the public API continues to use it for validation.
+
+## Tests
+
+Unit tests:
+
+```bash
+cargo test
+```
+
+Integration smoke test against a running local instance:
+
+```bash
+cargo run -- start
+./scripts/smoke.sh
+```
+
+The smoke test covers login, session cookies, CSRF, admin access, form creation,
+public submission, validation failure, security headers, CORS, audit, outbox,
+and logout.
+
+## Security defaults
+
+- CSP, HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`
+- External admin JS under `/static/admin.js` so CSP can disallow inline scripts
+- HttpOnly, SameSite=Lax session cookie; production defaults to Secure
+- Expired sessions are pruned on login
+- Email retries live in the database and survive process restarts
+- Admin actions are recorded in `audit_logs`
+
+## Known limits
+
+- The rate limiter is in-process; multi-instance deployments must add edge
+  rate limiting.
+- PostgreSQL and the Docker image are not covered by local tests in this
+  checkout; use CI or a staging host before production.
+- No admin 2FA yet.

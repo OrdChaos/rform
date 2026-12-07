@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem">
+  <h1 style="margin:0">邮件队列</h1>
+  <a class="button secondary" href="/admin/forms">返回表单</a>
+</div>
+<div class="card">
+{% if rows | length == 0 %}
+  <p class="muted">暂无待发邮件。</p>
+{% else %}
+  <table>
+    <thead><tr><th>创建时间</th><th>状态</th><th>尝试</th><th>收件人</th><th>错误</th></tr></thead>
+    <tbody>
+    {% for row in rows %}
+      <tr>
+        <td class="muted">{{ row.created_at }}</td>
+        <td><span class="pill">{{ row.status }}</span></td>
+        <td>{{ row.attempts }}</td>
+        <td>{{ row.recipients }}</td>
+        <td class="muted">{{ row.last_error }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+{% endif %}
+</div>
+{% endblock %}
