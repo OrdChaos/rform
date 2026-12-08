@@ -4,60 +4,37 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ title }} · rform</title>
-  <style>
-    :root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --text:#1d232b; --muted:#68707b; --line:#dfe3e8; --accent:#2563eb; }
-    @media (prefers-color-scheme: dark) { :root { --bg:#14171c; --card:#1c2128; --text:#e6edf3; --muted:#9aa4b2; --line:#30363d; --accent:#60a5fa; } }
-    * { box-sizing: border-box; }
-    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
-    header { display:flex; align-items:center; gap:1rem; padding:.9rem 1.2rem; background:var(--card); border-bottom:1px solid var(--line); }
-    header a { color:var(--text); text-decoration:none; font-weight:700; }
-    header .spacer { flex:1; }
-    header .who { color:var(--muted); font-size:.85rem; }
-    header form { margin:0; }
-    main { max-width:1100px; margin:2rem auto; padding:0 1.2rem; }
-    h1 { font-size:1.5rem; margin:0 0 1.2rem; }
-    h2 { font-size:1.1rem; }
-    a { color:var(--accent); }
-    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:1.2rem; }
-    .muted { color:var(--muted); font-size:.88rem; }
-    table { width:100%; border-collapse:collapse; }
-    th, td { text-align:left; padding:.65rem .5rem; border-bottom:1px solid var(--line); vertical-align:top; }
-    th { color:var(--muted); font-size:.78rem; text-transform:uppercase; letter-spacing:.04em; }
-    input, textarea, select { width:100%; padding:.55rem .65rem; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit; }
-    textarea { min-height:8rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.85rem; }
-    label { display:block; font-size:.85rem; color:var(--muted); margin:.8rem 0 .3rem; }
-    button, .button { display:inline-block; border:0; border-radius:8px; padding:.55rem .9rem; background:var(--accent); color:#fff; font:inherit; cursor:pointer; text-decoration:none; }
-    button.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
-    .row { display:flex; gap:1rem; flex-wrap:wrap; }
-    .row > * { flex:1; min-width:220px; }
-    .error { color:#dc2626; margin:.6rem 0; }
-    .actions { display:flex; gap:.6rem; margin-top:1rem; }
-    .pill { display:inline-block; padding:.15rem .5rem; border-radius:999px; background:var(--bg); border:1px solid var(--line); font-size:.78rem; }
-    pre { white-space:pre-wrap; word-break:break-word; background:var(--bg); padding:1rem; border-radius:8px; border:1px solid var(--line); }
-    @media (max-width:700px) { header { flex-wrap:wrap; } main { margin-top:1.2rem; } }
-  </style>
+  <link rel="stylesheet" href="/static/admin.css">
+  <script src="/static/admin.js" defer></script>
 </head>
 <body>
 <header>
-  <a href="/admin/forms">rform</a>
+  <a class="brand" href="/admin/forms">rform</a>
   {% if admin_email %}
-    <form method="get" action="/admin/submissions" style="display:flex;gap:.35rem;margin:0">
-      <input name="q" placeholder="提交 ID" aria-label="提交 ID" style="width:180px;padding:.4rem .55rem;font-size:.85rem">
-      <button class="secondary" type="submit" style="padding:.4rem .65rem">查找</button>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="/admin/forms" class="nav-link{% if nav == 'forms' %} active{% endif %}">表单</a>
+      <a href="/admin/audit" class="nav-link{% if nav == 'audit' %} active{% endif %}">审计</a>
+      <a href="/admin/outbox" class="nav-link{% if nav == 'outbox' %} active{% endif %}">邮件</a>
+      <a href="/admin/account" class="nav-link{% if nav == 'account' %} active{% endif %}">账号</a>
+    </nav>
+    <form class="header-search" method="get" action="/admin/submissions">
+      <input name="q" placeholder="按提交 ID 查找" aria-label="按提交 ID 查找">
+      <button class="secondary" type="submit">查找</button>
     </form>
-    <a href="/admin/audit" class="who">审计</a>
-    <a href="/admin/outbox" class="who">邮件</a>
   {% endif %}
   <span class="spacer"></span>
   {% if admin_email %}
     <span class="who">{{ admin_email }}</span>
     <form method="post" action="/admin/logout">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <button class="secondary" type="submit">退出</button>
+      <button class="secondary btn-sm" type="submit">退出</button>
     </form>
   {% endif %}
 </header>
 <main>
+{% if flash %}
+  <div class="alert alert-success" role="status">{{ flash }}</div>
+{% endif %}
 {% block content %}{% endblock %}
 </main>
 </body>

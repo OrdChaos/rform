@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use rform::services::auth::{hash_password, verify_password};
+use rform::services::auth::{constant_time_eq, hash_password, verify_password};
 use rform::services::ratelimit;
-use rform::services::schema::{parse_schema, validate_payload};
+use rform::services::schema::{parse_schema, validate_and_sanitize_payload, validate_payload};
+use rform::services::settings::validate_redirect_url;
 
 fn payload(values: &[(&str, &str)]) -> Map<String, Value> {
     values
@@ -15,7 +16,7 @@ fn payload(values: &[(&str, &str)]) -> Map<String, Value> {
 }
 
 #[test]
-fn schema_accepts_valid_payload() {
+fn schema_accepts_valid_payload_and_strips_extra_fields() {
     let value = json!({
         "fields": [
             {"name": "name", "label": "Name", "type": "text", "required": true, "max_length": 20},
@@ -24,15 +25,48 @@ fn schema_accepts_valid_payload() {
         ]
     });
     let schema = parse_schema(&value).expect("schema");
-    validate_payload(
-        &schema,
-        &payload(&[
-            ("name", "Alice"),
-            ("email", "a@example.com"),
-            ("reason", "spam"),
-        ]),
-    )
-    .expect("valid");
+    let mut input = payload(&[
+        ("name", "  Alice  "),
+        ("email", "a@example.com"),
+        ("reason", "spam"),
+        ("injected", "should-be-dropped"),
+    ]);
+    input.insert("nested_extra".to_string(), json!({"evil": 1}));
+
+    let sanitized = validate_and_sanitize_payload(&schema, &input).expect("valid");
+    assert_eq!(
+        sanitized.get("name"),
+        Some(&Value::String("Alice".to_string()))
+    );
+    assert_eq!(
+        sanitized.get("email"),
+        Some(&Value::String("a@example.com".to_string()))
+    );
+    assert!(sanitized.get("injected").is_none());
+    assert!(sanitized.get("nested_extra").is_none());
+}
+
+#[test]
+fn schema_rejects_type_confusion_on_optional_fields() {
+    let value = json!({
+        "fields": [
+            {"name": "email", "label": "Email", "type": "email", "required": false},
+            {"name": "website", "label": "Website", "type": "url", "required": false}
+        ]
+    });
+    let schema = parse_schema(&value).expect("schema");
+
+    let mut input = Map::new();
+    input.insert("email".to_string(), json!({"nested": "bypass"}));
+    let err = validate_and_sanitize_payload(&schema, &input).unwrap_err();
+    assert_eq!(err.code, "invalid_type");
+    assert_eq!(err.field, "email");
+
+    let mut input2 = Map::new();
+    input2.insert("website".to_string(), json!(["not", "a", "string"]));
+    let err2 = validate_and_sanitize_payload(&schema, &input2).unwrap_err();
+    assert_eq!(err2.code, "invalid_type");
+    assert_eq!(err2.field, "website");
 }
 
 #[test]
@@ -48,21 +82,45 @@ fn schema_rejects_missing_required_field() {
 }
 
 #[test]
-fn schema_rejects_invalid_select_and_email() {
+fn schema_rejects_invalid_select_email_and_url() {
     let value = json!({
         "fields": [
             {"name": "email", "label": "Email", "type": "email", "required": true},
+            {"name": "website", "label": "Website", "type": "url", "required": false},
             {"name": "reason", "label": "Reason", "type": "select", "required": true, "options": ["spam", "other"]}
         ]
     });
     let schema = parse_schema(&value).expect("schema");
 
-    let email_error = validate_payload(
-        &schema,
-        &payload(&[("email", "not-an-email"), ("reason", "spam")]),
-    )
-    .unwrap_err();
-    assert!(email_error.contains("邮箱"));
+    for bad_email in [
+        "not-an-email",
+        "a@b",
+        "a@example.com\r\nBcc:x@y.com",
+        "a @example.com",
+    ] {
+        let email_error = validate_payload(
+            &schema,
+            &payload(&[("email", bad_email), ("reason", "spam")]),
+        )
+        .unwrap_err();
+        assert!(
+            email_error.contains("邮箱"),
+            "expected error for {bad_email}"
+        );
+    }
+
+    for bad_url in ["javascript:alert(1)", "https://", "http://example.com\nfoo"] {
+        let url_error = validate_payload(
+            &schema,
+            &payload(&[
+                ("email", "a@example.com"),
+                ("website", bad_url),
+                ("reason", "spam"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(url_error.contains("URL"), "expected error for {bad_url}");
+    }
 
     let select_error = validate_payload(
         &schema,
@@ -73,21 +131,42 @@ fn schema_rejects_invalid_select_and_email() {
 }
 
 #[test]
-fn schema_rejects_unsupported_field_type() {
-    let value = json!({
-        "fields": [
-            {"name": "avatar", "type": "file"}
-        ]
-    });
-    let error = parse_schema(&value).unwrap_err();
-    assert!(error.contains("类型"));
+fn schema_rejects_unsupported_type_empty_select_and_reserved_names() {
+    let bad_type = json!({ "fields": [{"name": "avatar", "type": "file"}] });
+    assert!(parse_schema(&bad_type).unwrap_err().contains("类型"));
+
+    let empty_select = json!({ "fields": [{"name": "reason", "type": "select", "options": []}] });
+    assert!(parse_schema(&empty_select).unwrap_err().contains("选项"));
+
+    let reserved = json!({ "fields": [{"name": "cap_token", "type": "text"}] });
+    assert!(parse_schema(&reserved).is_err());
+
+    let bad_chars = json!({ "fields": [{"name": "bad field!", "type": "text"}] });
+    assert!(parse_schema(&bad_chars).is_err());
 }
 
 #[test]
-fn password_hash_roundtrip() {
+fn redirect_url_validation_blocks_open_redirect_tricks() {
+    assert_eq!(validate_redirect_url("").unwrap(), "");
+    assert_eq!(validate_redirect_url("/thanks").unwrap(), "/thanks");
+    assert_eq!(
+        validate_redirect_url("https://example.com/thanks").unwrap(),
+        "https://example.com/thanks"
+    );
+    assert!(validate_redirect_url("//evil.com").is_err());
+    assert!(validate_redirect_url("/\\evil.com").is_err());
+    assert!(validate_redirect_url("javascript:alert(1)").is_err());
+    assert!(validate_redirect_url("https://example.com\r\nSet-Cookie:a=b").is_err());
+}
+
+#[test]
+fn password_hash_and_constant_time_eq() {
     let hash = hash_password("correct horse battery staple").expect("hash");
     assert!(verify_password("correct horse battery staple", &hash));
     assert!(!verify_password("wrong", &hash));
+    assert!(constant_time_eq("abc123", "abc123"));
+    assert!(!constant_time_eq("abc123", "abc124"));
+    assert!(!constant_time_eq("abc", "abcd"));
 }
 
 #[test]
@@ -119,9 +198,11 @@ fn checkbox_requires_explicit_consent() {
 
     let mut checked = Map::new();
     checked.insert("consent".to_string(), Value::Bool(true));
-    validate_payload(&schema, &checked).expect("checked");
+    let sanitized = validate_and_sanitize_payload(&schema, &checked).expect("checked");
+    assert_eq!(sanitized.get("consent"), Some(&Value::Bool(true)));
 
     let mut checked_form = Map::new();
     checked_form.insert("consent".to_string(), Value::String("on".to_string()));
-    validate_payload(&schema, &checked_form).expect("html checkbox");
+    let sanitized2 = validate_and_sanitize_payload(&schema, &checked_form).expect("html checkbox");
+    assert_eq!(sanitized2.get("consent"), Some(&Value::Bool(true)));
 }

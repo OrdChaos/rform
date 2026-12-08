@@ -1,7 +1,40 @@
 {% extends "base.html" %}
 {% block content %}
-<h1>{% if is_new %}新建表单{% else %}编辑表单{% endif %}</h1>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<div class="page-header">
+  <h1>{% if is_new %}新建表单{% else %}编辑表单{% endif %}</h1>
+  <div class="actions-inline">
+    {% if not is_new %}
+      <a class="button secondary" href="/admin/forms/{{ form_id }}/submissions">查看提交记录</a>
+    {% endif %}
+    <a class="button secondary" href="/admin/forms">返回表单</a>
+  </div>
+</div>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+{% if not is_new %}
+<div class="card">
+  <h2>前端接入</h2>
+  <p class="muted">提交端点（支持 <code>application/json</code> 与 <code>application/x-www-form-urlencoded</code>）：</p>
+  <div class="endpoint-box">
+    <code id="submit-endpoint">POST {{ submit_url }}</code>
+    <button type="button" class="secondary btn-sm" data-copy-text="{{ submit_url }}">复制 URL</button>
+  </div>
+  <details class="details-block">
+    <summary class="muted">查看接入示例代码（HTML 表单 / fetch）</summary>
+    <div class="code-header">
+      <span class="muted">HTML 表单</span>
+      <button type="button" class="secondary btn-sm" data-copy-target="snippet-html">复制</button>
+    </div>
+    <pre id="snippet-html">{{ snippet_html }}</pre>
+    <div class="code-header">
+      <span class="muted">JavaScript fetch</span>
+      <button type="button" class="secondary btn-sm" data-copy-target="snippet-fetch">复制</button>
+    </div>
+    <pre id="snippet-fetch">{{ snippet_fetch }}</pre>
+  </details>
+</div>
+{% endif %}
+
 <div class="card">
 <form method="post" id="form-editor" action="{% if is_new %}/admin/forms{% else %}/admin/forms/{{ form_id }}{% endif %}">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -9,47 +42,53 @@
   <div class="row">
     <div>
       <label for="name">名称</label>
-      <input id="name" name="name" value="{{ form_name }}" required>
+      <input id="name" name="name" value="{{ form_name }}" maxlength="200" required>
     </div>
     <div>
       <label for="slug">Slug</label>
-      <input id="slug" name="slug" value="{{ slug }}" placeholder="feedback" required>
+      <input id="slug" name="slug" value="{{ slug }}" data-initial-slug="{% if not is_new %}{{ slug }}{% endif %}" placeholder="feedback" maxlength="64" required>
     </div>
   </div>
   <label for="description">描述</label>
-  <input id="description" name="description" value="{{ description }}">
+  <input id="description" name="description" value="{{ description }}" maxlength="2000">
 
   <h2>字段</h2>
-  <p class="muted">字段按顺序展示。下拉选项用英文逗号分隔。</p>
-  <div style="overflow-x:auto">
+  <p class="muted">字段按顺序校验与展示。字段名仅支持字母、数字、下划线和连字符；<code>select</code> 类型的选项用英文逗号分隔。</p>
+  <div class="table-wrap">
     <table id="fields-table">
       <thead>
         <tr>
           <th>字段名</th>
           <th>标签</th>
           <th>类型</th>
-          <th>必填</th>
+          <th class="cell-center">必填</th>
           <th>最大长度</th>
-          <th>选项</th>
-          <th></th>
+          <th>选项（仅 select）</th>
+          <th>操作</th>
         </tr>
       </thead>
       <tbody id="fields-body">
       {% for field in fields %}
         <tr>
-          <td><input name="field_{{ loop.index0 }}_name" value="{{ field.name }}" required></td>
-          <td><input name="field_{{ loop.index0 }}_label" value="{{ field.label }}"></td>
+          <td><input name="field_{{ loop.index0 }}_name" data-field="name" value="{{ field.name }}" aria-label="字段名" required></td>
+          <td><input name="field_{{ loop.index0 }}_label" data-field="label" value="{{ field.label }}" aria-label="标签"></td>
           <td>
-            <select name="field_{{ loop.index0 }}_type">
+            <select name="field_{{ loop.index0 }}_type" data-field="type" aria-label="字段类型">
               {% for kind in ["text", "textarea", "email", "url", "select", "checkbox"] %}
                 <option value="{{ kind }}" {% if field.kind == kind %}selected{% endif %}>{{ kind }}</option>
               {% endfor %}
             </select>
           </td>
-          <td style="text-align:center"><input style="width:auto" type="checkbox" name="field_{{ loop.index0 }}_required" value="1" {% if field.required %}checked{% endif %}></td>
-          <td><input type="number" min="1" max="20000" name="field_{{ loop.index0 }}_max_length" value="{{ field.max_length }}"></td>
-          <td><input name="field_{{ loop.index0 }}_options" value="{{ field.options }}" placeholder="a, b, c"></td>
-          <td><button class="secondary" type="button" data-remove>删除</button></td>
+          <td class="cell-center"><input type="checkbox" name="field_{{ loop.index0 }}_required" data-field="required" value="1" aria-label="必填" {% if field.required %}checked{% endif %}></td>
+          <td><input type="number" min="1" max="20000" name="field_{{ loop.index0 }}_max_length" data-field="max_length" value="{{ field.max_length }}" aria-label="最大长度"></td>
+          <td><input name="field_{{ loop.index0 }}_options" data-field="options" value="{{ field.options }}" placeholder="a, b, c" aria-label="选项"></td>
+          <td class="cell-nowrap">
+            <div class="actions-inline">
+              <button class="secondary btn-sm" type="button" data-move="up" aria-label="上移">↑</button>
+              <button class="secondary btn-sm" type="button" data-move="down" aria-label="下移">↓</button>
+              <button class="danger-outline btn-sm" type="button" data-remove>删除</button>
+            </div>
+          </td>
         </tr>
       {% endfor %}
       </tbody>
@@ -57,22 +96,26 @@
   </div>
   <div class="actions"><button class="secondary" type="button" id="add-field">添加字段</button></div>
 
+  <h2>通知与防垃圾</h2>
   <div class="row">
     <div>
-      <label for="notify_emails">通知邮箱</label>
+      <label for="notify_emails">通知邮箱（逗号分隔，留空使用全局默认）</label>
       <input id="notify_emails" name="notify_emails" value="{{ notify_emails }}" placeholder="a@example.com, b@example.com">
     </div>
     <div>
       <label for="honeypot">Honeypot 字段名</label>
-      <input id="honeypot" name="honeypot" value="{{ honeypot }}" placeholder="_gotcha">
+      <input id="honeypot" name="honeypot" value="{{ honeypot }}" placeholder="_gotcha" maxlength="64">
     </div>
   </div>
-  <label style="display:flex;align-items:center;gap:.5rem;margin-top:1rem">
-    <input style="width:auto" type="checkbox" name="cap_enabled" value="1" {% if cap_enabled %}checked{% endif %}>
+  <label for="success_redirect_url">表单提交成功跳转 URL（可选，仅对原生 HTML 表单提交生效）</label>
+  <input id="success_redirect_url" name="success_redirect_url" value="{{ success_redirect_url | default(value='') }}" placeholder="https://example.com/thanks 或 /thanks">
+
+  <label class="checkbox-label">
+    <input type="checkbox" name="cap_enabled" value="1" {% if cap_enabled %}checked{% endif %}>
     启用 Cap 验证码
   </label>
-  <label style="display:flex;align-items:center;gap:.5rem">
-    <input style="width:auto" type="checkbox" name="is_active" value="1" {% if is_active %}checked{% endif %}>
+  <label class="checkbox-label">
+    <input type="checkbox" name="is_active" value="1" {% if is_active %}checked{% endif %}>
     启用公开提交
   </label>
   <div class="actions">
@@ -80,15 +123,27 @@
     <a class="button secondary" href="/admin/forms">取消</a>
   </div>
 </form>
+
+{% if not is_new %}
+<div class="danger-zone">
+  <div>
+    <strong>删除表单</strong>
+    <div class="muted">将同时删除该表单下的所有提交记录与待发邮件，操作不可恢复。</div>
+  </div>
+  <form class="inline-form" method="post" action="/admin/forms/{{ form_id }}/delete">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <button type="submit" class="danger-outline" data-confirm="确认永久删除表单「{{ form_name }}」及其所有提交记录？此操作不可撤销。">删除此表单</button>
+  </form>
+</div>
+{% endif %}
 </div>
 
-<script src="/static/admin.js" defer></script>
 <template id="field-row-template">
   <tr>
-    <td><input name="field___INDEX___name" placeholder="name" required></td>
-    <td><input name="field___INDEX___label" placeholder="显示名称"></td>
+    <td><input name="field___INDEX___name" data-field="name" placeholder="name" aria-label="字段名" required></td>
+    <td><input name="field___INDEX___label" data-field="label" placeholder="显示名称" aria-label="标签"></td>
     <td>
-      <select name="field___INDEX___type">
+      <select name="field___INDEX___type" data-field="type" aria-label="字段类型">
         <option value="text">text</option>
         <option value="textarea">textarea</option>
         <option value="email">email</option>
@@ -97,11 +152,16 @@
         <option value="checkbox">checkbox</option>
       </select>
     </td>
-    <td style="text-align:center"><input style="width:auto" type="checkbox" name="field___INDEX___required" value="1"></td>
-    <td><input type="number" min="1" max="20000" name="field___INDEX___max_length" value="2000"></td>
-    <td><input name="field___INDEX___options" placeholder="a, b, c"></td>
-    <td><button class="secondary" type="button" data-remove>删除</button></td>
+    <td class="cell-center"><input type="checkbox" name="field___INDEX___required" data-field="required" value="1" aria-label="必填"></td>
+    <td><input type="number" min="1" max="20000" name="field___INDEX___max_length" data-field="max_length" value="2000" aria-label="最大长度"></td>
+    <td><input name="field___INDEX___options" data-field="options" placeholder="a, b, c" aria-label="选项"></td>
+    <td class="cell-nowrap">
+      <div class="actions-inline">
+        <button class="secondary btn-sm" type="button" data-move="up" aria-label="上移">↑</button>
+        <button class="secondary btn-sm" type="button" data-move="down" aria-label="下移">↓</button>
+        <button class="danger-outline btn-sm" type="button" data-remove>删除</button>
+      </div>
+    </td>
   </tr>
 </template>
-
 {% endblock %}

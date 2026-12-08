@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use lettre::{
@@ -14,45 +15,83 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::models::email_outbox;
+use crate::services::schema::FormSchema;
 
 use super::cap::env_bool;
 
-pub async fn enqueue(
-    db: &DatabaseConnection,
-    form_name: &str,
-    form_id: &str,
-    submission_id: &str,
-    recipients: &str,
-    payload: &Map<String, Value>,
-) -> Result<(), String> {
+const SMTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RECIPIENTS: usize = 20;
+
+pub fn validate_recipients(recipients: &str) -> Result<Vec<String>, String> {
+    let mut parsed = Vec::new();
+    for addr in recipients
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if addr.chars().any(|c| c.is_control()) {
+            return Err(format!("通知邮箱包含非法字符: {addr}"));
+        }
+        Mailbox::from_str(addr).map_err(|_| format!("通知邮箱格式无效: {addr}"))?;
+        parsed.push(addr.to_string());
+    }
+    if parsed.len() > MAX_RECIPIENTS {
+        return Err(format!("通知邮箱数量不能超过 {MAX_RECIPIENTS} 个"));
+    }
+    Ok(parsed)
+}
+
+fn sanitize_header_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub struct EnqueueEmail<'a> {
+    pub form_name: &'a str,
+    pub form_id: &'a str,
+    pub submission_id: &'a str,
+    pub recipients: &'a str,
+    pub schema: Option<&'a FormSchema>,
+    pub payload: &'a Map<String, Value>,
+    pub app_url: &'a str,
+}
+
+pub async fn enqueue(db: &DatabaseConnection, req: EnqueueEmail<'_>) -> Result<(), String> {
     if !env_bool("EMAIL_ENABLED", false) {
         return Ok(());
     }
 
-    let recipients = if recipients.trim().is_empty() {
+    let recipients = if req.recipients.trim().is_empty() {
         std::env::var("NOTIFY_EMAIL").unwrap_or_default()
     } else {
-        recipients.to_string()
+        req.recipients.to_string()
     };
-    if recipients
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .count()
-        == 0
-    {
+    let valid_recipients = validate_recipients(&recipients)?;
+    if valid_recipients.is_empty() {
         return Ok(());
     }
 
-    let (body, html_body) = build_bodies(form_name, submission_id, payload);
+    let admin_url = build_submission_url(req.app_url, req.submission_id);
+    let clean_form_name = sanitize_header_text(req.form_name);
+    let (body, html_body) = build_bodies(
+        &clean_form_name,
+        req.submission_id,
+        req.schema,
+        req.payload,
+        admin_url.as_deref(),
+    );
 
     let now = Utc::now();
     let row = email_outbox::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
-        form_id: Set(form_id.to_string()),
-        submission_id: Set(submission_id.to_string()),
-        recipients: Set(recipients),
-        subject: Set(format!("新表单提交：{form_name}")),
+        form_id: Set(req.form_id.to_string()),
+        submission_id: Set(req.submission_id.to_string()),
+        recipients: Set(valid_recipients.join(", ")),
+        subject: Set(format!("新表单提交：{clean_form_name}")),
         body: Set(body),
         html_body: Set(Some(html_body)),
         status: Set("pending".to_string()),
@@ -69,18 +108,75 @@ pub async fn enqueue(
     Ok(())
 }
 
+fn build_submission_url(app_url: &str, submission_id: &str) -> Option<String> {
+    let trimmed = app_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return None;
+    }
+    Some(format!("{trimmed}/admin/submissions/{submission_id}"))
+}
+
+pub async fn retry_outbox_row(db: &DatabaseConnection, id: &str) -> Result<bool, String> {
+    let Some(existing) = email_outbox::Entity::find_by_id(id.to_string())
+        .one(db)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    if existing.status == "sent" {
+        return Ok(false);
+    }
+    let mut active: email_outbox::ActiveModel = existing.into();
+    active.status = Set("pending".to_string());
+    active.attempts = Set(0);
+    active.last_error = Set(None);
+    active.next_attempt_at = Set(Utc::now());
+    active.update(db).await.map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn spawn_worker(db: DatabaseConnection) {
     if !env_bool("EMAIL_ENABLED", false) {
         return;
     }
     tokio::spawn(async move {
+        let mut last_purge = Instant::now() - Duration::from_secs(3600);
         loop {
             if let Err(e) = process_due(&db).await {
                 tracing::warn!(error = %e, "email outbox worker failed");
             }
+            if last_purge.elapsed() >= Duration::from_secs(3600) {
+                if let Err(e) = purge_old_sent(&db).await {
+                    tracing::warn!(error = %e, "email outbox retention purge failed");
+                }
+                last_purge = Instant::now();
+            }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
+}
+
+async fn purge_old_sent(db: &DatabaseConnection) -> Result<(), String> {
+    let days = std::env::var("OUTBOX_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(30);
+    if days <= 0 {
+        return Ok(());
+    }
+    let cutoff = Utc::now() - ChronoDuration::days(days);
+    email_outbox::Entity::delete_many()
+        .filter(email_outbox::Column::Status.eq("sent"))
+        .filter(email_outbox::Column::SentAt.lt(cutoff))
+        .exec(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn process_due(db: &DatabaseConnection) -> Result<(), String> {
@@ -108,8 +204,9 @@ async fn process_due(db: &DatabaseConnection) -> Result<(), String> {
                 active.last_error = Set(None);
             }
             Err(e) => {
+                let truncated: String = e.chars().take(500).collect();
                 active.attempts = Set(attempts);
-                active.last_error = Set(Some(e));
+                active.last_error = Set(Some(truncated));
                 if attempts >= 5 {
                     active.status = Set("failed".to_string());
                 } else {
@@ -125,29 +222,79 @@ async fn process_due(db: &DatabaseConnection) -> Result<(), String> {
     Ok(())
 }
 
-fn visible_payload(payload: &Map<String, Value>) -> Vec<(&str, String)> {
-    payload
-        .iter()
-        .filter(|(key, _)| key.as_str() != "cap_token" && key.as_str() != "_gotcha")
-        .map(|(key, value)| {
-            let raw = match value {
-                Value::String(v) => v.clone(),
-                other => other.to_string(),
-            };
-            (key.as_str(), strip_html_tags(&raw))
-        })
-        .collect()
+fn format_payload_value(kind: Option<&str>, value: &Value) -> String {
+    if kind == Some("checkbox") {
+        let checked = match value {
+            Value::Bool(v) => *v,
+            Value::String(v) => matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes" | "agree"
+            ),
+            _ => false,
+        };
+        return if checked {
+            "已勾选".to_string()
+        } else {
+            "未勾选".to_string()
+        };
+    }
+    match value {
+        Value::String(v) => v.clone(),
+        Value::Bool(v) => {
+            if *v {
+                "是".to_string()
+            } else {
+                "否".to_string()
+            }
+        }
+        Value::Null => "—".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn visible_payload(
+    schema: Option<&FormSchema>,
+    payload: &Map<String, Value>,
+) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    let mut used = std::collections::HashSet::new();
+
+    if let Some(schema) = schema {
+        for field in &schema.fields {
+            used.insert(field.name.as_str());
+            if let Some(value) = payload.get(&field.name) {
+                rows.push((
+                    field.label_or_name().to_string(),
+                    format_payload_value(Some(field.kind.as_str()), value),
+                ));
+            }
+        }
+    }
+
+    for (key, value) in payload {
+        if used.contains(key.as_str()) || key == "cap_token" || key == "_gotcha" {
+            continue;
+        }
+        rows.push((key.clone(), format_payload_value(None, value)));
+    }
+    rows
 }
 
 fn build_bodies(
     form_name: &str,
     submission_id: &str,
+    schema: Option<&FormSchema>,
     payload: &Map<String, Value>,
+    admin_url: Option<&str>,
 ) -> (String, String) {
-    let fields = visible_payload(payload);
-    let mut plain = format!("Form: {form_name}\nSubmission: {submission_id}\n\n");
-    for (key, value) in &fields {
-        plain.push_str(&format!("{key}: {value}\n"));
+    let fields = visible_payload(schema, payload);
+    let mut plain = format!("表单: {form_name}\n提交编号: {submission_id}\n");
+    if let Some(link) = admin_url {
+        plain.push_str(&format!("查看详情: {link}\n"));
+    }
+    plain.push('\n');
+    for (label, value) in &fields {
+        plain.push_str(&format!("{label}: {value}\n"));
     }
 
     let rows = if fields.is_empty() {
@@ -155,14 +302,22 @@ fn build_bodies(
     } else {
         fields
             .iter()
-            .map(|(key, value)| {
+            .map(|(label, value)| {
                 format!(
                     "<tr><td style=\"width:34%;padding:12px 16px 12px 0;border-bottom:1px solid #eef2f7;vertical-align:top;font-size:13px;line-height:1.55;color:#64748b;\">{}</td><td style=\"padding:12px 0;border-bottom:1px solid #eef2f7;vertical-align:top;font-size:14px;line-height:1.55;color:#0f172a;white-space:pre-wrap;word-break:break-word;\">{}</td></tr>",
-                    escape_html(key),
+                    escape_html(label),
                     escape_html(value).replace('\n', "<br>")
                 )
             })
             .collect::<String>()
+    };
+
+    let cta_html = match admin_url {
+        Some(link) => format!(
+            "<tr><td style=\"padding:4px 30px 24px;\"><a href=\"{}\" style=\"display:inline-block;padding:10px 18px;border-radius:8px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;\">在后台查看详情</a></td></tr>",
+            escape_html(link)
+        ),
+        None => String::new(),
     };
 
     let form = escape_html(form_name);
@@ -191,6 +346,7 @@ fn build_bodies(
 <tr><td style="padding:0 30px 22px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0">{rows}</table>
 </td></tr>
+{cta_html}
 <tr><td style="padding:17px 30px;background:#f8fafc;border-top:1px solid #e2e8f0;">
 <div style="font-size:12px;line-height:1.8;color:#64748b;">提交编号：<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#334155;">{id}</span></div>
 <div style="font-size:12px;line-height:1.8;color:#94a3b8;">由 rform 自动发送 · 请勿直接回复此邮件</div>
@@ -202,7 +358,8 @@ fn build_bodies(
 </html>"#,
         form = form,
         id = id,
-        rows = rows
+        rows = rows,
+        cta_html = cta_html,
     );
 
     (plain, html)
@@ -213,28 +370,6 @@ fn fallback_html(plain: &str) -> String {
         "<!doctype html><html><body style=\"font-family:sans-serif;padding:24px;background:#f4f6f8;\"><pre style=\"white-space:pre-wrap;background:#fff;padding:20px;border-radius:12px;\">{}</pre></body></html>",
         escape_html(plain)
     )
-}
-
-fn strip_html_tags(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    let mut output = String::with_capacity(value.len());
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] == '<' {
-            let next = chars.get(index + 1).copied();
-            let tag_like = matches!(next, Some('/') | Some('!') | Some('?'))
-                || next.map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
-            if tag_like {
-                if let Some(offset) = chars[index + 1..].iter().position(|c| *c == '>') {
-                    index += offset + 2;
-                    continue;
-                }
-            }
-        }
-        output.push(chars[index]);
-        index += 1;
-    }
-    output
 }
 
 fn escape_html(value: &str) -> String {
@@ -261,7 +396,7 @@ async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> 
             from.parse::<Mailbox>()
                 .map_err(|e| format!("invalid SMTP_FROM: {e}"))?,
         )
-        .subject(subject);
+        .subject(sanitize_header_text(subject));
 
     let mut count = 0;
     for addr in recipients
@@ -289,10 +424,12 @@ async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> 
         AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
             .map_err(|e| format!("invalid SMTP host: {e}"))?
             .port(port)
+            .timeout(Some(SMTP_TIMEOUT))
     } else {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)
             .map_err(|e| format!("invalid SMTP host: {e}"))?
             .port(port)
+            .timeout(Some(SMTP_TIMEOUT))
     };
     if !username.is_empty() {
         transport = transport.credentials(Credentials::new(username, password));
@@ -307,32 +444,32 @@ async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{build_bodies, escape_html, strip_html_tags};
+    use super::{build_bodies, escape_html, validate_recipients};
     use serde_json::{Map, Value};
 
     #[test]
-    fn html_body_strips_user_tags() {
+    fn html_body_escapes_user_tags_losslessly() {
         let mut payload = Map::new();
         payload.insert(
             "message".to_string(),
-            Value::String("<b>应转义</b>\n<script>alert(\"x\")</script>".to_string()),
+            Value::String("<b>应转义</b>\n<script>alert(\"x\")</script>\n<a@b.com>".to_string()),
         );
-        let (plain, html) = build_bodies("反馈 <测试>", "sub-1", &payload);
+        let (plain, html) = build_bodies(
+            "反馈 <测试>",
+            "sub-1",
+            None,
+            &payload,
+            Some("https://forms.example.com/admin/submissions/sub-1"),
+        );
 
         assert!(plain.contains("反馈 <测试>"));
+        assert!(plain.contains("<a@b.com>"));
+        assert!(plain.contains("https://forms.example.com/admin/submissions/sub-1"));
         assert!(html.contains("反馈 &lt;测试&gt;"));
-        assert!(html.contains("应转义"));
-        assert!(html.contains("alert(&quot;x&quot;)"));
-        assert!(!html.contains("<b>"));
-        assert!(!html.contains("&lt;b&gt;"));
+        assert!(html.contains("&lt;b&gt;应转义&lt;/b&gt;"));
+        assert!(html.contains("&lt;a@b.com&gt;"));
         assert!(!html.contains("<script>"));
-    }
-
-    #[test]
-    fn html_tag_stripper_keeps_plain_angle_brackets() {
-        assert_eq!(strip_html_tags("<b>应转义</b>"), "应转义");
-        assert_eq!(strip_html_tags("2 < 3"), "2 < 3");
-        assert_eq!(strip_html_tags("<a href=\"x\">link</a>"), "link");
+        assert!(html.contains("在后台查看详情"));
     }
 
     #[test]
@@ -341,5 +478,13 @@ mod tests {
             escape_html("<a href=\"x\">'&'</a>"),
             "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn recipient_validator_checks_mailboxes() {
+        let ok = validate_recipients("a@example.com, b@example.com").expect("valid");
+        assert_eq!(ok.len(), 2);
+        assert!(validate_recipients("not-an-email").is_err());
+        assert!(validate_recipients("a@example.com\r\nBcc:evil@x.com").is_err());
     }
 }
