@@ -1,7 +1,11 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Host;
+
+pub const MAX_HOOKS_PER_FORM: usize = 5;
+pub const HOOK_SECRET_ENV_PREFIX: &str = "RFORM_HOOK_";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HookSettings {
@@ -107,44 +111,116 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn valid_env_name(name: &str) -> bool {
-    !name.is_empty()
+/// Only environment variables explicitly namespaced with `RFORM_HOOK_` may be
+/// referenced by hooks. This prevents exfiltrating unrelated process secrets
+/// such as `DATABASE_URL`, `POSTGRES_PASSWORD`, `SMTP_PASSWORD`, or `CAP_SECRET`.
+pub fn valid_hook_secret_env_name(name: &str) -> bool {
+    name.starts_with(HOOK_SECRET_ENV_PREFIX)
+        && name.len() > HOOK_SECRET_ENV_PREFIX.len()
         && name.len() <= 128
         && name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn private_hook_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
+pub fn is_non_global_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        // 0.0.0.0/8 ("this network")
+        || octets[0] == 0
+        // 100.64.0.0/10 (Carrier-Grade NAT / cloud internal)
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        // 192.0.0.0/24 (IETF protocol assignments)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // 198.18.0.0/15 (benchmarking)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        // 240.0.0.0/4 (reserved)
+        || octets[0] >= 240
+}
+
+pub fn is_non_global_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_global_v4(v4);
     }
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-        }
-        Ok(IpAddr::V6(ip)) => {
-            ip.is_loopback()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-        }
-        Err(_) => false,
+    let segs = ip.segments();
+    ip.is_loopback()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // 2001:db8::/32 (documentation)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        // ::ffff:0:0:0/96 (IPv4-translated)
+        || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff)
+        // 64:ff9b::/96 (NAT64 well-known prefix, can reach private v4)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+}
+
+pub fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_global_v4(v4),
+        IpAddr::V6(v6) => is_non_global_v6(v6),
     }
 }
 
-/// Validates a hook URL. HTTP is only available when HOOK_ALLOW_INSECURE is
-/// explicitly enabled for local development. HOOK_ALLOWED_HOSTS, when set,
-/// restricts destinations to an explicit host allowlist.
+fn is_local_or_internal_domain(raw_host: &str) -> bool {
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".localdomain")
+    {
+        return true;
+    }
+    // Single-label hostnames (e.g. Docker Compose service names like `db` or `redis`)
+    // are never publicly routable.
+    !host.contains('.')
+}
+
+pub fn configured_hook_allowed_hosts() -> Vec<String> {
+    std::env::var("HOOK_ALLOWED_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn is_host_explicitly_allowed(host: &str, port: Option<u16>) -> bool {
+    let normalized = host.trim().trim_end_matches('.');
+    let allowed = configured_hook_allowed_hosts();
+    allowed.iter().any(|entry| {
+        let entry = entry.trim().trim_end_matches('.');
+        if entry.eq_ignore_ascii_case(normalized) {
+            return true;
+        }
+        if let Some(p) = port {
+            let with_port = format!("{normalized}:{p}");
+            if entry.eq_ignore_ascii_case(&with_port) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Validates a hook URL. HTTP is only available when `HOOK_ALLOW_INSECURE=true`
+/// for local development. `HOOK_ALLOWED_HOSTS`, when set, restricts destinations
+/// to an explicit host (or `host:port`) allowlist.
 pub fn validate_hook_url(raw: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|_| "Hook URL 无效".to_string())?;
-    if parsed.scheme() != "https" && !(env_flag("HOOK_ALLOW_INSECURE") && parsed.scheme() == "http")
-    {
+    let allow_insecure = env_flag("HOOK_ALLOW_INSECURE");
+    if parsed.scheme() != "https" && !(allow_insecure && parsed.scheme() == "http") {
         return Err("Hook URL 必须使用 https://".to_string());
     }
     if !parsed.has_host() || parsed.username() != "" || parsed.password().is_some() {
@@ -153,20 +229,42 @@ pub fn validate_hook_url(raw: &str) -> Result<url::Url, String> {
     if parsed.fragment().is_some() {
         return Err("Hook URL 不能包含 fragment".to_string());
     }
-    let host = parsed.host_str().unwrap_or("");
-    let allowed_hosts = std::env::var("HOOK_ALLOWED_HOSTS").unwrap_or_default();
-    let allowed: Vec<&str> = allowed_hosts
-        .split(',')
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .collect();
+
+    let host_str = parsed.host_str().unwrap_or("");
+    let port = parsed.port();
+    let allowed = configured_hook_allowed_hosts();
+
     if !allowed.is_empty() {
-        if !allowed.iter().any(|v| v.eq_ignore_ascii_case(host)) {
-            return Err(format!("Hook 主机不在 HOOK_ALLOWED_HOSTS 中: {host}"));
+        if !is_host_explicitly_allowed(host_str, port) {
+            return Err(format!("Hook 主机不在 HOOK_ALLOWED_HOSTS 中: {host_str}"));
         }
-    } else if private_hook_host(host) {
-        return Err("Hook 不能指向本机或私网地址".to_string());
+        return Ok(parsed);
     }
+
+    if !allow_insecure {
+        if let Some(p) = port {
+            if p != 443 {
+                return Err(format!(
+                    "Hook 端口 {p} 不被默认允许；如需非 443 端口请配置 HOOK_ALLOWED_HOSTS"
+                ));
+            }
+        }
+    }
+
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) if is_non_global_v4(v4) => {
+            return Err("Hook 不能指向本机或私网 IPv4 地址".to_string());
+        }
+        Some(Host::Ipv6(v6)) if is_non_global_v6(v6) => {
+            return Err("Hook 不能指向本机或私网 IPv6 地址".to_string());
+        }
+        Some(Host::Domain(domain)) if is_local_or_internal_domain(domain) => {
+            return Err("Hook 不能指向本机或内网域名".to_string());
+        }
+        None => return Err("Hook URL 缺少主机名".to_string()),
+        _ => {}
+    }
+
     Ok(parsed)
 }
 
@@ -180,9 +278,12 @@ fn config_str<'a>(config: &'a serde_json::Map<String, Value>, key: &str) -> &'a 
     config.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Validates all enabled hooks for a form. Disabled hooks are kept as drafts
-/// but still need an id and a known type.
+/// Validates all hooks for a form. Disabled hooks are kept as drafts
+/// but still need an id and a known type, and total hook count is capped.
 pub fn validate_hooks(hooks: &mut [HookSettings]) -> Result<(), String> {
+    if hooks.len() > MAX_HOOKS_PER_FORM {
+        return Err(format!("每个表单最多配置 {MAX_HOOKS_PER_FORM} 个 Hook"));
+    }
     let mut ids = std::collections::HashSet::new();
     for hook in hooks.iter_mut() {
         hook.id = hook.id.trim().to_string();
@@ -210,34 +311,58 @@ pub fn validate_hooks(hooks: &mut [HookSettings]) -> Result<(), String> {
         hook.max_attempts = hook.max_attempts.clamp(1, 10);
         let config = config_object(hook)?;
 
+        if let Some(send_fields) = config.get("send_fields") {
+            let Some(arr) = send_fields.as_array() else {
+                return Err(format!("Hook {} 的 send_fields 必须是字符串数组", hook.id));
+            };
+            if arr.len() > 50 || arr.iter().any(|v| v.as_str().is_none()) {
+                return Err(format!(
+                    "Hook {} 的 send_fields 必须是最多 50 个字符串的数组",
+                    hook.id
+                ));
+            }
+        }
+
         match hook.kind.as_str() {
             "http_json" => {
                 let url = config_str(config, "url");
                 validate_hook_url(url)?;
                 let secret_ref = config_str(config, "secret_ref").trim();
-                if !secret_ref.is_empty() && !valid_env_name(secret_ref) {
+                if !secret_ref.is_empty() && !valid_hook_secret_env_name(secret_ref) {
                     return Err(format!(
-                        "Hook {} 的 secret_ref 只能包含大写字母、数字和下划线",
-                        hook.id
+                        "Hook {} 的 secret_ref 必须以 {} 开头且仅包含大写字母、数字和下划线",
+                        hook.id, HOOK_SECRET_ENV_PREFIX
                     ));
                 }
             }
             "openai_compatible" => {
                 let endpoint = config_str(config, "endpoint");
                 validate_hook_url(endpoint)?;
-                if config_str(config, "model").trim().is_empty() {
-                    return Err(format!("Hook {} 缺少 model", hook.id));
+                let model = config_str(config, "model").trim();
+                if model.is_empty() || model.len() > 128 {
+                    return Err(format!("Hook {} 的 model 无效或缺失", hook.id));
                 }
                 let api_key_ref = config_str(config, "api_key_ref").trim();
-                if !api_key_ref.is_empty() && !valid_env_name(api_key_ref) {
+                if !api_key_ref.is_empty() && !valid_hook_secret_env_name(api_key_ref) {
                     return Err(format!(
-                        "Hook {} 的 api_key_ref 只能包含大写字母、数字和下划线",
-                        hook.id
+                        "Hook {} 的 api_key_ref 必须以 {} 开头且仅包含大写字母、数字和下划线",
+                        hook.id, HOOK_SECRET_ENV_PREFIX
                     ));
                 }
                 if let Some(prompt) = config.get("system_prompt").and_then(Value::as_str) {
                     if prompt.chars().count() > 20_000 {
                         return Err(format!("Hook {} 的 system_prompt 过长", hook.id));
+                    }
+                }
+                if let Some(max_tokens) = config.get("max_tokens") {
+                    let Some(val) = max_tokens.as_u64() else {
+                        return Err(format!("Hook {} 的 max_tokens 必须为整数", hook.id));
+                    };
+                    if !(64..=1024).contains(&val) {
+                        return Err(format!(
+                            "Hook {} 的 max_tokens 必须在 64 到 1024 之间",
+                            hook.id
+                        ));
                     }
                 }
             }
@@ -246,6 +371,7 @@ pub fn validate_hooks(hooks: &mut [HookSettings]) -> Result<(), String> {
     }
     Ok(())
 }
+
 /// Validates an optional post-submission redirect URL.
 /// Allows either an absolute `http(s)://` URL with a valid host or a relative
 /// path starting with a single `/` (disallowing protocol-relative `//` URLs).
@@ -308,5 +434,57 @@ mod tests {
         h.enabled = false;
         let mut hooks = vec![h];
         assert!(validate_hooks(&mut hooks).is_ok());
+    }
+
+    #[test]
+    fn enforces_hook_secret_env_prefix() {
+        assert!(valid_hook_secret_env_name("RFORM_HOOK_LLM_KEY"));
+        assert!(!valid_hook_secret_env_name("RFORM_HOOK_"));
+        assert!(!valid_hook_secret_env_name("DATABASE_URL"));
+        assert!(!valid_hook_secret_env_name("POSTGRES_PASSWORD"));
+        assert!(!valid_hook_secret_env_name("SMTP_PASSWORD"));
+        assert!(!valid_hook_secret_env_name("CAP_SECRET"));
+        assert!(!valid_hook_secret_env_name("RFORM_LLM_API_KEY"));
+    }
+
+    #[test]
+    fn blocks_ipv6_brackets_mapped_v4_cgnat_and_local_domains() {
+        for bad in [
+            "https://[::1]/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[fe80::1]/hook",
+            "https://[fc00::1]/hook",
+            "https://127.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/hook",
+            "https://0.1.2.3/hook",
+            "https://localhost/hook",
+            "https://localhost./hook",
+            "https://foo.localhost/hook",
+            "https://metadata.google.internal/hook",
+            "https://db/hook",
+            "https://api.example.com:8443/hook",
+        ] {
+            assert!(
+                validate_hook_url(bad).is_err(),
+                "expected SSRF guard to block {bad}"
+            );
+        }
+        assert!(validate_hook_url("https://api.example.com/v1/chat/completions").is_ok());
+    }
+
+    #[test]
+    fn caps_hook_count_per_form() {
+        let mut hooks: Vec<HookSettings> = (0..6)
+            .map(|i| {
+                let mut h = hook(
+                    "http_json",
+                    serde_json::json!({"url": "https://api.example.com/hook"}),
+                );
+                h.id = format!("h{i}");
+                h
+            })
+            .collect();
+        assert!(validate_hooks(&mut hooks).is_err());
     }
 }

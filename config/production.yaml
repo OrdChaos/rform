@@ -14,7 +14,7 @@ server:
       preset: github
       overrides:
         "Content-Security-Policy": "default-src 'self'; font-src 'self' data:; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
-        "Referrer-Policy": "no-referrer"
+        "Referrer-Policy": "same-origin"
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
     remote_ip:
       enable: true

@@ -1,10 +1,13 @@
-{% extends "base.html" %}
+{% extends "auth_base.html" %}
 {% block content %}
-<div class="card card-narrow">
-  <h1>{{ status_code }}</h1>
-  <p class="error" role="alert">{{ message }}</p>
-  <div class="actions">
-    <a class="button secondary" href="/admin/forms">返回首页</a>
+<div class="auth-card">
+  <div class="auth-brand">
+    <span class="brand-mark" aria-hidden="true">rf</span>
+    <strong>rform</strong>
   </div>
+  <h1>HTTP {{ status_code }}</h1>
+  <p class="auth-subtitle">请求未能完成</p>
+  <div class="alert alert-error" role="alert">{{ message }}</div>
+  <a class="btn btn-secondary btn-block" href="/admin/forms">返回管理后台</a>
 </div>
 {% endblock %}

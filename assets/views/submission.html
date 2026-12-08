@@ -1,132 +1,199 @@
 {% extends "base.html" %}
 {% block content %}
+<nav class="breadcrumb" aria-label="面包屑">
+  <a href="/admin/forms">表单管理</a>
+  <span>/</span>
+  <a href="/admin/forms/{{ form.id }}/submissions">{{ form.name }}</a>
+  <span>/</span>
+  <span>提交详情</span>
+</nav>
+
 <div class="page-header">
-  <div>
-    <h1>提交详情</h1>
-    <p class="muted page-subtitle">{{ form.name }} · <code>{{ form.slug }}</code> · <span class="pill pill-{{ submission.status }}">{{ status_label }}</span> · <span class="pill pill-hook-{{ submission.hook_status }}">{{ hook_status_label }}</span></p>
+  <div class="page-header-main">
+    <h1>
+      提交详情
+      <span class="badge badge-{{ submission.status }}">{{ status_label }}</span>
+      <span class="badge badge-hook-{{ submission.hook_status }}">{{ hook_status_label }}</span>
+    </h1>
+    <p class="page-subtitle">表单：{{ form.name }}（<code>{{ form.slug }}</code>）</p>
   </div>
-  <div class="actions-inline">
-    <a class="button secondary" href="/admin/forms/{{ form.id }}/submissions">返回列表</a>
+  <div class="page-actions">
+    <a class="btn btn-secondary" href="/admin/forms/{{ form.id }}/submissions">返回收件箱</a>
   </div>
 </div>
 
-<div class="card">
-  <p class="muted">
-    ID: <code>{{ submission.id }}</code>
-    · <time data-local-time datetime="{{ submission.created_at }}">{{ submission.created_at }}</time>
-    · IP: {{ submission.ip | default(value='—') }}
-  </p>
-  {% if submission.user_agent %}
-    <p class="muted">UA: <code>{{ submission.user_agent }}</code></p>
-  {% endif %}
+<div class="detail-grid">
+  <div class="detail-main">
+    <section class="panel">
+      <div class="meta-strip">
+        <div class="meta-item">
+          <span class="meta-label">提交 ID</span>
+          <span class="meta-value">
+            <code>{{ submission.id }}</code>
+            <button type="button" class="btn-ghost btn-sm" data-copy-text="{{ submission.id }}">复制</button>
+          </span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-label">提交时间</span>
+          <span class="meta-value"><time data-local-time datetime="{{ submission.created_at }}">{{ submission.created_at }}</time></span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-label">来源 IP</span>
+          <span class="meta-value num">{{ submission.ip | default(value='—') }}</span>
+        </div>
+      </div>
 
-  <h2>提交内容</h2>
-  {% if payload_rows | length == 0 %}
-    <p class="muted">没有可展示的字段。</p>
-  {% else %}
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th class="col-field">字段</th><th>内容</th></tr></thead>
-        <tbody>
-        {% for row in payload_rows %}
-          <tr>
-            <td>
-              <strong>{{ row.label }}</strong>
-              <div class="muted"><code>{{ row.name }}</code> · {{ row.kind }}</div>
-            </td>
-            <td class="cell-pre">{{ row.value }}</td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  {% endif %}
-
-  <details class="details-block">
-    <summary class="muted">查看原始 JSON</summary>
-    <pre>{{ payload_pretty }}</pre>
-  </details>
-
-
-  <h2>异步审核</h2>
-  <p>
-    审核状态：
-    <span class="pill pill-hook-{{ submission.hook_status }}">{{ hook_status_label }}</span>
-  </p>
-  {% if hook_jobs | length > 0 %}
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Hook</th><th>状态</th><th>次数</th><th>结果</th></tr></thead>
-        <tbody>
-        {% for job in hook_jobs %}
-          <tr>
-            <td><strong>{{ job.hook_id }}</strong><div class="muted"><code>{{ job.hook_type }}</code></div></td>
-            <td><span class="pill pill-hook-{{ job.status }}">{{ job.status_label }}</span></td>
-            <td>{{ job.attempts }}</td>
-            <td>
-              {% if job.reason %}<div>{{ job.reason }}</div>{% endif %}
-              {% if job.labels %}<div class="muted">标签：{{ job.labels }}</div>{% endif %}
-              {% if job.last_error %}<div class="muted">错误：{{ job.last_error }}</div>{% endif %}
-              {% if not job.reason and not job.last_error and not job.labels %}<span class="muted">—</span>{% endif %}
-            </td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  {% else %}
-    <p class="muted">该提交没有异步 Hook 任务。</p>
-  {% endif %}
-  {% if submission.hook_status != 'none' %}
-    <div class="actions-inline hook-actions">
-      {% if submission.hook_status != 'approved' %}
-      <form method="post" action="/admin/submissions/{{ submission.id }}/hook">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <input type="hidden" name="decision" value="approve">
-        <button type="submit">人工通过并发通知</button>
-      </form>
+      <div class="panel-body panel-body-flush">
+      {% if payload_rows | length == 0 %}
+        <div class="empty-state">
+          <p class="empty-state-desc">没有可展示的字段。</p>
+        </div>
+      {% else %}
+        <table class="kv-table">
+          <tbody>
+          {% for row in payload_rows %}
+            <tr>
+              <th>
+                <div>{{ row.label }}</div>
+                <div class="cell-sub"><code>{{ row.name }}</code> · {{ row.kind }}</div>
+              </th>
+              <td class="cell-pre">{{ row.value }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
       {% endif %}
-      {% if submission.hook_status != 'rejected' %}
-      <form method="post" action="/admin/submissions/{{ submission.id }}/hook">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <input type="hidden" name="decision" value="reject">
-        <button type="submit" class="danger-outline">人工拒绝</button>
-      </form>
+      </div>
+
+      {% if submission.user_agent %}
+      <details class="details-clean">
+        <summary>客户端 User-Agent</summary>
+        <pre>{{ submission.user_agent }}</pre>
+      </details>
       {% endif %}
-      <form method="post" action="/admin/submissions/{{ submission.id }}/hook">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <input type="hidden" name="decision" value="retry">
-        <button type="submit" class="secondary">重新审核</button>
-      </form>
-    </div>
-  {% endif %}
 
-  <h2>处理</h2>
-  <form method="post" action="/admin/submissions/{{ submission.id }}">
-    <input type="hidden" name="_csrf" value="{{ csrf }}">
-    <label for="status">状态</label>
-    <select id="status" name="status">
-      {% for st in statuses %}
-        <option value="{{ st.value }}" {% if submission.status == st.value %}selected{% endif %}>{{ st.label }}</option>
-      {% endfor %}
-    </select>
-    <label for="notes">备注（最多 10000 字符）</label>
-    <textarea id="notes" name="notes" maxlength="10000">{{ submission.notes | default(value='') }}</textarea>
-    <div class="actions">
-      <button type="submit" name="after" value="stay">保存</button>
-      <button type="submit" name="after" value="list" class="secondary">保存并返回列表</button>
-    </div>
-  </form>
+      <details class="details-clean">
+        <summary>查看原始 JSON</summary>
+        <pre>{{ payload_pretty }}</pre>
+      </details>
+    </section>
 
-  <div class="danger-zone">
-    <div>
-      <strong>删除此提交</strong>
-      <div class="muted">永久删除此条提交记录，操作不可恢复。</div>
-    </div>
-    <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/delete">
-      <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <button type="submit" class="danger-outline" data-confirm="确认永久删除提交 {{ submission.id }}？">删除提交</button>
-    </form>
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">异步审核（Hook）</h2>
+          <p class="panel-desc">聚合状态：<span class="badge badge-hook-{{ submission.hook_status }}">{{ hook_status_label }}</span></p>
+        </div>
+        {% if submission.hook_status != 'none' or has_enabled_hooks %}
+        <div class="btn-group">
+          {% if submission.hook_status != 'approved' %}
+          <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/hook">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <input type="hidden" name="decision" value="approve">
+            <button type="submit" class="btn-primary btn-sm">人工通过</button>
+          </form>
+          {% endif %}
+          {% if submission.hook_status != 'rejected' %}
+          <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/hook">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <input type="hidden" name="decision" value="reject">
+            <button type="submit" class="btn-danger-outline btn-sm" data-confirm="确认将该提交标记为人工拒绝？">人工拒绝</button>
+          </form>
+          {% endif %}
+          {% if has_enabled_hooks %}
+          <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/hook">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <input type="hidden" name="decision" value="retry">
+            <button type="submit" class="btn-secondary btn-sm" data-confirm="确认按当前表单 Hook 配置重新执行审核？">重新审核</button>
+          </form>
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+
+      <div class="panel-body panel-body-flush">
+      {% if hook_jobs | length > 0 %}
+        <div class="table-wrap">
+          <table class="data-table align-top">
+            <thead>
+              <tr>
+                <th>Hook</th>
+                <th>状态</th>
+                <th>次数</th>
+                <th>更新时间</th>
+                <th>结果 / 错误</th>
+              </tr>
+            </thead>
+            <tbody>
+            {% for job in hook_jobs %}
+              <tr>
+                <td class="cell-nowrap">
+                  <div class="cell-title">{{ job.hook_id }}</div>
+                  <div class="cell-sub"><code>{{ job.hook_type }}</code></div>
+                </td>
+                <td class="cell-nowrap"><span class="badge badge-hook-{{ job.status }}">{{ job.status_label }}</span></td>
+                <td class="cell-nowrap num">{{ job.attempts }}</td>
+                <td class="cell-muted cell-nowrap"><time data-local-time datetime="{{ job.updated_at }}">{{ job.updated_at }}</time></td>
+                <td class="cell-pre">
+                  {% if job.reason %}<div>{{ job.reason }}</div>{% endif %}
+                  {% if job.labels %}<div class="cell-sub">标签：{{ job.labels }}</div>{% endif %}
+                  {% if job.last_error %}<div class="cell-sub">错误：{{ job.last_error }}</div>{% endif %}
+                  {% if not job.reason and not job.last_error and not job.labels %}<span class="muted">—</span>{% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <div class="panel-body">
+          <span class="muted">该提交没有异步 Hook 执行记录。</span>
+        </div>
+      {% endif %}
+      </div>
+    </section>
   </div>
+
+  <aside class="detail-side">
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">处理与备注</h2>
+      </div>
+      <form method="post" action="/admin/submissions/{{ submission.id }}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="panel-body stack">
+          <div class="field">
+            <label class="field-label" for="status">处理状态</label>
+            <select id="status" name="status">
+              {% for st in statuses %}
+                <option value="{{ st.value }}" {% if submission.status == st.value %}selected{% endif %}>{{ st.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="notes">内部备注</label>
+            <textarea id="notes" name="notes" maxlength="10000" placeholder="记录跟进情况或处理说明…">{{ submission.notes | default(value='') }}</textarea>
+          </div>
+          <div class="stack-sm">
+            <button type="submit" name="after" value="stay" class="btn-primary btn-block">保存</button>
+            <button type="submit" name="after" value="list" class="btn-secondary btn-block">保存并返回列表</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel panel-danger">
+      <div class="panel-header">
+        <h2 class="panel-title">删除记录</h2>
+      </div>
+      <div class="panel-body stack-sm">
+        <p class="muted">永久删除此条提交及关联的 Hook 与邮件记录，操作不可恢复。</p>
+        <form method="post" action="/admin/submissions/{{ submission.id }}/delete">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <button type="submit" class="btn-danger-outline btn-block" data-confirm="确认永久删除提交 {{ submission.id }}？">删除此提交</button>
+        </form>
+      </div>
+    </section>
+  </aside>
 </div>
 {% endblock %}

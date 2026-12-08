@@ -1,35 +1,59 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="page-header">
-  <h1>查找提交</h1>
-  <a class="button secondary" href="/admin/forms">返回表单</a>
+  <div class="page-header-main">
+    <h1>提交查找</h1>
+    <p class="page-subtitle">输入完整提交 UUID，或至少 8 位前缀快速定位记录。</p>
+  </div>
 </div>
-<div class="card">
-  <p class="muted">输入完整提交 ID，或至少 8 位前缀。</p>
-  <form class="search-form" method="get" action="/admin/submissions">
-    <div class="grow">
-      <label for="q">提交 ID</label>
-      <input id="q" name="q" value="{{ query }}" placeholder="例如 e4286016-9e8a-4557-9b5a-bd4e97e382ce" autofocus>
-    </div>
-    <button type="submit">查找</button>
-  </form>
-  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-  {% if matches | length > 0 %}
-    <h2>匹配结果</h2>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>提交 ID</th><th>状态</th><th>时间</th></tr></thead>
-        <tbody>
-        {% for item in matches %}
-          <tr>
-            <td><a href="/admin/submissions/{{ item.id }}"><code>{{ item.id }}</code></a></td>
-            <td><span class="pill pill-{{ item.status }}">{{ item.status_label }}</span></td>
-            <td class="muted cell-nowrap"><time data-local-time datetime="{{ item.created_at }}">{{ item.created_at }}</time></td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  {% endif %}
-</div>
+
+<section class="panel">
+  <div class="panel-body">
+    <form class="form-grid" method="get" action="/admin/submissions">
+      <div class="field span-2">
+        <label class="field-label" for="q">提交 ID</label>
+        <div class="input-action-row">
+          <input id="q" name="q" type="search" value="{{ query }}" placeholder="例如 e4286016-9e8a-4557-9b5a-bd4e97e382ce" autofocus>
+          <button type="submit" class="btn-primary">查找</button>
+        </div>
+      </div>
+    </form>
+  </div>
+</section>
+
+{% if error %}
+  <div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if matches | length > 0 %}
+<section class="panel">
+  <div class="panel-header">
+    <h2 class="panel-title">匹配结果（{{ matches | length }}）</h2>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>提交 ID</th>
+          <th>处理状态</th>
+          <th>审核状态</th>
+          <th>创建时间</th>
+          <th class="cell-right">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for item in matches %}
+        <tr>
+          <td class="cell-nowrap"><a href="/admin/submissions/{{ item.id }}"><code>{{ item.id }}</code></a></td>
+          <td class="cell-nowrap"><span class="badge badge-{{ item.status }}">{{ item.status_label }}</span></td>
+          <td class="cell-nowrap"><span class="badge badge-hook-{{ item.hook_status }}">{{ item.hook_status_label }}</span></td>
+          <td class="cell-muted cell-nowrap"><time data-local-time datetime="{{ item.created_at }}">{{ item.created_at }}</time></td>
+          <td class="cell-right cell-nowrap"><a class="btn btn-secondary btn-sm" href="/admin/submissions/{{ item.id }}">查看详情</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
 {% endblock %}

@@ -1,51 +1,67 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="page-header">
-  <h1>表单</h1>
-  <a class="button" href="/admin/forms/new">新建表单</a>
+  <div class="page-header-main">
+    <h1>表单管理</h1>
+    <p class="page-subtitle">管理公开表单结构、防垃圾校验、异步审核 Hook 与提交收件箱。</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn-primary" href="/admin/forms/new">新建表单</a>
+  </div>
 </div>
-<div class="card">
+
+<section class="panel">
 {% if forms | length == 0 %}
-  <p class="muted">还没有表单，点击右上角「新建表单」创建第一个表单。</p>
+  <div class="empty-state">
+    <p class="empty-state-title">还没有任何表单</p>
+    <p class="empty-state-desc">创建第一个表单后，即可获取公开提交端点和前端接入代码。</p>
+    <a class="btn btn-primary" href="/admin/forms/new">新建表单</a>
+  </div>
 {% else %}
   <div class="table-wrap">
-    <table>
+    <table class="data-table">
       <thead>
         <tr>
-          <th>名称</th>
+          <th>表单</th>
           <th>Slug</th>
           <th>状态</th>
-          <th>提交数</th>
+          <th>提交 / 待办</th>
           <th>创建时间</th>
-          <th>操作</th>
+          <th class="cell-right">操作</th>
         </tr>
       </thead>
       <tbody>
       {% for form in forms %}
         <tr>
           <td>
-            <strong>{{ form.name }}</strong>
-            {% if form.description %}<div class="muted">{{ form.description }}</div>{% endif %}
+            <div class="cell-title"><a href="/admin/forms/{{ form.id }}/submissions">{{ form.name }}</a></div>
+            {% if form.description %}<div class="cell-sub">{{ form.description }}</div>{% endif %}
           </td>
-          <td><code>{{ form.slug }}</code></td>
-          <td>
+          <td class="cell-nowrap"><code>{{ form.slug }}</code></td>
+          <td class="cell-nowrap">
             {% if form.is_active %}
-              <span class="pill pill-active">启用</span>
+              <span class="badge badge-active"><span class="badge-dot"></span>启用</span>
             {% else %}
-              <span class="pill pill-inactive">停用</span>
+              <span class="badge badge-inactive"><span class="badge-dot"></span>停用</span>
             {% endif %}
           </td>
           <td class="cell-nowrap">
-            <a href="/admin/forms/{{ form.id }}/submissions">{{ form.total_count }}</a>
-            {% if form.unread_count > 0 %}
-              <span class="pill pill-new">{{ form.unread_count }} 未读</span>
-            {% endif %}
+            <div class="cell-badges">
+              <a class="num" href="/admin/forms/{{ form.id }}/submissions">{{ form.total_count }} 条</a>
+              {% if form.unread_count > 0 %}
+                <a class="badge badge-new" href="/admin/forms/{{ form.id }}/submissions?status=new">{{ form.unread_count }} 未读</a>
+              {% endif %}
+              {% if form.review_count > 0 %}
+                <a class="badge badge-hook-needs_review" href="/admin/forms/{{ form.id }}/submissions?hook_status=needs_review">{{ form.review_count }} 待复核</a>
+              {% endif %}
+            </div>
           </td>
-          <td class="muted cell-nowrap"><time data-local-time datetime="{{ form.created_at }}">{{ form.created_at }}</time></td>
-          <td class="cell-nowrap">
-            <a href="/admin/forms/{{ form.id }}">编辑</a>
-            <span class="muted">·</span>
-            <a href="/admin/forms/{{ form.id }}/submissions">提交记录</a>
+          <td class="cell-muted cell-nowrap"><time data-local-time datetime="{{ form.created_at }}">{{ form.created_at }}</time></td>
+          <td class="cell-nowrap cell-right">
+            <div class="btn-group-tight">
+              <a class="btn btn-secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions">收件箱</a>
+              <a class="btn btn-ghost btn-sm" href="/admin/forms/{{ form.id }}">配置</a>
+            </div>
           </td>
         </tr>
       {% endfor %}
@@ -53,5 +69,5 @@
     </table>
   </div>
 {% endif %}
-</div>
+</section>
 {% endblock %}

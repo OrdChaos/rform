@@ -86,6 +86,11 @@ grep -qi 'content-type: text/html' /tmp/rform-smoke-csrf.headers
 cors=$(curl -sSI -X OPTIONS "$BASE/api/forms/$slug/submit" -H "Origin: $ORIGIN" -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type')
 grep -qi "access-control-allow-origin: $ORIGIN" <<<"$cors"
 
+meta_cors=$(curl -sSI -X OPTIONS "$BASE/api/forms/$slug" -H "Origin: $ORIGIN" -H 'Access-Control-Request-Method: GET')
+grep -qi "access-control-allow-origin: $ORIGIN" <<<"$meta_cors"
+curl -fsS "$BASE/api/forms/$slug" | grep -q "\"slug\":\"$slug\""
+
+curl -fsS -b "$COOKIE" "$BASE/admin/hooks" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/admin/audit" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/admin/outbox" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/admin/account" >/dev/null
