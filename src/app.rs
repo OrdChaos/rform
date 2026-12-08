@@ -15,10 +15,24 @@ use uuid::Uuid;
 
 use crate::controllers;
 use crate::models::admins;
-use crate::services::auth::hash_password;
+use crate::services::auth::hash_password_async;
 use crate::services::email;
 
+const MIN_PASSWORD_LEN: usize = 12;
+
 pub struct App;
+
+fn read_bootstrap_password() -> String {
+    if let Ok(path) = std::env::var("ADMIN_PASSWORD_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if let Ok(content) = std::fs::read_to_string(trimmed) {
+                return content.trim_end_matches(['\r', '\n']).to_string();
+            }
+        }
+    }
+    std::env::var("ADMIN_PASSWORD").unwrap_or_default()
+}
 
 #[async_trait]
 impl Hooks for App {
@@ -62,23 +76,44 @@ impl Hooks for App {
         email::spawn_worker(ctx.db.clone());
         let count = admins::Entity::find().count(&ctx.db).await?;
         if count > 0 {
+            if !std::env::var("ADMIN_PASSWORD")
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tracing::warn!(
+                    "An admin account already exists; remove ADMIN_PASSWORD from environment for better security."
+                );
+            }
             return Ok(());
         }
 
         let email = std::env::var("ADMIN_EMAIL").unwrap_or_default();
-        let password = std::env::var("ADMIN_PASSWORD").unwrap_or_default();
+        let password = read_bootstrap_password();
         if email.trim().is_empty() || password.is_empty() {
             tracing::warn!(
-                "No admin exists. Set ADMIN_EMAIL and ADMIN_PASSWORD before first start."
+                "No admin exists. Set ADMIN_EMAIL and ADMIN_PASSWORD (or ADMIN_PASSWORD_FILE) before first start."
             );
             return Ok(());
         }
-        if password.len() < 8 {
-            tracing::warn!("ADMIN_PASSWORD must be at least 8 characters");
+        if password.len() < MIN_PASSWORD_LEN {
+            tracing::warn!(
+                min_len = MIN_PASSWORD_LEN,
+                "ADMIN_PASSWORD is too short; refusing to create initial admin"
+            );
+            return Ok(());
+        }
+        if matches!(ctx.environment, Environment::Production)
+            && matches!(
+                password.as_str(),
+                "change-me-please" | "rform-local-test-123"
+            )
+        {
+            tracing::error!("Refusing to bootstrap production admin with an example password");
             return Ok(());
         }
 
-        let password_hash = hash_password(&password)
+        let password_hash = hash_password_async(password)
+            .await
             .map_err(|e| Error::BadRequest(format!("could not hash admin password: {e}")))?;
         admins::Entity::insert(admins::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
@@ -88,7 +123,7 @@ impl Hooks for App {
         })
         .exec(&ctx.db)
         .await?;
-        tracing::info!(email = %email.trim(), "created initial admin");
+        tracing::info!(email = %email.trim().to_ascii_lowercase(), "created initial admin");
         Ok(())
     }
 }

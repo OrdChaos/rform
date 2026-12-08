@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <h1>账号与安全</h1>
+  <a class="button secondary" href="/admin/forms">返回表单</a>
+</div>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+<div class="card">
+  <h2>修改密码</h2>
+  <p class="muted">密码长度至少 12 位。修改密码后将自动吊销其他设备的登录会话。</p>
+  <form method="post" action="/admin/account/password">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <label for="current_password">当前密码</label>
+    <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+    <label for="new_password">新密码</label>
+    <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+    <label for="confirm_password">确认新密码</label>
+    <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+    <div class="actions"><button type="submit">更新密码</button></div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>会话管理</h2>
+  <p class="muted">当前账号共有 <strong>{{ active_sessions }}</strong> 个有效登录会话。</p>
+  <form method="post" action="/admin/logout-all">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <button type="submit" class="danger-outline" data-confirm="确认退出所有设备？当前浏览器也将立即登出。">退出所有设备</button>
+  </form>
+</div>
+{% endblock %}

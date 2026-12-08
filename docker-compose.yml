@@ -10,15 +10,27 @@ services:
   app:
     image: ${RFORM_IMAGE:-ghcr.io/ordchaos/rform:latest}
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
-      TZ: Asia/Shanghai
-      DATABASE_URL: postgres://rform:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/rform
+      TZ: ${TZ:-UTC}
+      # If POSTGRES_PASSWORD contains URL-reserved characters (@:/#?), set DATABASE_URL directly with percent-encoding.
+      DATABASE_URL: ${DATABASE_URL:-postgres://rform:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/rform}
       BINDING: 0.0.0.0
       PORT: 5150
       APP_URL: ${APP_URL:-https://forms.example.com}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:?set CORS_ALLOW_ORIGINS}
       COOKIE_SECURE: "true"
-      ADMIN_EMAIL: ${ADMIN_EMAIL:?set ADMIN_EMAIL}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      # Initial admin bootstrap only. After the first start creates the admin,
+      # you may remove ADMIN_PASSWORD from .env.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       CAP_ENABLED: ${CAP_ENABLED:-false}
       CAP_VERIFY_URL: ${CAP_VERIFY_URL:-}
       CAP_SECRET: ${CAP_SECRET:-}
@@ -29,6 +41,7 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
       NOTIFY_EMAIL: ${NOTIFY_EMAIL:-}
+      OUTBOX_RETENTION_DAYS: ${OUTBOX_RETENTION_DAYS:-30}
     ports:
       - "127.0.0.1:8090:5150"
     expose:
@@ -51,7 +64,8 @@ services:
       POSTGRES_USER: rform
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     volumes:
-      - rform_db:/var/lib/postgresql/data
+      # PostgreSQL 18+ official images store cluster data under /var/lib/postgresql.
+      - rform_db:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rform -d rform"]
       interval: 10s

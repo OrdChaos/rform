@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
 use chrono::Utc;
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
+use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -18,18 +19,96 @@ use crate::services::{cap, email, ratelimit, schema, settings::FormSettings};
 const MAX_BODY: usize = 16 * 1024;
 
 pub fn routes() -> Routes {
-    Routes::new().post("/api/forms/{slug}/submit", submit)
+    Routes::new()
+        .post("/api/forms/{slug}/submit", submit)
+        .options("/api/forms/{slug}/submit", preflight)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
-fn json_error(status: StatusCode, message: &str) -> Response {
-    (
-        status,
-        Json(json!({
-            "ok": false,
-            "error": message,
-        })),
-    )
-        .into_response()
+fn allowed_origins(env: &Environment) -> Vec<String> {
+    if let Ok(raw) = std::env::var("CORS_ALLOW_ORIGINS") {
+        return raw
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .collect();
+    }
+    match env {
+        Environment::Development | Environment::Test => vec!["http://localhost:4321".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+fn apply_cors_headers(response: &mut Response, request_headers: &HeaderMap, env: &Environment) {
+    let headers = response.headers_mut();
+    headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    let Some(origin) = request_headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return;
+    };
+    let allowed = allowed_origins(env);
+    if !allowed.iter().any(|o| o == origin) {
+        return;
+    }
+    if let Ok(origin_val) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("POST, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("content-type"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+    }
+}
+
+async fn preflight(State(ctx): State<AppContext>, headers: HeaderMap) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+fn json_error(status: StatusCode, code: &str, message: &str, field: Option<&str>) -> Response {
+    let mut body = json!({
+        "ok": false,
+        "code": code,
+        "error": message,
+    });
+    if let Some(field) = field {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("field".to_string(), Value::String(field.to_string()));
+        }
+    }
+    (status, Json(body)).into_response()
+}
+
+fn honeypot_triggered(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn wants_redirect(content_type: &str, headers: &HeaderMap, redirect_url: &str) -> bool {
+    if redirect_url.trim().is_empty()
+        || !content_type.starts_with("application/x-www-form-urlencoded")
+    {
+        return false;
+    }
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    !accept.contains("application/json")
 }
 
 async fn submit(
@@ -39,24 +118,34 @@ async fn submit(
     remote: RemoteIP,
     body: Bytes,
 ) -> Result<Response> {
+    let mut response = submit_inner(&ctx, &slug, &headers, remote, body).await?;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    Ok(response)
+}
+
+async fn submit_inner(
+    ctx: &AppContext,
+    slug: &str,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+    body: Bytes,
+) -> Result<Response> {
     if body.len() > MAX_BODY {
         return Ok(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
             "payload too large",
+            None,
         ));
     }
 
-    let ip = ratelimit::client_ip(&headers, remote);
+    let ip = ratelimit::client_ip(headers, remote);
     if !ratelimit::allow(&format!("submit:global:{ip}"), 60, Duration::from_secs(60)) {
         return Ok(json_error(
             StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
             "too many requests",
-        ));
-    }
-    if !ratelimit::allow(&format!("submit:{slug}:{ip}"), 10, Duration::from_secs(60)) {
-        return Ok(json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many requests",
+            None,
         ));
     }
 
@@ -65,14 +154,39 @@ async fn submit(
         .one(&ctx.db)
         .await?
     else {
-        return Ok(json_error(StatusCode::NOT_FOUND, "form not found"));
+        return Ok(json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "form not found",
+            None,
+        ));
     };
     if !form.is_active {
-        return Ok(json_error(StatusCode::NOT_FOUND, "form disabled"));
+        return Ok(json_error(
+            StatusCode::NOT_FOUND,
+            "form_disabled",
+            "form disabled",
+            None,
+        ));
+    }
+
+    // Per-form rate limit keyed by existing form.id so random nonexistent slugs
+    // cannot exhaust rate-limiter memory.
+    if !ratelimit::allow(
+        &format!("submit:{}:{ip}", form.id),
+        10,
+        Duration::from_secs(60),
+    ) {
+        return Ok(json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+            None,
+        ));
     }
 
     let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
@@ -82,10 +196,19 @@ async fn submit(
             Ok(_) => {
                 return Ok(json_error(
                     StatusCode::BAD_REQUEST,
+                    "invalid_body",
                     "body must be an object",
+                    None,
                 ));
             }
-            Err(_) => return Ok(json_error(StatusCode::BAD_REQUEST, "invalid json")),
+            Err(_) => {
+                return Ok(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    "invalid json",
+                    None,
+                ));
+            }
         }
     } else if content_type.starts_with("application/x-www-form-urlencoded") {
         match serde_urlencoded::from_bytes::<HashMap<String, String>>(&body) {
@@ -93,34 +216,46 @@ async fn submit(
                 .into_iter()
                 .map(|(key, value)| (key, Value::String(value)))
                 .collect(),
-            Err(_) => return Ok(json_error(StatusCode::BAD_REQUEST, "invalid form data")),
+            Err(_) => {
+                return Ok(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_form",
+                    "invalid form data",
+                    None,
+                ));
+            }
         }
     } else {
         return Ok(json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
             "unsupported content type",
+            None,
         ));
     };
 
     let settings = FormSettings::from_value(&form.settings);
-    let schema = match schema::parse_schema(&form.schema) {
-        Ok(schema) => schema,
+    let form_schema = match schema::parse_schema(&form.schema) {
+        Ok(parsed) => parsed,
         Err(e) => {
             tracing::error!(error = %e, form = %form.slug, "invalid form schema");
             return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_schema",
                 "invalid form schema",
+                None,
             ));
         }
     };
 
     let honeypot = settings.honeypot.trim();
-    if !honeypot.is_empty() {
-        if let Some(Value::String(value)) = payload.get(honeypot) {
-            if !value.trim().is_empty() {
-                return Ok((StatusCode::OK, Json(json!({"ok": true}))).into_response());
-            }
+    if !honeypot.is_empty() && honeypot_triggered(payload.get(honeypot)) {
+        if wants_redirect(content_type, headers, &settings.success_redirect_url) {
+            return Ok(Redirect::to(&settings.success_redirect_url).into_response());
         }
+        // Return a synthetic UUID matching normal responses so bots cannot fingerprint the honeypot.
+        let fake_id = Uuid::new_v4().to_string();
+        return Ok((StatusCode::OK, Json(json!({"ok": true, "id": fake_id}))).into_response());
     }
 
     if settings.cap_enabled {
@@ -128,7 +263,9 @@ async fn submit(
             tracing::error!(form = %form.slug, "form requires Cap but CAP_ENABLED is false");
             return Ok(json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
+                "captcha_unavailable",
                 "captcha unavailable",
+                None,
             ));
         }
         let token = payload
@@ -137,28 +274,43 @@ async fn submit(
             .unwrap_or("")
             .to_string();
         if !cap::verify(&token).await {
-            return Ok(json_error(StatusCode::FORBIDDEN, "captcha_failed"));
+            return Ok(json_error(
+                StatusCode::FORBIDDEN,
+                "captcha_failed",
+                "captcha_failed",
+                Some("cap_token"),
+            ));
         }
     }
 
-    if let Err(e) = schema::validate_payload(&schema, &payload) {
-        return Ok(json_error(StatusCode::BAD_REQUEST, &e));
+    payload.remove("cap_token");
+    if !honeypot.is_empty() {
+        payload.remove(honeypot);
     }
 
-    payload.remove("cap_token");
-    payload.remove(honeypot);
+    let sanitized = match schema::validate_and_sanitize_payload(&form_schema, &payload) {
+        Ok(sanitized) => sanitized,
+        Err(err) => {
+            return Ok(json_error(
+                StatusCode::BAD_REQUEST,
+                err.code,
+                &err.message,
+                Some(&err.field),
+            ));
+        }
+    };
 
     let id = Uuid::new_v4().to_string();
     let now = Utc::now();
     let user_agent = headers
-        .get(axum::http::header::USER_AGENT)
+        .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.chars().take(512).collect::<String>());
 
     let model = submissions::ActiveModel {
         id: Set(id.clone()),
         form_id: Set(form.id.clone()),
-        payload: Set(Value::Object(payload.clone())),
+        payload: Set(Value::Object(sanitized.clone())),
         ip: Set(Some(ip)),
         user_agent: Set(user_agent),
         status: Set("new".to_string()),
@@ -168,17 +320,26 @@ async fn submit(
     };
     submissions::Entity::insert(model).exec(&ctx.db).await?;
 
+    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
     if let Err(e) = email::enqueue(
         &ctx.db,
-        &form.name,
-        &form.id,
-        &id,
-        &settings.notify_emails,
-        &payload,
+        email::EnqueueEmail {
+            form_name: &form.name,
+            form_id: &form.id,
+            submission_id: &id,
+            recipients: &settings.notify_emails,
+            schema: Some(&form_schema),
+            payload: &sanitized,
+            app_url: &app_url,
+        },
     )
     .await
     {
         tracing::warn!(error = %e, "could not enqueue notification email");
+    }
+
+    if wants_redirect(content_type, headers, &settings.success_redirect_url) {
+        return Ok(Redirect::to(&settings.success_redirect_url).into_response());
     }
 
     Ok((StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response())

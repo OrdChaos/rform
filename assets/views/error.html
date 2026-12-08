@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card card-narrow">
+  <h1>{{ status_code }}</h1>
+  <p class="error" role="alert">{{ message }}</p>
+  <div class="actions">
+    <a class="button secondary" href="/admin/forms">返回首页</a>
+  </div>
+</div>
+{% endblock %}

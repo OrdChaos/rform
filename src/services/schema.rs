@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -14,6 +16,19 @@ pub struct Field {
     pub max_length: usize,
     #[serde(default)]
     pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    pub field: String,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 fn default_type() -> String {
@@ -55,15 +70,39 @@ pub fn default_schema_value() -> Value {
     })
 }
 
+pub fn valid_field_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if matches!(name, "cap_token" | "_csrf" | "field_count") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
 pub fn parse_schema(value: &Value) -> Result<FormSchema, String> {
     let schema: FormSchema =
         serde_json::from_value(value.clone()).map_err(|e| format!("表单 schema 无效: {e}"))?;
     if schema.fields.is_empty() {
         return Err("表单至少需要一个字段".to_string());
     }
+    let mut seen = std::collections::HashSet::new();
     for field in &schema.fields {
-        if field.name.trim().is_empty() {
+        let name = field.name.trim();
+        if name.is_empty() {
             return Err("字段名不能为空".to_string());
+        }
+        if !valid_field_name(name) {
+            return Err(format!(
+                "字段名 {} 无效（仅支持字母、数字、下划线和连字符，且不能使用保留名）",
+                field.name
+            ));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!("字段名重复: {name}"));
         }
         if field.max_length == 0 || field.max_length > 20_000 {
             return Err(format!("字段 {} 的 max_length 无效", field.name));
@@ -74,60 +113,145 @@ pub fn parse_schema(value: &Value) -> Result<FormSchema, String> {
         ) {
             return Err(format!("字段 {} 的类型不支持", field.name));
         }
+        if field.kind == "select" && field.options.is_empty() {
+            return Err(format!("下拉字段 {} 至少需要一个选项", field.name));
+        }
     }
     Ok(schema)
 }
 
-pub fn validate_payload(schema: &FormSchema, payload: &Map<String, Value>) -> Result<(), String> {
+fn is_valid_email(value: &str) -> bool {
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(addr) = lettre::Address::from_str(value) else {
+        return false;
+    };
+    let domain = addr.domain();
+    !domain.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+}
+
+fn is_valid_http_url(value: &str) -> bool {
+    if value.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    match url::Url::parse(value) {
+        Ok(parsed) => matches!(parsed.scheme(), "http" | "https") && parsed.has_host(),
+        Err(_) => false,
+    }
+}
+
+/// Validates submitted payload against `schema` and returns a clean, whitelisted
+/// map containing only fields defined in the schema with normalized types.
+/// Prevents arbitrary extra-field injection and non-string type-confusion bypasses.
+pub fn validate_and_sanitize_payload(
+    schema: &FormSchema,
+    payload: &Map<String, Value>,
+) -> Result<Map<String, Value>, ValidationError> {
+    let mut sanitized = Map::new();
+
     for field in &schema.fields {
         let raw = payload.get(&field.name);
 
         if field.kind == "checkbox" {
             let checked = match raw {
+                None | Some(Value::Null) => false,
                 Some(Value::Bool(value)) => *value,
-                Some(Value::String(value)) => matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "on" | "true" | "yes" | "agree"
-                ),
-                _ => false,
+                Some(Value::String(value)) => match value.trim().to_ascii_lowercase().as_str() {
+                    "1" | "on" | "true" | "yes" | "agree" => true,
+                    "" | "0" | "off" | "false" | "no" => false,
+                    _ => {
+                        return Err(ValidationError {
+                            field: field.name.clone(),
+                            code: "invalid_type",
+                            message: format!("{} 格式无效", field.label_or_name()),
+                        });
+                    }
+                },
+                _ => {
+                    return Err(ValidationError {
+                        field: field.name.clone(),
+                        code: "invalid_type",
+                        message: format!("{} 格式无效", field.label_or_name()),
+                    });
+                }
             };
             if field.required && !checked {
-                return Err(format!("{} 必须勾选", field.label_or_name()));
+                return Err(ValidationError {
+                    field: field.name.clone(),
+                    code: "required",
+                    message: format!("{} 必须勾选", field.label_or_name()),
+                });
             }
+            sanitized.insert(field.name.clone(), Value::Bool(checked));
             continue;
         }
 
-        let text = raw.and_then(Value::as_str).unwrap_or("").trim();
+        let text = match raw {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) => s.trim(),
+            Some(_) => {
+                return Err(ValidationError {
+                    field: field.name.clone(),
+                    code: "invalid_type",
+                    message: format!("{} 必须为字符串", field.label_or_name()),
+                });
+            }
+        };
 
         if field.required && text.is_empty() {
-            return Err(format!("{} 必填", field.label_or_name()));
+            return Err(ValidationError {
+                field: field.name.clone(),
+                code: "required",
+                message: format!("{} 必填", field.label_or_name()),
+            });
         }
         if text.is_empty() {
             continue;
         }
         if text.chars().count() > field.max_length {
-            return Err(format!("{} 过长", field.label_or_name()));
+            return Err(ValidationError {
+                field: field.name.clone(),
+                code: "too_long",
+                message: format!("{} 过长", field.label_or_name()),
+            });
         }
-        if field.kind == "email" {
-            if !text.contains('@') || text.starts_with('@') || text.ends_with('@') {
-                return Err(format!("{} 不是有效邮箱", field.label_or_name()));
-            }
+        if field.kind == "email" && !is_valid_email(text) {
+            return Err(ValidationError {
+                field: field.name.clone(),
+                code: "invalid_email",
+                message: format!("{} 不是有效邮箱", field.label_or_name()),
+            });
         }
-        if field.kind == "url" && !(text.starts_with("https://") || text.starts_with("http://")) {
-            return Err(format!("{} 不是有效 URL", field.label_or_name()));
+        if field.kind == "url" && !is_valid_http_url(text) {
+            return Err(ValidationError {
+                field: field.name.clone(),
+                code: "invalid_url",
+                message: format!("{} 不是有效 URL", field.label_or_name()),
+            });
         }
-        if field.kind == "select"
-            && !field.options.is_empty()
-            && !field.options.iter().any(|o| o == text)
-        {
-            return Err(format!("{} 的选项无效", field.label_or_name()));
+        if field.kind == "select" && !field.options.iter().any(|o| o == text) {
+            return Err(ValidationError {
+                field: field.name.clone(),
+                code: "invalid_option",
+                message: format!("{} 的选项无效", field.label_or_name()),
+            });
         }
+
+        sanitized.insert(field.name.clone(), Value::String(text.to_string()));
     }
-    Ok(())
+
+    Ok(sanitized)
+}
+
+pub fn validate_payload(schema: &FormSchema, payload: &Map<String, Value>) -> Result<(), String> {
+    validate_and_sanitize_payload(schema, payload)
+        .map(|_| ())
+        .map_err(|e| e.message)
 }
 
 impl Field {
-    fn label_or_name(&self) -> &str {
+    pub fn label_or_name(&self) -> &str {
         if self.label.trim().is_empty() {
             &self.name
         } else {

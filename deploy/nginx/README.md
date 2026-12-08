@@ -18,7 +18,7 @@ rform-limits.conf              http{} rate-limit zones + upstream
 rform-proxy-headers.conf       proxy headers, including overwritten XFF
 rform-locations.conf           shared locations and limits
 rform-tls.conf                 nginx terminates TLS (no CDN)
-rform-origin.conf              HTTP origin behind ESA (CDN)
+rform-origin.conf              HTTPS origin behind ESA (CDN)
 esa-realip.conf.example        trusted ESA ranges, optional
 ```
 

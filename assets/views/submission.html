@@ -1,38 +1,49 @@
 {% extends "base.html" %}
 {% block content %}
-<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem">
+<div class="page-header">
   <div>
-    <h1 style="margin:0">提交详情</h1>
-    <p class="muted">{{ form.name }} · <code>{{ form.slug }}</code></p>
+    <h1>提交详情</h1>
+    <p class="muted page-subtitle">{{ form.name }} · <code>{{ form.slug }}</code> · <span class="pill pill-{{ submission.status }}">{{ status_label }}</span></p>
   </div>
-  <div class="actions">
+  <div class="actions-inline">
     <a class="button secondary" href="/admin/forms/{{ form.id }}/submissions">返回列表</a>
   </div>
 </div>
+
 <div class="card">
-  <p class="muted">ID: <code>{{ submission.id }}</code> · {{ submission.created_at }} · IP: {{ submission.ip }}</p>
+  <p class="muted">
+    ID: <code>{{ submission.id }}</code>
+    · <time data-local-time datetime="{{ submission.created_at }}">{{ submission.created_at }}</time>
+    · IP: {{ submission.ip | default(value='—') }}
+  </p>
+  {% if submission.user_agent %}
+    <p class="muted">UA: <code>{{ submission.user_agent }}</code></p>
+  {% endif %}
+
   <h2>提交内容</h2>
   {% if payload_rows | length == 0 %}
     <p class="muted">没有可展示的字段。</p>
   {% else %}
-    <table>
-      <thead><tr><th style="width:34%">字段</th><th>内容</th></tr></thead>
-      <tbody>
-      {% for row in payload_rows %}
-        <tr>
-          <td>
-            <strong>{{ row.label }}</strong>
-            <div class="muted"><code>{{ row.name }}</code> · {{ row.kind }}</div>
-          </td>
-          <td style="white-space:pre-wrap;word-break:break-word">{{ row.value }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th class="col-field">字段</th><th>内容</th></tr></thead>
+        <tbody>
+        {% for row in payload_rows %}
+          <tr>
+            <td>
+              <strong>{{ row.label }}</strong>
+              <div class="muted"><code>{{ row.name }}</code> · {{ row.kind }}</div>
+            </td>
+            <td class="cell-pre">{{ row.value }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
   {% endif %}
 
-  <details style="margin-top:1rem">
-    <summary class="muted" style="cursor:pointer">查看原始 JSON</summary>
+  <details class="details-block">
+    <summary class="muted">查看原始 JSON</summary>
     <pre>{{ payload_pretty }}</pre>
   </details>
 
@@ -41,13 +52,27 @@
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <label for="status">状态</label>
     <select id="status" name="status">
-      {% for status in statuses %}
-        <option value="{{ status }}" {% if submission.status == status %}selected{% endif %}>{{ status }}</option>
+      {% for st in statuses %}
+        <option value="{{ st.value }}" {% if submission.status == st.value %}selected{% endif %}>{{ st.label }}</option>
       {% endfor %}
     </select>
-    <label for="notes">备注</label>
-    <textarea id="notes" name="notes">{{ submission.notes }}</textarea>
-    <div class="actions"><button type="submit">保存</button></div>
+    <label for="notes">备注（最多 10000 字符）</label>
+    <textarea id="notes" name="notes" maxlength="10000">{{ submission.notes | default(value='') }}</textarea>
+    <div class="actions">
+      <button type="submit" name="after" value="stay">保存</button>
+      <button type="submit" name="after" value="list" class="secondary">保存并返回列表</button>
+    </div>
   </form>
+
+  <div class="danger-zone">
+    <div>
+      <strong>删除此提交</strong>
+      <div class="muted">永久删除此条提交记录，操作不可恢复。</div>
+    </div>
+    <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/delete">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <button type="submit" class="danger-outline" data-confirm="确认永久删除提交 {{ submission.id }}？">删除提交</button>
+    </form>
+  </div>
 </div>
 {% endblock %}

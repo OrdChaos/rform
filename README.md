@@ -31,16 +31,16 @@ See [deploy/nginx/README.md](deploy/nginx/README.md).
 ## Features
 
 - Multiple forms per instance
-- Public JSON / URL-encoded submit endpoint
-- Per-form fields and validation
-- Optional Cap verification
+- Public JSON / URL-encoded submit endpoint (with optional redirect for plain HTML forms)
+- Per-form fields and strict schema whitelisting validation
+- Optional Cap verification (HTTPS-enforced, pooled client)
 - Honeypot field
-- In-memory per-IP rate limiting
-- Admin login with HttpOnly session cookies and CSRF protection
-- Submission inbox, status and notes
-- Email notifications with a retrying outbox
-- Audit log
-- Security headers and CSP
+- Bounded sliding-window per-IP & per-form rate limiting
+- Admin login with HttpOnly `Path=/admin` session cookies, constant-time CSRF protection, password rotation, and revoke-all-sessions
+- Submission inbox with summary preview, status filters, search, pagination, bulk actions, delete, and CSV/JSON export
+- Email notifications with a retrying outbox, manual retry, and retention cleanup
+- Audit log with admin email resolution and clickable target links
+- Strict security headers and CSP without `unsafe-inline`
 - Rust tests and smoke test
 - SQLite for local development, PostgreSQL for production
 - Docker image and Compose file
@@ -59,7 +59,7 @@ Run with SQLite:
 
 ```bash
 cp .env.example .env
-# edit ADMIN_EMAIL / ADMIN_PASSWORD
+# edit ADMIN_EMAIL / ADMIN_PASSWORD (min 12 chars)
 cargo run -- start
 ```
 
@@ -69,8 +69,8 @@ Open (the root redirects to `/admin`):
 http://127.0.0.1:5150/admin
 ```
 
-The first start creates the admin from `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
-Do not keep the example password.
+The first start creates the admin from `ADMIN_EMAIL` and `ADMIN_PASSWORD` (or `ADMIN_PASSWORD_FILE`).
+Do not keep the example password, and remove `ADMIN_PASSWORD` from `.env` once the admin exists.
 
 The SQLite database is `rform_development.sqlite`.
 
@@ -85,10 +85,14 @@ Set at least:
 ```env
 POSTGRES_PASSWORD=...
 APP_URL=https://forms.example.com
+CORS_ALLOW_ORIGINS=https://www.example.com
+TRUST_PROXY=true
 ADMIN_EMAIL=...
 ADMIN_PASSWORD=...
 COOKIE_SECURE=true
 ```
+
+For upgrading an existing production server, see [UPGRADING.md](UPGRADING.md).
 
 For an existing PostgreSQL server, set:
 
@@ -99,8 +103,8 @@ DATABASE_URL=postgres://rform:password@db-host:5432/rform
 The Compose file already runs the image with `-e production`. It publishes rform
 only on `127.0.0.1:8090`; install one of the nginx configs from
 `deploy/nginx/` before exposing the service. Without a CDN, use `rform-tls.conf`.
-With ESA, use `rform-origin.conf` plus the real-IP snippet and firewall the
-origin to ESA addresses.
+With ESA, use `rform-origin.conf` (HTTPS origin) plus the real-IP snippet and
+firewall the origin to ESA addresses.
 
 ## Submit API
 
@@ -245,12 +249,15 @@ and logout.
 
 ## Security defaults
 
-- CSP, HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`
-- External admin JS under `/static/admin.js` so CSP can disallow inline scripts
-- HttpOnly, SameSite=Lax session cookie; production defaults to Secure
-- Expired sessions are pruned on login
-- Email retries live in the database and survive process restarts
-- Admin actions are recorded in `audit_logs`
+- CSP (without `unsafe-inline`), HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`
+- External admin JS (`/static/admin.js`) and CSS (`/static/admin.css`) so CSP disallows inline scripts and styles
+- HttpOnly, SameSite=Lax, `Path=/admin` session cookie; production defaults to Secure
+- Constant-time CSRF verification plus `Origin` / `Sec-Fetch-Site` checks
+- Timing-safe Argon2 login verification in `spawn_blocking`, with per-IP & per-account rate limiting
+- Strict schema-whitelisted submission payloads and route-level `DefaultBodyLimit`
+- Expired sessions are pruned on login; admin password rotation revokes other sessions
+- Email retries live in the database with SMTP timeouts and configurable retention cleanup
+- Admin actions (including failed logins) are recorded in `audit_logs`
 
 ## Known limits
 

@@ -1,31 +1,57 @@
 {% extends "base.html" %}
 {% block content %}
-<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem">
-  <h1 style="margin:0">表单</h1>
+<div class="page-header">
+  <h1>表单</h1>
   <a class="button" href="/admin/forms/new">新建表单</a>
 </div>
 <div class="card">
 {% if forms | length == 0 %}
-  <p class="muted">还没有表单。</p>
+  <p class="muted">还没有表单，点击右上角「新建表单」创建第一个表单。</p>
 {% else %}
-  <table>
-    <thead><tr><th>名称</th><th>Slug</th><th>状态</th><th>创建时间</th><th></th></tr></thead>
-    <tbody>
-    {% for form in forms %}
-      <tr>
-        <td><strong>{{ form.name }}</strong>{% if form.description %}<div class="muted">{{ form.description }}</div>{% endif %}</td>
-        <td><code>{{ form.slug }}</code></td>
-        <td>{% if form.is_active %}<span class="pill">启用</span>{% else %}<span class="pill">停用</span>{% endif %}</td>
-        <td class="muted">{{ form.created_at }}</td>
-        <td style="white-space:nowrap">
-          <a href="/admin/forms/{{ form.id }}">编辑</a>
-          <span class="muted">·</span>
-          <a href="/admin/forms/{{ form.id }}/submissions">提交记录</a>
-        </td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>名称</th>
+          <th>Slug</th>
+          <th>状态</th>
+          <th>提交数</th>
+          <th>创建时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for form in forms %}
+        <tr>
+          <td>
+            <strong>{{ form.name }}</strong>
+            {% if form.description %}<div class="muted">{{ form.description }}</div>{% endif %}
+          </td>
+          <td><code>{{ form.slug }}</code></td>
+          <td>
+            {% if form.is_active %}
+              <span class="pill pill-active">启用</span>
+            {% else %}
+              <span class="pill pill-inactive">停用</span>
+            {% endif %}
+          </td>
+          <td class="cell-nowrap">
+            <a href="/admin/forms/{{ form.id }}/submissions">{{ form.total_count }}</a>
+            {% if form.unread_count > 0 %}
+              <span class="pill pill-new">{{ form.unread_count }} 未读</span>
+            {% endif %}
+          </td>
+          <td class="muted cell-nowrap"><time data-local-time datetime="{{ form.created_at }}">{{ form.created_at }}</time></td>
+          <td class="cell-nowrap">
+            <a href="/admin/forms/{{ form.id }}">编辑</a>
+            <span class="muted">·</span>
+            <a href="/admin/forms/{{ form.id }}/submissions">提交记录</a>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
 {% endif %}
 </div>
 {% endblock %}

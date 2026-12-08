@@ -10,6 +10,7 @@ pub mod admins {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: String,
         pub email: String,
+        #[serde(skip_serializing)]
         pub password_hash: String,
         pub created_at: DateTimeUtc,
     }
@@ -29,7 +30,9 @@ pub mod sessions {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: String,
         pub admin_id: String,
+        #[serde(skip_serializing)]
         pub token_hash: String,
+        #[serde(skip_serializing)]
         pub csrf: String,
         pub expires_at: DateTimeUtc,
         pub created_at: DateTimeUtc,

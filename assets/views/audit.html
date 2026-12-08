@@ -1,27 +1,48 @@
 {% extends "base.html" %}
 {% block content %}
-<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem">
-  <h1 style="margin:0">审计日志</h1>
+<div class="page-header">
+  <h1>审计日志</h1>
   <a class="button secondary" href="/admin/forms">返回表单</a>
 </div>
 <div class="card">
 {% if logs | length == 0 %}
   <p class="muted">暂无记录。</p>
 {% else %}
-  <table>
-    <thead><tr><th>时间</th><th>动作</th><th>对象</th><th>管理员</th><th>详情</th></tr></thead>
-    <tbody>
-    {% for log in logs %}
-      <tr>
-        <td class="muted">{{ log.created_at }}</td>
-        <td><code>{{ log.action }}</code></td>
-        <td>{{ log.target_type }}{% if log.target_id %} · <code>{{ log.target_id }}</code>{% endif %}</td>
-        <td class="muted"><code>{{ log.admin_id }}</code></td>
-        <td class="muted">{{ log.detail }}</td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>时间</th><th>动作</th><th>对象</th><th>管理员</th><th>详情</th></tr></thead>
+      <tbody>
+      {% for log in logs %}
+        <tr>
+          <td class="muted cell-nowrap"><time data-local-time datetime="{{ log.created_at }}">{{ log.created_at }}</time></td>
+          <td><code>{{ log.action }}</code></td>
+          <td class="cell-nowrap">
+            {{ log.target_type }}
+            {% if log.target_id %}
+              ·
+              {% if log.target_url %}
+                <a href="{{ log.target_url }}"><code>{{ log.target_id }}</code></a>
+              {% else %}
+                <code>{{ log.target_id }}</code>
+              {% endif %}
+            {% endif %}
+          </td>
+          <td class="muted">{{ log.admin_display }}</td>
+          <td class="muted cell-pre">{{ log.detail | default(value='—') }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if total_pages > 1 %}
+  <div class="pagination">
+    <span class="muted">第 {{ page }} / {{ total_pages }} 页（共 {{ total_count }} 条）</span>
+    <div class="actions-inline">
+      {% if has_prev %}<a class="button secondary btn-sm" href="/admin/audit?page={{ prev_page }}">上一页</a>{% endif %}
+      {% if has_next %}<a class="button secondary btn-sm" href="/admin/audit?page={{ next_page }}">下一页</a>{% endif %}
+    </div>
+  </div>
+  {% endif %}
 {% endif %}
 </div>
 {% endblock %}
