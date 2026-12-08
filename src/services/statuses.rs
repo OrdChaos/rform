@@ -60,13 +60,15 @@ pub fn label(settings: &FormSettings, key: &str) -> String {
     }
 }
 
-pub fn validate(settings: &FormSettings) -> Result<(), String> {
+pub fn validate_and_normalize(settings: &mut FormSettings) -> Result<(), String> {
     if settings.statuses.len() > 20 {
         return Err("自定义状态不能超过 20 个".to_string());
     }
     let mut seen = std::collections::HashSet::new();
-    for status in &settings.statuses {
-        let key = status.key.trim();
+    for status in &mut settings.statuses {
+        status.key = status.key.trim().to_string();
+        status.label = status.label.trim().to_string();
+        let key = status.key.as_str();
         if key.is_empty() || key.len() > 32 {
             return Err("状态 key 必填且不能超过 32 字符".to_string());
         }
@@ -82,16 +84,21 @@ pub fn validate(settings: &FormSettings) -> Result<(), String> {
         {
             return Err(format!("状态 key 无效: {key}"));
         }
-        if status.label.trim().is_empty() || status.label.chars().count() > 50 {
+        if status.label.is_empty()
+            || status.label.chars().count() > 50
+            || status.label.chars().any(|c| c.is_control())
+        {
             return Err(format!("状态 {key} 的显示名称无效"));
         }
         if !seen.insert(key.to_string()) {
             return Err(format!("状态 key 重复: {key}"));
         }
     }
+    settings.hook_on_approve_status = settings.hook_on_approve_status.trim().to_string();
+    settings.hook_on_reject_status = settings.hook_on_reject_status.trim().to_string();
     for key in [
-        settings.hook_on_approve_status.trim(),
-        settings.hook_on_reject_status.trim(),
+        settings.hook_on_approve_status.as_str(),
+        settings.hook_on_reject_status.as_str(),
     ] {
         if !key.is_empty() && !allowed(settings, key) {
             return Err(format!("Hook 状态映射引用了不存在的状态: {key}"));
@@ -139,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_status_validation_rejects_builtin_and_invalid_keys() {
+    fn custom_status_validation_normalizes_and_rejects_invalid_keys() {
         let mut settings = FormSettings {
             statuses: vec![StatusDefinition {
                 key: UNREAD.to_string(),
@@ -148,20 +155,23 @@ mod tests {
             }],
             ..FormSettings::default()
         };
-        assert!(validate(&settings).is_err());
+        assert!(validate_and_normalize(&mut settings).is_err());
         settings.statuses[0].key = "bad key".to_string();
-        assert!(validate(&settings).is_err());
-        settings.statuses[0].key = "published".to_string();
-        settings.statuses[0].label = "已公开".to_string();
-        assert!(validate(&settings).is_ok());
+        assert!(validate_and_normalize(&mut settings).is_err());
+        settings.statuses[0].key = " published ".to_string();
+        settings.statuses[0].label = " 已公开 ".to_string();
+        assert!(validate_and_normalize(&mut settings).is_ok());
+        assert_eq!(settings.statuses[0].key, "published");
+        assert_eq!(settings.statuses[0].label, "已公开");
+        assert!(allowed(&settings, "published"));
     }
 
     #[test]
     fn hook_status_mapping_must_reference_a_defined_status() {
-        let settings = FormSettings {
+        let mut settings = FormSettings {
             hook_on_approve_status: "missing".to_string(),
             ..FormSettings::default()
         };
-        assert!(validate(&settings).is_err());
+        assert!(validate_and_normalize(&mut settings).is_err());
     }
 }

@@ -1,6 +1,6 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowDown, ArrowUp, Check, Copy, Inbox, Plus, Save, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowUp, Check, Copy, Inbox, Plus, Save, Trash2 } from 'lucide-react';
 import { HookBuilder } from '../components/HookBuilder';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../lib/api';
@@ -17,6 +17,11 @@ const DEFAULT_STATUSES: StatusDefinition[] = [
   { key: 'read', label: '已读', public: false },
   { key: 'handled', label: '已处理', public: false },
 ];
+
+const BUILTIN_STATUSES = [
+  { key: 'new', label: '未读' },
+  { key: 'archived', label: '已归档' },
+] as const;
 
 export function FormEditorPage() {
   const { id } = useParams<{ id: string }>();
@@ -45,7 +50,9 @@ export function FormEditorPage() {
   const [redirectUrl, setRedirectUrl] = useState(cached?.form.settings.success_redirect_url ?? '');
   const [hooks, setHooks] = useState<HookConfig[]>(cached?.form.settings.hooks ?? []);
   const [statuses, setStatuses] = useState<StatusDefinition[]>(
-    (cached?.form.settings.statuses ?? DEFAULT_STATUSES).filter((s) => !s.builtin && !["new", "archived"].includes(s.key))
+    (cached?.form.settings.statuses ?? DEFAULT_STATUSES).filter(
+      (s) => !s.builtin && !['new', 'archived'].includes(s.key)
+    )
   );
   const [publicResults, setPublicResults] = useState(cached?.form.settings.public_results ?? false);
   const [hookOnApprove, setHookOnApprove] = useState(
@@ -55,7 +62,7 @@ export function FormEditorPage() {
     cached?.form.settings.hook_on_reject_status ?? ''
   );
   const [snippets, setSnippets] = useState<FormSnippets | null>(cached?.snippets ?? null);
-  const [snippetTab, setSnippetTab] = useState<'fetch' | 'html' | 'meta'>('fetch');
+  const [snippetTab, setSnippetTab] = useState<'fetch' | 'html' | 'meta' | 'results'>('fetch');
   const [copiedKey, setCopiedKey] = useState('');
 
   const applyResponse = useCallback((res: FormDetailResponse) => {
@@ -69,7 +76,11 @@ export function FormEditorPage() {
     setHoneypot(res.form.settings.honeypot);
     setRedirectUrl(res.form.settings.success_redirect_url);
     setHooks(res.form.settings.hooks);
-    setStatuses((res.form.settings.statuses ?? DEFAULT_STATUSES).filter((s) => !s.builtin && !["new", "archived"].includes(s.key)));
+    setStatuses(
+      (res.form.settings.statuses ?? DEFAULT_STATUSES).filter(
+        (s) => !s.builtin && !['new', 'archived'].includes(s.key)
+      )
+    );
     setPublicResults(res.form.settings.public_results);
     setHookOnApprove(res.form.settings.hook_on_approve_status);
     setHookOnReject(res.form.settings.hook_on_reject_status);
@@ -211,6 +222,9 @@ export function FormEditorPage() {
     }
   };
 
+  const validStatusOptions = statuses.filter((s) => s.key.trim().length > 0);
+  const hasPublicStatus = statuses.some((s) => s.public && s.key.trim().length > 0);
+
   if (loading) {
     return (
       <div className="card">
@@ -250,142 +264,6 @@ export function FormEditorPage() {
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">提交状态与公开结果</h2>
-              <p className="card-desc">
-                「未读」「已归档」为强制内置状态；其余状态由表单自定义。公开结果只返回标记为公开的状态。
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() =>
-                setStatuses((prev) => [
-                  ...prev,
-                  { key: `status_${prev.length + 1}`, label: '', public: false },
-                ])
-              }
-            >
-              <Plus size={14} />
-              <span>添加状态</span>
-            </button>
-          </div>
-          <div className="card-body">
-            <div className="table-wrap">
-              <table className="builder-table">
-                <thead>
-                  <tr>
-                    <th>状态 key</th>
-                    <th>显示名称</th>
-                    <th className="col-admin">公开可见</th>
-                    <th className="col-row-ops">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {statuses.map((status, index) => (
-                    <tr key={index}>
-                      <td>
-                        <input
-                          className="input input-sm mono"
-                          value={status.key}
-                          placeholder="published"
-                          onChange={(e) =>
-                            setStatuses((prev) =>
-                              prev.map((s, i) => (i === index ? { ...s, key: e.target.value } : s))
-                            )
-                          }
-                        />
-                      </td>
-                      <td>
-                        <input
-                          className="input input-sm"
-                          value={status.label}
-                          placeholder="已公开"
-                          onChange={(e) =>
-                            setStatuses((prev) =>
-                              prev.map((s, i) => (i === index ? { ...s, label: e.target.value } : s))
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="col-admin">
-                        <input
-                          type="checkbox"
-                          checked={status.public}
-                          onChange={(e) =>
-                            setStatuses((prev) =>
-                              prev.map((s, i) =>
-                                i === index ? { ...s, public: e.target.checked } : s
-                              )
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="col-row-ops">
-                        <button
-                          type="button"
-                          className="btn btn-icon btn-ghost"
-                          title="删除"
-                          onClick={() => setStatuses((prev) => prev.filter((_, i) => i !== index))}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="form-grid status-form-grid">
-              <div className="field field-full">
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={publicResults}
-                    onChange={(e) => setPublicResults(e.target.checked)}
-                  />
-                  <span>启用公开结果 API（GET /api/forms/&#123;slug&#125;/results）</span>
-                </label>
-              </div>
-              <div className="field">
-                <label htmlFor="hook-approve-status">Hook 通过后状态</label>
-                <select
-                  id="hook-approve-status"
-                  className="select"
-                  value={hookOnApprove}
-                  onChange={(e) => setHookOnApprove(e.target.value)}
-                >
-                  <option value="">不修改</option>
-                  <option value="archived">已归档</option>
-                  {statuses.map((s) => (
-                    <option key={s.key} value={s.key}>{s.label || s.key}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="hook-reject-status">Hook 拒绝后状态</label>
-                <select
-                  id="hook-reject-status"
-                  className="select"
-                  value={hookOnReject}
-                  onChange={(e) => setHookOnReject(e.target.value)}
-                >
-                  <option value="">不修改</option>
-                  <option value="archived">已归档</option>
-                  {statuses.map((s) => (
-                    <option key={s.key} value={s.key}>{s.label || s.key}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            <p className="field-hint">
-              内置状态：未读、已归档（不可公开）。公开 API 未带管理员 Token 时只返回公开状态和公开字段。
-            </p>
-          </div>
-        </section>
-
-        <section className="card">
-          <div className="card-header">
-            <div>
               <h2 className="card-title">基础信息</h2>
               <p className="card-desc">定义表单名称、URL Slug 与启停状态</p>
             </div>
@@ -421,16 +299,18 @@ export function FormEditorPage() {
                   placeholder="contact-us"
                   onChange={(e) => setSlug(e.target.value)}
                 />
-                <span className="field-hint">仅支持小写字母、数字和连字符，提交地址为 /api/forms/&#123;slug&#125;/submit</span>
+                <span className="field-hint">
+                  仅支持小写字母、数字和连字符，提交地址为 /api/forms/&#123;slug&#125;/submit
+                </span>
               </div>
               <div className="field field-full">
-                <label htmlFor="form-desc">备注说明（可选）</label>
+                <label htmlFor="form-desc">表单简介（可选）</label>
                 <textarea
                   id="form-desc"
                   className="textarea"
                   rows={2}
                   value={description}
-                  placeholder="内部说明，不会暴露给公开表单"
+                  placeholder="公开简介（会在公开元数据与公开结果接口中返回，请勿填写内部敏感信息）"
                   onChange={(e) => setDescription(e.target.value)}
                 />
               </div>
@@ -442,7 +322,9 @@ export function FormEditorPage() {
           <div className="card-header">
             <div>
               <h2 className="card-title">字段 Schema</h2>
-              <p className="card-desc">仅接收以下白名单字段，其余字段在提交时自动丢弃</p>
+              <p className="card-desc">
+                仅接收以下白名单字段；勾选「仅管理员」的字段不会暴露在公开表单，仅可在后台补填或通过带权限 Token 读取
+              </p>
             </div>
             <button type="button" className="btn btn-sm" onClick={addField}>
               <Plus size={14} />
@@ -586,6 +468,176 @@ export function FormEditorPage() {
         <section className="card">
           <div className="card-header">
             <div>
+              <h2 className="card-title">提交状态与公开结果</h2>
+              <p className="card-desc">
+                「未读」「已归档」为固定内置状态（不可公开）；其余状态按表单自定义，仅勾选「公开可见」的状态会出现在匿名公开结果中
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={statuses.length >= 20}
+              onClick={() =>
+                setStatuses((prev) => [
+                  ...prev,
+                  { key: `status_${prev.length + 1}`, label: '', public: false },
+                ])
+              }
+            >
+              <Plus size={14} />
+              <span>添加状态</span>
+            </button>
+          </div>
+          <div className="card-body form-stack">
+            <div className="table-wrap">
+              <table className="builder-table">
+                <thead>
+                  <tr>
+                    <th>状态 key</th>
+                    <th>显示名称</th>
+                    <th className="col-admin">公开可见</th>
+                    <th className="col-row-ops">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {BUILTIN_STATUSES.map((b) => (
+                    <tr key={b.key}>
+                      <td className="mono text-muted">{b.key}</td>
+                      <td className="text-muted">
+                        {b.label} <span className="badge">内置</span>
+                      </td>
+                      <td className="col-admin">
+                        <span className="text-muted">—</span>
+                      </td>
+                      <td className="col-row-ops">
+                        <span className="text-muted">—</span>
+                      </td>
+                    </tr>
+                  ))}
+                  {statuses.map((status, index) => (
+                    <tr key={index}>
+                      <td>
+                        <input
+                          className="input input-sm mono"
+                          value={status.key}
+                          placeholder="published"
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) => (i === index ? { ...s, key: e.target.value } : s))
+                            )
+                          }
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="input input-sm"
+                          value={status.label}
+                          placeholder="已公开"
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) => (i === index ? { ...s, label: e.target.value } : s))
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="col-admin">
+                        <input
+                          type="checkbox"
+                          checked={status.public}
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) =>
+                                i === index ? { ...s, public: e.target.checked } : s
+                              )
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="col-row-ops">
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-ghost"
+                          title="删除"
+                          onClick={() => setStatuses((prev) => prev.filter((_, i) => i !== index))}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="form-grid">
+              <div className="field field-full">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={publicResults}
+                    onChange={(e) => setPublicResults(e.target.checked)}
+                  />
+                  <span>
+                    启用公开结果 API（<code>GET /api/forms/{slug || '{slug}'}/results</code>）
+                  </span>
+                </label>
+                <span className="field-hint">
+                  匿名访问仅返回标记为「公开可见」的状态及公开字段；携带管理员 API Token 可读取全部状态或管理员字段。
+                </span>
+              </div>
+
+              {publicResults && !hasPublicStatus && (
+                <div className="field field-full">
+                  <div className="alert alert-warn">
+                    <AlertTriangle size={16} />
+                    <span>
+                      已开启公开结果 API，但当前没有任何状态勾选「公开可见」——匿名调用将始终返回空列表。请至少勾选一个自定义状态为公开可见。
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <div className="field">
+                <label htmlFor="hook-approve-status">Hook 审核通过后自动设为状态</label>
+                <select
+                  id="hook-approve-status"
+                  className="select"
+                  value={hookOnApprove}
+                  onChange={(e) => setHookOnApprove(e.target.value)}
+                >
+                  <option value="">不修改</option>
+                  <option value="archived">已归档</option>
+                  {validStatusOptions.map((s) => (
+                    <option key={s.key} value={s.key}>
+                      {s.label || s.key}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="hook-reject-status">Hook 审核拒绝后自动设为状态</label>
+                <select
+                  id="hook-reject-status"
+                  className="select"
+                  value={hookOnReject}
+                  onChange={(e) => setHookOnReject(e.target.value)}
+                >
+                  <option value="">不修改</option>
+                  <option value="archived">已归档</option>
+                  {validStatusOptions.map((s) => (
+                    <option key={s.key} value={s.key}>
+                      {s.label || s.key}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="card-header">
+            <div>
               <h2 className="card-title">通知、防护与跳转</h2>
               <p className="card-desc">人机验证、蜜罐字段、邮件通知与提交后跳转</p>
             </div>
@@ -602,7 +654,10 @@ export function FormEditorPage() {
                 >
                   <option value="">不启用</option>
                   <option value="cap">
-                    Cap{session?.server.cap_server_enabled ? '（服务端已就绪）' : '（服务端未启用 CAP_ENABLED）'}
+                    Cap
+                    {session?.server.cap_server_enabled
+                      ? '（服务端已就绪）'
+                      : '（服务端未启用 CAP_ENABLED）'}
                   </option>
                 </select>
               </div>
@@ -696,6 +751,15 @@ export function FormEditorPage() {
               >
                 元数据接口
               </button>
+              {publicResults && snippets.results_url && (
+                <button
+                  type="button"
+                  className={`tab-btn${snippetTab === 'results' ? ' active' : ''}`}
+                  onClick={() => setSnippetTab('results')}
+                >
+                  公开结果 API
+                </button>
+              )}
             </div>
           </div>
           <div className="card-body form-stack">
@@ -740,6 +804,21 @@ export function FormEditorPage() {
                   >
                     {copiedKey === 'meta' ? <Check size={14} /> : <Copy size={14} />}
                     <span>{copiedKey === 'meta' ? '已复制' : '复制元数据地址'}</span>
+                  </button>
+                </div>
+              </>
+            )}
+            {snippetTab === 'results' && snippets.results_url && (
+              <>
+                <pre className="code-block">{`# 匿名读取公开状态的公开字段\ncurl -s "${snippets.results_url}?page=1&limit=20"\n\n# 使用管理员 API Token 读取全部状态与管理员字段\ncurl -s -H "Authorization: Bearer <rform_pat_...>" "${snippets.results_url}?page=1&limit=20"`}</pre>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleCopy('results', snippets.results_url ?? '')}
+                  >
+                    {copiedKey === 'results' ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{copiedKey === 'results' ? '已复制' : '复制公开结果地址'}</span>
                   </button>
                 </div>
               </>

@@ -12,15 +12,16 @@ interface Props {
 function defaultLlmHook(index: number): HookConfig {
   return {
     id: `llm-review-${index + 1}`,
-    type: 'llm',
+    type: 'openai_compatible',
     enabled: true,
-    on_error: 'needs_review',
-    timeout_secs: 20,
+    required: true,
+    timeout_ms: 15000,
+    max_attempts: 3,
     config: {
-      base_url: 'https://api.openai.com/v1',
+      endpoint: 'https://api.openai.com/v1/chat/completions',
       model: 'gpt-4o-mini',
       api_key_ref: 'RFORM_HOOK_LLM_API_KEY',
-      prompt: '审核提交内容是否为垃圾广告或恶意文本，仅返回 JSON 结论。',
+      system_prompt: '审核提交内容是否为垃圾广告或恶意文本，只返回 JSON：{"decision":"approve|reject|review","reason":"..."}',
       max_tokens: 256,
       send_fields: [],
     },
@@ -30,10 +31,11 @@ function defaultLlmHook(index: number): HookConfig {
 function defaultHttpHook(index: number): HookConfig {
   return {
     id: `http-webhook-${index + 1}`,
-    type: 'http',
+    type: 'http_json',
     enabled: true,
-    on_error: 'needs_review',
-    timeout_secs: 10,
+    required: true,
+    timeout_ms: 8000,
+    max_attempts: 5,
     config: {
       url: 'https://hooks.example.com/rform',
       secret_ref: 'RFORM_HOOK_WEBHOOK_SECRET',
@@ -69,7 +71,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
     setJsonError('');
   }, [hooks]);
 
-  const hasEnabledLlm = hooks.some((h) => h.enabled && h.type === 'llm');
+  const hasEnabledLlm = hooks.some((h) => h.enabled && h.type === 'openai_compatible');
 
   const updateHook = (index: number, patch: Partial<HookConfig>) => {
     const next = hooks.map((item, i) => (i === index ? { ...item, ...patch } : item));
@@ -90,12 +92,13 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
     onChange(next);
   };
 
-  const switchHookType = (index: number, newType: 'llm' | 'http') => {
+  const switchHookType = (index: number, newType: HookConfig['type']) => {
     const current = hooks[index];
-    const template = newType === 'llm' ? defaultLlmHook(index) : defaultHttpHook(index);
+    const template = newType === 'openai_compatible' ? defaultLlmHook(index) : defaultHttpHook(index);
     updateHook(index, {
       type: newType,
-      timeout_secs: template.timeout_secs,
+      timeout_ms: template.timeout_ms,
+      max_attempts: template.max_attempts,
       config: {
         ...template.config,
         send_fields: current.config?.send_fields ?? [],
@@ -107,9 +110,9 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
     onChange(hooks.filter((_, i) => i !== index));
   };
 
-  const addHook = (kind: 'llm' | 'http') => {
+  const addHook = (kind: HookConfig['type']) => {
     if (hooks.length >= 5) return;
-    const item = kind === 'llm' ? defaultLlmHook(hooks.length) : defaultHttpHook(hooks.length);
+    const item = kind === 'openai_compatible' ? defaultLlmHook(hooks.length) : defaultHttpHook(hooks.length);
     onChange([...hooks, item]);
   };
 
@@ -150,7 +153,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
             type="button"
             className="btn btn-sm"
             disabled={hooks.length >= 5}
-            onClick={() => addHook('llm')}
+            onClick={() => addHook('openai_compatible')}
           >
             <Plus size={14} />
             <span>添加 LLM 审核</span>
@@ -159,7 +162,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
             type="button"
             className="btn btn-sm"
             disabled={hooks.length >= 5}
-            onClick={() => addHook('http')}
+            onClick={() => addHook('http_json')}
           >
             <Plus size={14} />
             <span>添加 HTTP Webhook</span>
@@ -180,18 +183,19 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
         <div className="empty-state">
           <p className="empty-title">暂未配置异步 Hook</p>
           <p className="empty-desc">
-            可在用户提交表单后自动调用 LLM 内容审核或外部 HTTPS Webhook。
+            可在用户提交表单后自动调用 OpenAI 兼容 LLM 审核或外部 HTTPS Webhook。
           </p>
         </div>
       ) : (
         <div className="hook-list">
           {hooks.map((hook, index) => {
             const cfg = hook.config ?? {};
+            const isLlm = hook.type === 'openai_compatible';
             return (
               <div key={`${index}-${hook.type}`} className="hook-card">
                 <div className="hook-card-head">
                   <div className="hook-card-title">
-                    <span className="badge">{hook.type === 'llm' ? 'LLM 审核' : 'HTTP Webhook'}</span>
+                    <span className="badge">{isLlm ? 'LLM 审核' : 'HTTP Webhook'}</span>
                     <label className="checkbox-row">
                       <input
                         type="checkbox"
@@ -199,6 +203,14 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                         onChange={(e) => updateHook(index, { enabled: e.target.checked })}
                       />
                       <span>启用</span>
+                    </label>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={hook.required ?? true}
+                        onChange={(e) => updateHook(index, { required: e.target.checked })}
+                      />
+                      <span>必须通过</span>
                     </label>
                   </div>
                   <button
@@ -226,53 +238,53 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                     <select
                       className="select select-sm"
                       value={hook.type}
-                      onChange={(e) => switchHookType(index, e.target.value as 'llm' | 'http')}
+                      onChange={(e) => switchHookType(index, e.target.value as HookConfig['type'])}
                     >
-                      <option value="llm">LLM 内容审核（OpenAI 兼容）</option>
-                      <option value="http">HTTP Webhook（HTTPS POST）</option>
+                      <option value="openai_compatible">LLM 内容审核（openai_compatible）</option>
+                      <option value="http_json">HTTP Webhook（http_json）</option>
                     </select>
                   </div>
                   <div className="field">
-                    <label>异常回退策略</label>
-                    <select
-                      className="select select-sm"
-                      value={hook.on_error}
+                    <label>超时（毫秒，500 - 30000）</label>
+                    <input
+                      type="number"
+                      min={500}
+                      max={30000}
+                      step={500}
+                      className="input input-sm"
+                      value={hook.timeout_ms ?? 5000}
                       onChange={(e) =>
                         updateHook(index, {
-                          on_error: e.target.value as HookConfig['on_error'],
+                          timeout_ms: Math.max(500, Math.min(30000, Number(e.target.value) || 5000)),
                         })
                       }
-                    >
-                      <option value="needs_review">转为待人工复核（推荐）</option>
-                      <option value="approve">自动通过</option>
-                      <option value="reject">自动拒绝</option>
-                    </select>
+                    />
                   </div>
                   <div className="field">
-                    <label>超时（秒）</label>
+                    <label>最大重试次数（1 - 10）</label>
                     <input
                       type="number"
                       min={1}
-                      max={60}
+                      max={10}
                       className="input input-sm"
-                      value={hook.timeout_secs}
+                      value={hook.max_attempts ?? 5}
                       onChange={(e) =>
                         updateHook(index, {
-                          timeout_secs: Math.max(1, Math.min(60, Number(e.target.value) || 15)),
+                          max_attempts: Math.max(1, Math.min(10, Number(e.target.value) || 5)),
                         })
                       }
                     />
                   </div>
 
-                  {hook.type === 'llm' ? (
+                  {isLlm ? (
                     <>
                       <div className="field">
-                        <label>API Base URL（HTTPS）</label>
+                        <label>Chat Completions Endpoint（HTTPS）</label>
                         <input
                           className="input input-sm mono"
-                          value={strVal(cfg, 'base_url')}
-                          placeholder="https://api.openai.com/v1"
-                          onChange={(e) => updateHookConfig(index, 'base_url', e.target.value)}
+                          value={strVal(cfg, 'endpoint')}
+                          placeholder="https://api.openai.com/v1/chat/completions"
+                          onChange={(e) => updateHookConfig(index, 'endpoint', e.target.value)}
                         />
                       </div>
                       <div className="field">
@@ -311,11 +323,11 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                         />
                       </div>
                       <div className="field field-full">
-                        <label>审核 Prompt</label>
+                        <label>审核 System Prompt</label>
                         <textarea
                           className="textarea"
-                          value={strVal(cfg, 'prompt')}
-                          onChange={(e) => updateHookConfig(index, 'prompt', e.target.value)}
+                          value={strVal(cfg, 'system_prompt')}
+                          onChange={(e) => updateHookConfig(index, 'system_prompt', e.target.value)}
                         />
                       </div>
                     </>
@@ -343,7 +355,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                   )}
 
                   <div className="field field-full">
-                    <label>仅发送指定字段（逗号分隔，留空发送全部字段）</label>
+                    <label>仅发送指定字段（逗号分隔，留空发送全部公开字段）</label>
                     <input
                       className="input input-sm mono"
                       value={sendFieldsStr(cfg)}

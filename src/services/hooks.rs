@@ -240,8 +240,20 @@ pub async fn manual_decision(
         .await
         .map_err(|e| e.to_string())?;
 
+    let settings = FormSettings::from_value(&form.settings);
+    let mapped = if decision == "approved" {
+        settings.hook_on_approve_status.trim()
+    } else if decision == "rejected" {
+        settings.hook_on_reject_status.trim()
+    } else {
+        ""
+    };
+
     let mut active: submissions::ActiveModel = submission.clone().into();
     active.hook_status = Set(decision.to_string());
+    if !mapped.is_empty() && crate::services::statuses::allowed(&settings, mapped) {
+        active.status = Set(mapped.to_string());
+    }
     active.updated_at = Set(now);
     active.update(db).await.map_err(|e| e.to_string())?;
     if decision == "approved" {
@@ -628,7 +640,24 @@ fn filtered_payload(input: &HookInput<'_>, config: &Map<String, Value>) -> Map<S
         .map(|items| items.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     if fields.is_empty() {
-        return source;
+        let admin_only_names: std::collections::HashSet<String> =
+            crate::services::schema::parse_schema(&input.form.schema)
+                .map(|schema| {
+                    schema
+                        .fields
+                        .into_iter()
+                        .filter(|f| f.admin_only)
+                        .map(|f| f.name)
+                        .collect()
+                })
+                .unwrap_or_default();
+        if admin_only_names.is_empty() {
+            return source;
+        }
+        return source
+            .into_iter()
+            .filter(|(k, _)| !admin_only_names.contains(k))
+            .collect();
     }
     let mut filtered = Map::new();
     for field in fields {
