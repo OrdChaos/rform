@@ -2,7 +2,10 @@
 /rform_development.sqlite
 /rform_test.sqlite
 /.env
-/assets/views/*.tmp
+/hooks.env
+/web/node_modules
+/web/dist
+*.tsbuildinfo
 .DS_Store
 /rform_development.sqlite-*
 /rform_test.sqlite*

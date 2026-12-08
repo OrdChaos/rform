@@ -78,11 +78,14 @@ TRUST_PROXY=true
 
 ### 5. 其他行为变更
 
-- **Session Cookie 作用域收紧为 `Path=/admin`**：升级后已登录的管理员重新登录一次即可。
+- **管理端升级为纯静态 SPA + `/api/admin/*` 动态 JSON API**：
+  - 后台页面（`/admin/*`）与带内容哈希的静态资源（`/assets/*`，带 `Cache-Control: public, max-age=31536000, immutable`）完全无 Cookie，可直接在 Nginx / CDN 边缘缓存。
+  - **Session Cookie 作用域收紧为 `Path=/api/admin`**：登录与登出时会自动清理旧版 `Path=/` 与 `Path=/admin` Cookie；升级后已登录管理员重新登录一次即可。
+  - 若自行编译（非 Docker 镜像），请先在 `web/` 目录执行 `npm ci && npm run build` 生成 `web/dist`（可通过 `ADMIN_STATIC_DIR` 指定路径，默认 `web/dist`）。
 - **公开提交接口严格白名单**：未在表单 schema 定义的多余字段会被丢弃；非 `checkbox` 字段传入非字符串 JSON 值会返回 `400` 及结构化错误（含 `code`、`field`、`error`）。
 - **Cap 验证地址强制 HTTPS**：启用 `CAP_ENABLED=true` 时，`CAP_VERIFY_URL` 必须以 `https://` 开头。
 - **邮件队列自动清理**：新增 `OUTBOX_RETENTION_DAYS`（默认 `30` 天，设为 `0` 关闭），定期清理已发送超过保留期的邮件队列记录以减少 PII 冗余存储。
-- **CSP 移除 `style-src 'unsafe-inline'`**：样式已抽离至 `/static/admin.css`，确保 Nginx 已放行 `/static/`。
+- **CSP 移除 `style-src 'unsafe-inline'`**：样式与脚本全部打包为静态文件并由 `/assets/` 提供，确保 Nginx 已按新版片段放行 `/assets/`。
 
 ### 6. 异步 Hook 与 Challenge Provider 升级注意
 
@@ -103,9 +106,9 @@ sudo cp deploy/nginx/rform-locations.conf /etc/nginx/snippets/rform-locations.co
 sudo cp deploy/nginx/rform-proxy-headers.conf /etc/nginx/snippets/rform-proxy-headers.conf
 ```
 
-本轮 Nginx 主要修复：
+本轮 Nginx 主要修复与调整：
 1. `Retry-After: 60` 改为仅在 `429` 响应返回（不再污染 200/303 响应）。
-2. `/admin/login` 限流仅针对 `POST` 请求（不再误拦 `GET` 页面刷新）。
+2. 登录限流路径更新为 `location = /api/admin/login`（仅限流登录接口，不再影响静态 `/admin/login` 页面）；`/assets/` 与 `/favicon.svg` 绕过限流并可直接挂 CDN 长缓存。
 3. `/_health` 改为精确匹配并同时允许 `127.0.0.1` 与 `::1`。
 4. 通过 `$rform_forwarded_proto` 保留 CDN 传入的 `X-Forwarded-Proto: https`。
 5. 若使用 ESA/CDN，请参考 `deploy/nginx/rform-origin.conf` 将回源升级为 **HTTPS**，并取消注释 `allow`/`deny` 与 `rform-esa-realip.conf`。
@@ -142,9 +145,9 @@ docker compose logs -f --tail=100 app
 docker compose ps
 curl -fsS http://127.0.0.1:8090/_health
 
-# 2. 安全响应头与静态资源（确认 CSP 已不含 unsafe-inline）
+# 2. 安全响应头与静态资源（确认 CSP 已不含 unsafe-inline，SPA 与 /assets/ 正常返回）
 curl -sSI https://forms.example.com/admin/login | grep -iE 'content-security-policy|strict-transport-security|x-content-type-options|x-frame-options'
-curl -sSI https://forms.example.com/static/admin.css | head -n 5
+curl -fsS https://forms.example.com/admin/login | grep -o '/assets/[^"]*\.css' | head -1 | xargs -I{} curl -sSI "https://forms.example.com{}" | grep -iE 'http/|cache-control'
 
 # 3. 验证公开提交 CORS 预检（替换为你的实际前端域名）
 curl -sSI -X OPTIONS https://forms.example.com/api/forms/<your-slug>/submit \

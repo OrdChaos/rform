@@ -1,19 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::time::Duration as StdDuration;
 
 use ::cookie::SameSite;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
 use chrono::{Duration, Utc};
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
+use sea_orm::sea_query::Expr;
+use sea_orm::{FromQueryResult, Statement};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tera::{Context as TeraContext, Tera};
 use time::Duration as CookieDuration;
 use uuid::Uuid;
 
@@ -24,125 +25,132 @@ use crate::services::auth::{
 use crate::services::email;
 use crate::services::hooks;
 use crate::services::ratelimit;
-use crate::services::schema::{default_schema_value, parse_schema, Field, FormSchema};
-use crate::services::settings::{validate_redirect_url, FormSettings};
+use crate::services::schema::{parse_schema, Field, FormSchema};
+use crate::services::settings::{validate_redirect_url, FormSettings, HookSettings};
 
 const SESSION_COOKIE: &str = "rform_session";
+const SESSION_COOKIE_PATH: &str = "/api/admin";
 const SESSION_HOURS: i64 = 24;
 const ADMIN_MAX_BODY: usize = 64 * 1024;
 const PAGE_SIZE: u64 = 50;
 const MAX_NOTES_LEN: usize = 10_000;
 const MIN_PASSWORD_LEN: usize = 12;
 
-fn tera() -> &'static Tera {
-    static TERA: OnceLock<Tera> = OnceLock::new();
-    TERA.get_or_init(|| {
-        Tera::new("assets/views/**/*.html").expect("assets/views templates must be readable")
-    })
+fn static_dir() -> PathBuf {
+    std::env::var("ADMIN_STATIC_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("web/dist"))
 }
 
-fn render(template: &str, context: TeraContext) -> Result<Response> {
-    let body = tera().render(template, &context).map_err(|e| {
-        tracing::error!(template = template, error = %e, "template render failed");
-        Error::InternalServerError
-    })?;
-    format::html(&body)
+fn sanitize_static_rel_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in FsPath::new(trimmed).components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
-fn html_message(status: StatusCode, msg: &str) -> Response {
-    let mut context = TeraContext::new();
-    context.insert("title", "提示");
-    context.insert("admin_email", "");
-    context.insert("csrf", "");
-    context.insert("nav", "");
-    context.insert("flash", "");
-    context.insert("status_code", &status.as_u16());
-    context.insert("message", msg);
-    let body = tera().render("error.html", &context).unwrap_or_else(|_| {
-        format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>rform</title></head><body><h1>{}</h1></body></html>",
-            tera_escape(msg)
+fn mime_for_path(path: &FsPath) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_file(path: PathBuf, cache_control: &'static str) -> Response {
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(mime_for_path(&path)),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(cache_control),
+            );
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}
+
+async fn spa_index() -> Response {
+    let index_path = static_dir().join("index.html");
+    match tokio::fs::read(&index_path).await {
+        Ok(bytes) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            resp
+        }
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Admin frontend assets are not built yet. Run `npm run build` in `web/`.",
         )
-    });
-    (status, Html(body)).into_response()
-}
-
-fn tera_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn flash_message(code: Option<&str>) -> &'static str {
-    match code {
-        Some("saved") => "保存成功。",
-        Some("created") => "表单已创建。",
-        Some("deleted") => "已删除。",
-        Some("bulk_done") => "批量操作已执行。",
-        Some("retried") => "已重新加入发送队列。",
-        Some("password_updated") => "密码已更新，其他设备会话已吊销。",
-        _ => "",
+            .into_response(),
     }
 }
 
-fn status_label(status: &str) -> &'static str {
-    match status {
-        "new" => "未读",
-        "read" => "已读",
-        "handled" => "已处理",
-        "archived" => "已归档",
-        _ => "未知",
-    }
+async fn spa_asset(Path(rel): Path<String>) -> Response {
+    let Some(clean) = sanitize_static_rel_path(&rel) else {
+        return (StatusCode::BAD_REQUEST, "Invalid asset path").into_response();
+    };
+    let path = static_dir().join("assets").join(clean);
+    serve_file(path, "public, max-age=31536000, immutable").await
 }
 
-fn hook_status_label(status: &str) -> &'static str {
-    match status {
-        "none" => "未配置",
-        "pending" => "审核中",
-        "approved" => "已通过",
-        "rejected" => "已拒绝",
-        "needs_review" => "待人工",
-        "error" => "审核异常",
-        "skipped" => "人工跳过",
-        _ => "未知",
-    }
+async fn spa_favicon() -> Response {
+    serve_file(static_dir().join("favicon.svg"), "public, max-age=86400").await
 }
 
-fn outbox_status_label(status: &str) -> &'static str {
-    match status {
-        "pending" => "待发送",
-        "sent" => "已发送",
-        "failed" => "失败",
-        _ => "未知",
-    }
+fn json_response(status: StatusCode, body: Value) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
-fn status_options() -> Value {
-    json!([
-        {"value": "new", "label": "未读"},
-        {"value": "read", "label": "已读"},
-        {"value": "handled", "label": "已处理"},
-        {"value": "archived", "label": "已归档"},
-    ])
+fn api_ok(body: Value) -> Response {
+    json_response(StatusCode::OK, body)
 }
 
-fn base_context(
-    admin: &admins::Model,
-    session: &sessions::Model,
-    title: &str,
-    nav: &str,
-    flash: Option<&str>,
-) -> TeraContext {
-    let mut context = TeraContext::new();
-    context.insert("title", title);
-    context.insert("admin_email", &admin.email);
-    context.insert("csrf", &session.csrf);
-    context.insert("nav", nav);
-    context.insert("flash", flash_message(flash));
-    context
+fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
+    json_response(status, json!({ "error": message.into() }))
 }
 
 fn is_cookie_secure(ctx: &AppContext) -> bool {
@@ -158,7 +166,7 @@ fn build_session_cookie(
     max_age: CookieDuration,
 ) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE, value))
-        .path("/admin")
+        .path(SESSION_COOKIE_PATH)
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(is_cookie_secure(ctx))
@@ -166,13 +174,9 @@ fn build_session_cookie(
         .build()
 }
 
-fn clear_legacy_session_cookie(ctx: &AppContext) -> Cookie<'static> {
-    // Before the upgrade the session cookie used Path=/. Setting a new
-    // Path=/admin cookie does not remove that old cookie, and browsers would
-    // send both. Clear the legacy root-scoped cookie on login/logout so the
-    // old invalid session cannot shadow the new one.
+fn clear_cookie_for_path(ctx: &AppContext, path: &'static str) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE, ""))
-        .path("/")
+        .path(path)
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(is_cookie_secure(ctx))
@@ -180,10 +184,14 @@ fn clear_legacy_session_cookie(ctx: &AppContext) -> Cookie<'static> {
         .build()
 }
 
-fn attach_legacy_cookie_clear(ctx: &AppContext, mut response: Response) -> Response {
-    let clear = clear_legacy_session_cookie(ctx);
-    if let Ok(value) = HeaderValue::from_str(&clear.to_string()) {
-        response.headers_mut().append(header::SET_COOKIE, value);
+/// Clear legacy `Path=/` and `Path=/admin` cookies from earlier SSR builds so
+/// they cannot linger or shadow the scoped `/api/admin` session cookie.
+fn attach_legacy_cookie_clears(ctx: &AppContext, mut response: Response) -> Response {
+    for legacy_path in ["/", "/admin"] {
+        let clear = clear_cookie_for_path(ctx, legacy_path);
+        if let Ok(value) = HeaderValue::from_str(&clear.to_string()) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
     }
     response
 }
@@ -196,9 +204,6 @@ fn same_origin_ok(headers: &HeaderMap) -> bool {
         }
     }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        // Browsers may send `Origin: null` on same-origin form POSTs when
-        // `Referrer-Policy: no-referrer` is active; only permit this when
-        // Fetch Metadata explicitly confirms `same-origin`.
         if origin == "null" {
             return fetch_site == Some("same-origin");
         }
@@ -223,6 +228,14 @@ fn same_origin_ok(headers: &HeaderMap) -> bool {
     true
 }
 
+fn csrf_header_ok(headers: &HeaderMap, session: &sessions::Model) -> bool {
+    headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|value| constant_time_eq(value, &session.csrf))
+        .unwrap_or(false)
+}
+
 async fn current_admin(
     ctx: &AppContext,
     jar: &CookieJar,
@@ -232,23 +245,31 @@ async fn current_admin(
         return None;
     }
     let token_hash = hash_token(&token);
-    let session = sessions::Entity::find()
+    let (session, admin) = sessions::Entity::find()
         .filter(sessions::Column::TokenHash.eq(token_hash))
         .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
+        .find_also_related(admins::Entity)
         .one(&ctx.db)
         .await
         .ok()??;
-    let admin = admins::Entity::find_by_id(session.admin_id.clone())
-        .one(&ctx.db)
-        .await
-        .ok()??;
-    Some((admin, session))
+    Some((admin?, session))
 }
 
-fn csrf_ok(session: &sessions::Model, token: Option<&str>) -> bool {
-    token
-        .map(|value| constant_time_eq(value, &session.csrf))
-        .unwrap_or(false)
+async fn require_mutation_auth(
+    ctx: &AppContext,
+    jar: &CookieJar,
+    headers: &HeaderMap,
+) -> std::result::Result<(admins::Model, sessions::Model), Response> {
+    let Some((admin, session)) = current_admin(ctx, jar).await else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "登录已过期，请重新登录",
+        ));
+    };
+    if !same_origin_ok(headers) || !csrf_header_ok(headers, &session) {
+        return Err(api_error(StatusCode::FORBIDDEN, "CSRF 校验失败"));
+    }
+    Ok((admin, session))
 }
 
 async fn audit(
@@ -288,17 +309,42 @@ fn valid_slug(slug: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-struct BuilderField {
-    name: String,
-    label: String,
-    kind: String,
-    required: bool,
-    max_length: usize,
-    options: String,
+fn app_url(ctx: &AppContext) -> String {
+    std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone())
 }
 
-impl From<&Field> for BuilderField {
+fn server_meta(ctx: &AppContext) -> Value {
+    json!({
+        "app_url": app_url(ctx),
+        "cap_server_enabled": crate::services::cap::enabled(),
+        "hook_allowed_hosts": crate::services::settings::configured_hook_allowed_hosts(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FieldDto {
+    name: String,
+    #[serde(default)]
+    label: String,
+    #[serde(rename = "type", alias = "kind", default = "default_field_kind")]
+    kind: String,
+    #[serde(default)]
+    required: bool,
+    #[serde(default = "default_max_length")]
+    max_length: usize,
+    #[serde(default)]
+    options: Vec<String>,
+}
+
+fn default_field_kind() -> String {
+    "text".to_string()
+}
+
+fn default_max_length() -> usize {
+    2000
+}
+
+impl From<&Field> for FieldDto {
     fn from(field: &Field) -> Self {
         Self {
             name: field.name.clone(),
@@ -306,177 +352,79 @@ impl From<&Field> for BuilderField {
             kind: field.kind.clone(),
             required: field.required,
             max_length: field.max_length,
-            options: field.options.join(", "),
+            options: field.options.clone(),
         }
     }
 }
 
-fn fields_from_schema(value: &Value) -> Vec<BuilderField> {
+fn fields_from_schema(value: &Value) -> Vec<FieldDto> {
     parse_schema(value)
-        .map(|schema| schema.fields.iter().map(BuilderField::from).collect())
+        .map(|schema| schema.fields.iter().map(FieldDto::from).collect())
         .unwrap_or_else(|_| {
             FormSchema::default()
                 .fields
                 .iter()
-                .map(BuilderField::from)
+                .map(FieldDto::from)
                 .collect()
         })
 }
 
-fn extract_builder_fields(form: &HashMap<String, String>) -> Vec<BuilderField> {
-    let count = form
-        .get("field_count")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(100);
-    let mut rows = Vec::new();
-    for index in 0..count {
-        let prefix = format!("field_{index}_");
-        let name = form
-            .get(&format!("{prefix}name"))
-            .cloned()
-            .unwrap_or_default();
-        let label = form
-            .get(&format!("{prefix}label"))
-            .cloned()
-            .unwrap_or_default();
-        if name.trim().is_empty() && label.trim().is_empty() {
-            continue;
-        }
-        let kind = form
-            .get(&format!("{prefix}type"))
-            .cloned()
-            .unwrap_or_else(|| "text".to_string());
-        let max_length = form
-            .get(&format!("{prefix}max_length"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2000)
-            .clamp(1, 20_000);
-        let options = form
-            .get(&format!("{prefix}options"))
-            .cloned()
-            .unwrap_or_default();
-        rows.push(BuilderField {
-            name: name.trim().to_string(),
-            label: label.trim().to_string(),
-            kind,
-            required: form.contains_key(&format!("{prefix}required")),
-            max_length,
-            options: options.trim().to_string(),
-        });
-    }
-    rows
-}
-
-fn fields_from_form(
-    form: &HashMap<String, String>,
+fn validate_fields_dto(
+    rows: &[FieldDto],
     honeypot: &str,
-) -> (Vec<BuilderField>, Result<(Value, FormSchema), String>) {
-    let builder_fields = extract_builder_fields(form);
-    if builder_fields.is_empty() {
-        return (builder_fields, Err("至少添加一个字段".to_string()));
+) -> std::result::Result<(Value, FormSchema), String> {
+    let non_empty: Vec<&FieldDto> = rows
+        .iter()
+        .filter(|r| !r.name.trim().is_empty() || !r.label.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Err("至少添加一个字段".to_string());
+    }
+    if non_empty.len() > 100 {
+        return Err("字段数量不能超过 100 个".to_string());
     }
 
-    let mut fields = Vec::with_capacity(builder_fields.len());
-    for row in &builder_fields {
-        if row.name.len() > 64 {
-            let msg = format!("字段名过长: {}", row.name);
-            return (builder_fields, Err(msg));
+    let mut fields = Vec::with_capacity(non_empty.len());
+    for row in non_empty {
+        let name = row.name.trim().to_string();
+        let label = row.label.trim().to_string();
+        if name.len() > 64 {
+            return Err(format!("字段名过长: {name}"));
         }
-        if row.label.chars().count() > 200 {
-            let msg = format!("字段标签过长: {}", row.name);
-            return (builder_fields, Err(msg));
+        if label.chars().count() > 200 {
+            return Err(format!("字段标签过长: {name}"));
         }
-        if !honeypot.is_empty() && row.name == honeypot {
-            let msg = format!("字段名 {} 不能与 Honeypot 字段名相同", row.name);
-            return (builder_fields, Err(msg));
+        if !honeypot.is_empty() && name == honeypot {
+            return Err(format!("字段名 {name} 不能与 Honeypot 字段名相同"));
         }
         let options: Vec<String> = row
             .options
-            .split(',')
+            .iter()
+            .flat_map(|item| item.split(','))
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(ToString::to_string)
             .collect();
         if options.len() > 50 || options.iter().any(|v| v.chars().count() > 100) {
-            let msg = format!("字段 {} 的选项过多或过长", row.name);
-            return (builder_fields, Err(msg));
+            return Err(format!("字段 {name} 的选项过多或过长"));
         }
         fields.push(Field {
-            name: row.name.clone(),
-            label: row.label.clone(),
-            kind: row.kind.clone(),
+            name,
+            label,
+            kind: row.kind.trim().to_string(),
             required: row.required,
-            max_length: row.max_length,
+            max_length: row.max_length.clamp(1, 20_000),
             options,
         });
     }
 
     let schema = FormSchema { fields };
-    let value = match serde_json::to_value(&schema) {
-        Ok(v) => v,
-        Err(e) => return (builder_fields, Err(format!("schema 序列化失败: {e}"))),
-    };
-    match parse_schema(&value) {
-        Ok(parsed) => {
-            let normalized = parsed.fields.iter().map(BuilderField::from).collect();
-            (normalized, Ok((value, parsed)))
-        }
-        Err(e) => (builder_fields, Err(e)),
-    }
+    let value = serde_json::to_value(&schema).map_err(|e| format!("schema 序列化失败: {e}"))?;
+    let parsed = parse_schema(&value)?;
+    Ok((value, parsed))
 }
 
-fn settings_from_form(form: &HashMap<String, String>) -> (FormSettings, String, Option<String>) {
-    let challenge_provider = form
-        .get("challenge_provider")
-        .map(|v| v.trim().to_string())
-        .unwrap_or_else(|| {
-            if form.contains_key("cap_enabled") {
-                "cap".to_string()
-            } else {
-                String::new()
-            }
-        });
-    let mut settings = FormSettings {
-        cap_enabled: challenge_provider == "cap",
-        challenge_provider,
-        notify_emails: form
-            .get("notify_emails")
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default(),
-        honeypot: form
-            .get("honeypot")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "_gotcha".to_string()),
-        success_redirect_url: form
-            .get("success_redirect_url")
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default(),
-        hooks: Vec::new(),
-    };
-    let raw = form
-        .get("hooks_json")
-        .map(|s| {
-            if s.trim().is_empty() {
-                "[]".to_string()
-            } else {
-                s.clone()
-            }
-        })
-        .unwrap_or_else(|| "[]".to_string());
-    let mut error = None;
-    match serde_json::from_str::<Vec<crate::services::settings::HookSettings>>(&raw) {
-        Ok(hooks) => settings.hooks = hooks,
-        Err(e) => error = Some(format!("Hook JSON 无效: {e}")),
-    }
-    (settings, raw, error)
-}
-
-fn validate_hook_send_fields(
-    hooks: &[crate::services::settings::HookSettings],
-    schema: &FormSchema,
-) -> Option<String> {
+fn validate_hook_send_fields(hooks: &[HookSettings], schema: &FormSchema) -> Option<String> {
     let valid_names: HashSet<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
     for hook in hooks {
         if !hook.enabled {
@@ -549,7 +497,6 @@ fn validate_form_inputs(
     if !matches!(settings.challenge_provider_id(), "" | "cap") {
         return Some("不支持的验证方式".to_string());
     }
-
     if let Err(e) = crate::services::settings::validate_hooks(&mut settings.hooks) {
         return Some(e);
     }
@@ -557,12 +504,12 @@ fn validate_form_inputs(
 }
 
 fn build_snippets(
-    app_url: &str,
+    base_url: &str,
     slug: &str,
-    fields: &[BuilderField],
+    fields: &[FieldDto],
     settings: &FormSettings,
-) -> (String, String, String) {
-    let base = app_url.trim().trim_end_matches('/');
+) -> Value {
+    let base = base_url.trim().trim_end_matches('/');
     let meta_url = format!("{base}/api/forms/{slug}");
     let submit_url = format!("{base}/api/forms/{slug}/submit");
 
@@ -586,12 +533,7 @@ fn build_snippets(
                     "  <label>{label}<select name=\"{}\"{req}>",
                     field.name
                 ));
-                for opt in field
-                    .options
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                {
+                for opt in &field.options {
                     html_lines.push(format!("    <option value=\"{opt}\">{opt}</option>"));
                 }
                 html_lines.push("  </select></label>".to_string());
@@ -628,11 +570,9 @@ fn build_snippets(
             "select" => Value::String(
                 field
                     .options
-                    .split(',')
-                    .map(str::trim)
-                    .find(|v| !v.is_empty())
-                    .unwrap_or("option1")
-                    .to_string(),
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "option1".to_string()),
             ),
             _ => Value::String("示例内容".to_string()),
         };
@@ -656,56 +596,12 @@ fn build_snippets(
         )
     };
 
-    (submit_url, html_lines.join("\n"), snippet_fetch)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn form_context(
-    base: TeraContext,
-    is_new: bool,
-    form_id: &str,
-    name: &str,
-    slug: &str,
-    description: &str,
-    fields: &[BuilderField],
-    settings: &FormSettings,
-    raw_hooks_json: Option<&str>,
-    is_active: bool,
-    error: &str,
-    app_url: &str,
-) -> TeraContext {
-    let mut context = base;
-    context.insert("is_new", &is_new);
-    context.insert("form_id", form_id);
-    context.insert("form_name", name);
-    context.insert("slug", slug);
-    context.insert("description", description);
-    context.insert("fields", fields);
-    context.insert("notify_emails", &settings.notify_emails);
-    context.insert("honeypot", &settings.honeypot);
-    context.insert("success_redirect_url", &settings.success_redirect_url);
-    context.insert("cap_enabled", &settings.cap_enabled);
-    context.insert("challenge_provider", &settings.challenge_provider_id());
-    context.insert("cap_server_enabled", &crate::services::cap::enabled());
-    context.insert(
-        "hook_allowed_hosts",
-        &crate::services::settings::configured_hook_allowed_hosts().join(", "),
-    );
-    let hooks_json = match raw_hooks_json {
-        Some(raw) => raw.to_string(),
-        None => serde_json::to_string_pretty(&settings.hooks).unwrap_or_else(|_| "[]".to_string()),
-    };
-    context.insert("hooks_json", &hooks_json);
-    context.insert("is_active", &is_active);
-    context.insert("error", error);
-    if !is_new {
-        let (submit_url, snippet_html, snippet_fetch) =
-            build_snippets(app_url, slug, fields, settings);
-        context.insert("submit_url", &submit_url);
-        context.insert("snippet_html", &snippet_html);
-        context.insert("snippet_fetch", &snippet_fetch);
-    }
-    context
+    json!({
+        "meta_url": meta_url,
+        "submit_url": submit_url,
+        "html": html_lines.join("\n"),
+        "fetch": snippet_fetch,
+    })
 }
 
 fn friendly_db_save_error(err: &DbErr) -> &'static str {
@@ -717,125 +613,124 @@ fn friendly_db_save_error(err: &DbErr) -> &'static str {
     }
 }
 
+fn pagination_meta(total_count: u64, page: u64) -> (u64, u64, u64) {
+    let total_pages = total_count.div_ceil(PAGE_SIZE).max(1);
+    let page = page.clamp(1, total_pages);
+    let offset = (page - 1) * PAGE_SIZE;
+    (page, total_pages, offset)
+}
+
+fn pagination_json(page: u64, total_pages: u64, total_count: u64) -> Value {
+    json!({
+        "page": page,
+        "total_pages": total_pages,
+        "total_count": total_count,
+        "page_size": PAGE_SIZE,
+    })
+}
+
 pub fn routes() -> Routes {
     Routes::new()
+        // Static SPA entrypoints & immutable hashed assets (cookieless, CDN-cacheable)
         .get("/", root_home)
-        .get("/admin", admin_home)
-        .get("/admin/login", login_form)
-        .post("/admin/login", login_submit)
-        .post("/admin/logout", logout)
-        .post("/admin/logout-all", logout_all)
-        .get("/admin/account", account_show)
-        .post("/admin/account/password", account_password_update)
-        .get("/admin/audit", audit_index)
-        .get("/admin/outbox", outbox_index)
-        .post("/admin/outbox/{id}/retry", outbox_retry)
-        .get("/admin/hooks", hooks_index)
-        .post("/admin/hooks/{id}/retry", hook_job_retry)
-        .get("/admin/submissions", submission_lookup)
-        .get("/admin/forms", forms_index)
-        .get("/admin/forms/new", form_new)
-        .post("/admin/forms", form_create)
-        .get("/admin/forms/{id}", form_show)
-        .post("/admin/forms/{id}", form_update)
-        .post("/admin/forms/{id}/delete", form_delete)
-        .get("/admin/forms/{id}/submissions", submissions_index)
-        .get("/admin/forms/{id}/submissions/export", submissions_export)
-        .post("/admin/forms/{id}/submissions/bulk", submissions_bulk)
-        .get("/admin/submissions/{id}", submission_show)
-        .post("/admin/submissions/{id}", submission_update)
-        .post("/admin/submissions/{id}/hook", submission_hook_action)
-        .post("/admin/submissions/{id}/delete", submission_delete)
-        .get("/static/admin.js", admin_js)
-        .get("/static/admin.css", admin_css)
+        .get("/admin", spa_index)
+        .get("/admin/{*rest}", spa_index)
+        .get("/assets/{*path}", spa_asset)
+        .get("/favicon.svg", spa_favicon)
+        // Dynamic Admin JSON API (scoped Path=/api/admin HttpOnly cookie)
+        .get("/api/admin/me", api_me)
+        .post("/api/admin/login", api_login)
+        .post("/api/admin/logout", api_logout)
+        .post("/api/admin/logout-all", api_logout_all)
+        .post("/api/admin/account/password", api_password_update)
+        .get("/api/admin/forms", api_forms_index)
+        .post("/api/admin/forms", api_form_create)
+        .get("/api/admin/forms/{id}", api_form_show)
+        .put("/api/admin/forms/{id}", api_form_update)
+        .delete("/api/admin/forms/{id}", api_form_delete)
+        .get("/api/admin/forms/{id}/submissions", api_submissions_index)
+        .get(
+            "/api/admin/forms/{id}/submissions/export",
+            api_submissions_export,
+        )
+        .post(
+            "/api/admin/forms/{id}/submissions/bulk",
+            api_submissions_bulk,
+        )
+        .get("/api/admin/submissions", api_submission_lookup)
+        .get("/api/admin/submissions/{id}", api_submission_show)
+        .patch("/api/admin/submissions/{id}", api_submission_update)
+        .post(
+            "/api/admin/submissions/{id}/hook",
+            api_submission_hook_action,
+        )
+        .delete("/api/admin/submissions/{id}", api_submission_delete)
+        .get("/api/admin/hooks", api_hooks_index)
+        .post("/api/admin/hooks/{id}/retry", api_hook_job_retry)
+        .get("/api/admin/outbox", api_outbox_index)
+        .post("/api/admin/outbox/{id}/retry", api_outbox_retry)
+        .get("/api/admin/audit", api_audit_index)
         .layer(DefaultBodyLimit::max(ADMIN_MAX_BODY))
 }
 
-async fn admin_js() -> Response {
-    (
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/javascript; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
-        ],
-        include_str!("../../assets/static/admin.js"),
-    )
-        .into_response()
-}
-
-async fn admin_css() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
-        ],
-        include_str!("../../assets/static/admin.css"),
-    )
-        .into_response()
-}
-
 async fn root_home() -> Result<Response> {
-    format::redirect("/admin")
+    format::redirect("/admin/forms")
 }
 
-async fn admin_home(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_some() {
-        format::redirect("/admin/forms")
-    } else {
-        format::redirect("/admin/login")
-    }
+// ---------------------------------------------------------------------------
+// Auth & Account
+// ---------------------------------------------------------------------------
+
+async fn api_me(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
+    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    };
+    let active_sessions = sessions::Entity::find()
+        .filter(sessions::Column::AdminId.eq(&admin.id))
+        .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
+        .count(&ctx.db)
+        .await?;
+    Ok(api_ok(json!({
+        "authenticated": true,
+        "admin": {
+            "id": admin.id,
+            "email": admin.email,
+        },
+        "csrf": session.csrf,
+        "active_sessions": active_sessions,
+        "server": server_meta(&ctx),
+    })))
 }
 
-async fn login_form(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_some() {
-        return format::redirect("/admin/forms");
-    }
-    let response = render_login_page("", "")?;
-    Ok(attach_legacy_cookie_clear(&ctx, response))
+#[derive(Deserialize)]
+struct LoginBody {
+    email: String,
+    password: String,
 }
 
-fn render_login_page(email: &str, message: &str) -> Result<Response> {
-    let mut context = TeraContext::new();
-    context.insert("title", "管理员登录");
-    context.insert("admin_email", "");
-    context.insert("csrf", "");
-    context.insert("nav", "");
-    context.insert("flash", "");
-    context.insert("email", email);
-    context.insert("error", message);
-    render("login.html", context)
-}
-
-async fn login_submit(
+async fn api_login(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     remote: RemoteIP,
-    Form(form): Form<HashMap<String, String>>,
+    Json(body): Json<LoginBody>,
 ) -> Result<Response> {
     if !same_origin_ok(&headers) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "跨站请求被拒绝"));
+        return Ok(api_error(StatusCode::FORBIDDEN, "跨站请求被拒绝"));
     }
 
     let ip = ratelimit::client_ip(&headers, remote);
     if !ratelimit::allow(&format!("login:ip:{ip}"), 5, StdDuration::from_secs(60)) {
-        return Ok(html_message(
+        return Ok(api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "登录尝试过于频繁，请稍后再试",
         ));
     }
 
-    let email = form
-        .get("email")
-        .map(String::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let password = form.get("password").map(String::as_str).unwrap_or("");
+    let email = body.email.trim().to_ascii_lowercase();
+    let password = body.password;
     if email.is_empty() || email.len() > 320 || password.len() > 256 {
-        return render_login_page(&email, "邮箱或密码错误");
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "邮箱或密码错误"));
     }
 
     if !ratelimit::allow(
@@ -843,7 +738,7 @@ async fn login_submit(
         10,
         StdDuration::from_secs(900),
     ) {
-        return Ok(html_message(
+        return Ok(api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "该账号登录尝试过多，请稍后再试",
         ));
@@ -855,7 +750,7 @@ async fn login_submit(
         .await?;
 
     let hash_opt = admin.as_ref().map(|a| a.password_hash.clone());
-    let verified = verify_password_timing_safe(password.to_string(), hash_opt).await;
+    let verified = verify_password_timing_safe(password, hash_opt).await;
 
     let Some(admin) = admin.filter(|_| verified) else {
         audit(
@@ -867,7 +762,7 @@ async fn login_submit(
             Some(&format!("email={email}, ip={ip}")),
         )
         .await;
-        return render_login_page(&email, "邮箱或密码错误");
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "邮箱或密码错误"));
     };
 
     let _ = sessions::Entity::delete_many()
@@ -875,11 +770,12 @@ async fn login_submit(
         .exec(&ctx.db)
         .await;
     let token = random_hex(32);
+    let csrf = random_hex(32);
     let session = sessions::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         admin_id: Set(admin.id.clone()),
         token_hash: Set(hash_token(&token)),
-        csrf: Set(random_hex(32)),
+        csrf: Set(csrf.clone()),
         expires_at: Set(Utc::now() + Duration::hours(SESSION_HOURS)),
         created_at: Set(Utc::now()),
     };
@@ -894,44 +790,54 @@ async fn login_submit(
     )
     .await;
 
+    let active_sessions = sessions::Entity::find()
+        .filter(sessions::Column::AdminId.eq(&admin.id))
+        .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
+        .count(&ctx.db)
+        .await?;
+
     let cookie = build_session_cookie(&ctx, token, CookieDuration::hours(SESSION_HOURS));
-    let response = (jar.add(cookie), Redirect::to("/admin/forms")).into_response();
-    Ok(attach_legacy_cookie_clear(&ctx, response))
+    let payload = api_ok(json!({
+        "authenticated": true,
+        "admin": {
+            "id": admin.id,
+            "email": admin.email,
+        },
+        "csrf": csrf,
+        "active_sessions": active_sessions,
+        "server": server_meta(&ctx),
+    }));
+    let response = (jar.add(cookie), payload).into_response();
+    Ok(attach_legacy_cookie_clears(&ctx, response))
 }
 
-async fn logout(
+async fn api_logout(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
     sessions::Entity::delete_by_id(session.id)
         .exec(&ctx.db)
         .await?;
     audit(&ctx, &admin.id, "logout", "admin", Some(&admin.id), None).await;
     let cookie = build_session_cookie(&ctx, String::new(), CookieDuration::seconds(0));
-    let response = (jar.add(cookie), Redirect::to("/admin/login")).into_response();
-    Ok(attach_legacy_cookie_clear(&ctx, response))
+    let response = (jar.add(cookie), api_ok(json!({ "ok": true }))).into_response();
+    Ok(attach_legacy_cookie_clears(&ctx, response))
 }
 
-async fn logout_all(
+async fn api_logout_all(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
     sessions::Entity::delete_many()
         .filter(sessions::Column::AdminId.eq(&admin.id))
         .exec(&ctx.db)
@@ -946,98 +852,49 @@ async fn logout_all(
     )
     .await;
     let cookie = build_session_cookie(&ctx, String::new(), CookieDuration::seconds(0));
-    let response = (jar.add(cookie), Redirect::to("/admin/login")).into_response();
-    Ok(attach_legacy_cookie_clear(&ctx, response))
+    let response = (jar.add(cookie), api_ok(json!({ "ok": true }))).into_response();
+    Ok(attach_legacy_cookie_clears(&ctx, response))
 }
 
-#[derive(serde::Deserialize, Default)]
-struct FlashQuery {
-    flash: Option<String>,
+#[derive(Deserialize)]
+struct PasswordBody {
+    current_password: String,
+    new_password: String,
+    confirm_password: String,
 }
 
-async fn account_show(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Query(query): Query<FlashQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let active_sessions = sessions::Entity::find()
-        .filter(sessions::Column::AdminId.eq(&admin.id))
-        .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
-        .count(&ctx.db)
-        .await?;
-    let mut context = base_context(
-        &admin,
-        &session,
-        "账号与安全",
-        "account",
-        query.flash.as_deref(),
-    );
-    context.insert("active_sessions", &active_sessions);
-    context.insert("error", "");
-    render("account.html", context)
-}
-
-async fn account_password_update(
+async fn api_password_update(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
+    Json(body): Json<PasswordBody>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
+    if body.new_password.len() < MIN_PASSWORD_LEN || body.new_password.len() > 256 {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "新密码长度必须在 12 到 256 字符之间",
+        ));
     }
-    let current_password = form
-        .get("current_password")
-        .map(String::as_str)
-        .unwrap_or("");
-    let new_password = form.get("new_password").map(String::as_str).unwrap_or("");
-    let confirm_password = form
-        .get("confirm_password")
-        .map(String::as_str)
-        .unwrap_or("");
-
-    let render_err = |msg: &str, active_sessions: u64| -> Result<Response> {
-        let mut context = base_context(&admin, &session, "账号与安全", "account", None);
-        context.insert("active_sessions", &active_sessions);
-        context.insert("error", msg);
-        render("account.html", context)
-    };
-
-    let active_sessions = sessions::Entity::find()
-        .filter(sessions::Column::AdminId.eq(&admin.id))
-        .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
-        .count(&ctx.db)
-        .await?;
-
-    if new_password.len() < MIN_PASSWORD_LEN || new_password.len() > 256 {
-        return render_err("新密码长度必须在 12 到 256 字符之间", active_sessions);
+    if body.new_password != body.confirm_password {
+        return Ok(api_error(StatusCode::BAD_REQUEST, "两次输入的新密码不一致"));
     }
-    if new_password != confirm_password {
-        return render_err("两次输入的新密码不一致", active_sessions);
-    }
-    let current_ok = verify_password_timing_safe(
-        current_password.to_string(),
-        Some(admin.password_hash.clone()),
-    )
-    .await;
+    let current_ok =
+        verify_password_timing_safe(body.current_password, Some(admin.password_hash.clone())).await;
     if !current_ok {
-        return render_err("当前密码不正确", active_sessions);
+        return Ok(api_error(StatusCode::BAD_REQUEST, "当前密码不正确"));
     }
 
-    let new_hash = hash_password_async(new_password.to_string())
+    let new_hash = hash_password_async(body.new_password)
         .await
         .map_err(|_| Error::InternalServerError)?;
     let mut active: admins::ActiveModel = admin.clone().into();
     active.password_hash = Set(new_hash);
     active.update(&ctx.db).await?;
 
-    // Revoke all other sessions for this admin.
     sessions::Entity::delete_many()
         .filter(sessions::Column::AdminId.eq(&admin.id))
         .filter(sessions::Column::Id.ne(&session.id))
@@ -1052,488 +909,225 @@ async fn account_password_update(
         None,
     )
     .await;
-    format::redirect("/admin/account?flash=password_updated")
+    Ok(api_ok(json!({ "ok": true, "active_sessions": 1 })))
 }
 
-#[derive(serde::Deserialize, Default)]
-struct PageQuery {
-    page: Option<u64>,
-    flash: Option<String>,
+// ---------------------------------------------------------------------------
+// Forms
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, FromQueryResult)]
+struct FormCountsRow {
+    form_id: String,
+    total_count: i64,
+    unread_count: i64,
+    review_count: i64,
 }
 
-fn pagination_meta(total_count: u64, page: u64) -> (u64, u64, u64, bool, bool) {
-    let total_pages = total_count.div_ceil(PAGE_SIZE).max(1);
-    let page = page.clamp(1, total_pages);
-    let offset = (page - 1) * PAGE_SIZE;
-    (page, total_pages, offset, page > 1, page < total_pages)
-}
-
-async fn outbox_index(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Query(query): Query<PageQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let total_count = email_outbox::Entity::find().count(&ctx.db).await?;
-    let (page, total_pages, offset, has_prev, has_next) =
-        pagination_meta(total_count, query.page.unwrap_or(1));
-
-    let rows = email_outbox::Entity::find()
-        .order_by_desc(email_outbox::Column::CreatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
-
-    let display_rows: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            let short: String = row.submission_id.chars().take(8).collect();
-            json!({
-                "id": row.id,
-                "submission_id": row.submission_id,
-                "submission_short": short,
-                "status": row.status,
-                "status_label": outbox_status_label(&row.status),
-                "attempts": row.attempts,
-                "recipients": row.recipients,
-                "last_error": row.last_error,
-                "created_at": row.created_at,
-                "can_retry": row.status != "sent",
-            })
-        })
-        .collect();
-
-    let mut context = base_context(
-        &admin,
-        &session,
-        "邮件队列",
-        "outbox",
-        query.flash.as_deref(),
-    );
-    context.insert("rows", &display_rows);
-    context.insert("page", &page);
-    context.insert("total_pages", &total_pages);
-    context.insert("total_count", &total_count);
-    context.insert("has_prev", &has_prev);
-    context.insert("has_next", &has_next);
-    context.insert("prev_page", &page.saturating_sub(1));
-    context.insert("next_page", &(page + 1));
-    render("outbox.html", context)
-}
-
-async fn outbox_retry(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Form(form): Form<HashMap<String, String>>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
+async fn api_forms_index(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     }
-    match email::retry_outbox_row(&ctx.db, &id).await {
-        Ok(true) => {
-            audit(&ctx, &admin.id, "retry", "email_outbox", Some(&id), None).await;
-            format::redirect("/admin/outbox?flash=retried")
-        }
-        Ok(false) => Ok(html_message(
-            StatusCode::NOT_FOUND,
-            "邮件记录不存在或已发送",
-        )),
-        Err(e) => {
-            tracing::warn!(error = %e, outbox_id = %id, "failed to retry outbox row");
-            Ok(html_message(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "重试失败，请稍后再试",
-            ))
-        }
-    }
-}
 
-#[derive(serde::Deserialize, Default)]
-struct HooksPageQuery {
-    status: Option<String>,
-    page: Option<u64>,
-    flash: Option<String>,
-}
-
-fn hook_status_options() -> Value {
-    json!([
-        {"value": "needs_review", "label": "待人工"},
-        {"value": "error", "label": "审核异常"},
-        {"value": "pending", "label": "审核中"},
-        {"value": "approved", "label": "已通过"},
-        {"value": "rejected", "label": "已拒绝"},
-        {"value": "skipped", "label": "人工跳过"},
-    ])
-}
-
-async fn hooks_index(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Query(query): Query<HooksPageQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let status_filter = query
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| {
-            [
-                "pending",
-                "approved",
-                "rejected",
-                "needs_review",
-                "error",
-                "skipped",
-            ]
-            .contains(s)
-        })
-        .unwrap_or("")
-        .to_string();
-
-    let mut q = hook_jobs::Entity::find();
-    if !status_filter.is_empty() {
-        q = q.filter(hook_jobs::Column::Status.eq(&status_filter));
-    }
-    let total_count = q.clone().count(&ctx.db).await?;
-    let (page, total_pages, offset, has_prev, has_next) =
-        pagination_meta(total_count, query.page.unwrap_or(1));
-
-    let rows = q
-        .order_by_desc(hook_jobs::Column::UpdatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
-
-    let form_map: HashMap<String, (String, String)> = forms::Entity::find()
-        .all(&ctx.db)
-        .await?
-        .into_iter()
-        .map(|f| (f.id, (f.name, f.slug)))
-        .collect();
-
-    let display_rows: Vec<Value> = rows
-        .into_iter()
-        .map(|job| {
-            let short: String = job.submission_id.chars().take(8).collect();
-            let (form_name, form_slug) = form_map
-                .get(&job.form_id)
-                .cloned()
-                .unwrap_or_else(|| ("(已删除)".to_string(), String::new()));
-            let result = job.result.clone().unwrap_or(Value::Null);
-            let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
-            json!({
-                "id": job.id,
-                "form_id": job.form_id,
-                "form_name": form_name,
-                "form_slug": form_slug,
-                "submission_id": job.submission_id,
-                "submission_short": short,
-                "hook_id": job.hook_id,
-                "hook_type": job.hook_type,
-                "status": job.status,
-                "status_label": hook_status_label(&job.status),
-                "attempts": job.attempts,
-                "last_error": job.last_error,
-                "reason": reason,
-                "next_attempt_at": job.next_attempt_at,
-                "updated_at": job.updated_at,
-                "can_retry": job.status != "approved",
-            })
-        })
-        .collect();
-
-    let mut context = base_context(
-        &admin,
-        &session,
-        "Hook 任务",
-        "hooks",
-        query.flash.as_deref(),
-    );
-    context.insert("rows", &display_rows);
-    context.insert("status_filter", &status_filter);
-    context.insert("hook_statuses", &hook_status_options());
-    context.insert("page", &page);
-    context.insert("total_pages", &total_pages);
-    context.insert("total_count", &total_count);
-    context.insert("has_prev", &has_prev);
-    context.insert("has_next", &has_next);
-    context.insert("prev_page", &page.saturating_sub(1));
-    context.insert("next_page", &(page + 1));
-    render("hooks.html", context)
-}
-
-async fn hook_job_retry(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Form(form): Form<HashMap<String, String>>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
-    match hooks::retry_single_job(&ctx.db, &id).await {
-        Ok(true) => {
-            audit(&ctx, &admin.id, "retry", "hook_job", Some(&id), None).await;
-            format::redirect("/admin/hooks?flash=retried")
-        }
-        Ok(false) => Ok(html_message(StatusCode::NOT_FOUND, "Hook 任务不存在")),
-        Err(e) => {
-            tracing::warn!(error = %e, job_id = %id, "failed to retry hook job");
-            Ok(html_message(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "重试失败，请稍后再试",
-            ))
-        }
-    }
-}
-
-async fn audit_index(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Query(query): Query<PageQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let total_count = audit_logs::Entity::find().count(&ctx.db).await?;
-    let (page, total_pages, offset, has_prev, has_next) =
-        pagination_meta(total_count, query.page.unwrap_or(1));
-
-    let logs = audit_logs::Entity::find()
-        .order_by_desc(audit_logs::Column::CreatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
-
-    let admin_map: HashMap<String, String> = admins::Entity::find()
-        .all(&ctx.db)
-        .await?
-        .into_iter()
-        .map(|a| (a.id, a.email))
-        .collect();
-
-    let display_logs: Vec<Value> = logs
-        .into_iter()
-        .map(|log| {
-            let admin_display = admin_map
-                .get(&log.admin_id)
-                .cloned()
-                .unwrap_or_else(|| log.admin_id.clone());
-            let target_url = match (log.target_type.as_str(), log.target_id.as_deref()) {
-                ("form", Some(tid)) if log.action != "delete" => {
-                    Some(format!("/admin/forms/{tid}"))
-                }
-                ("submission", Some(tid)) if log.action != "delete" => {
-                    Some(format!("/admin/submissions/{tid}"))
-                }
-                _ => None,
-            };
-            json!({
-                "created_at": log.created_at,
-                "action": log.action,
-                "target_type": log.target_type,
-                "target_id": log.target_id,
-                "target_url": target_url,
-                "admin_display": admin_display,
-                "detail": log.detail,
-            })
-        })
-        .collect();
-
-    let mut context = base_context(&admin, &session, "审计日志", "audit", None);
-    context.insert("logs", &display_logs);
-    context.insert("page", &page);
-    context.insert("total_pages", &total_pages);
-    context.insert("total_count", &total_count);
-    context.insert("has_prev", &has_prev);
-    context.insert("has_next", &has_next);
-    context.insert("prev_page", &page.saturating_sub(1));
-    context.insert("next_page", &(page + 1));
-    render("audit.html", context)
-}
-
-async fn forms_index(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Query(query): Query<FlashQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
     let form_list = forms::Entity::find()
         .order_by_desc(forms::Column::CreatedAt)
         .all(&ctx.db)
         .await?;
 
-    let mut display_forms = Vec::with_capacity(form_list.len());
-    for form in form_list {
-        let total_count = submissions::Entity::find()
-            .filter(submissions::Column::FormId.eq(&form.id))
-            .count(&ctx.db)
-            .await?;
-        let unread_count = submissions::Entity::find()
-            .filter(submissions::Column::FormId.eq(&form.id))
-            .filter(submissions::Column::Status.eq("new"))
-            .filter(submissions::Column::HookStatus.ne("rejected"))
-            .count(&ctx.db)
-            .await?;
-        let review_count = submissions::Entity::find()
-            .filter(submissions::Column::FormId.eq(&form.id))
-            .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
-            .count(&ctx.db)
-            .await?;
-        display_forms.push(json!({
+    // Single aggregate query replaces 3N per-form COUNT queries.
+    let counts_sql = Statement::from_string(
+        ctx.db.get_database_backend(),
+        r#"
+        SELECT
+            form_id,
+            CAST(COUNT(*) AS BIGINT) AS total_count,
+            CAST(COALESCE(SUM(CASE WHEN status = 'new' AND hook_status != 'rejected' THEN 1 ELSE 0 END), 0) AS BIGINT) AS unread_count,
+            CAST(COALESCE(SUM(CASE WHEN hook_status IN ('needs_review', 'error') THEN 1 ELSE 0 END), 0) AS BIGINT) AS review_count
+        FROM submissions
+        GROUP BY form_id
+        "#
+        .to_string(),
+    );
+    let counts_map: HashMap<String, (i64, i64, i64)> = FormCountsRow::find_by_statement(counts_sql)
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .map(|row| {
+            (
+                row.form_id,
+                (row.total_count, row.unread_count, row.review_count),
+            )
+        })
+        .collect();
+
+    let display_forms: Vec<Value> = form_list
+        .into_iter()
+        .map(|form| {
+            let (total_count, unread_count, review_count) =
+                counts_map.get(&form.id).copied().unwrap_or((0, 0, 0));
+            let settings = FormSettings::from_value(&form.settings);
+            json!({
+                "id": form.id,
+                "name": form.name,
+                "slug": form.slug,
+                "description": form.description.unwrap_or_default(),
+                "is_active": form.is_active,
+                "challenge_provider": settings.challenge_provider_id(),
+                "enabled_hooks_count": settings.enabled_hooks().count(),
+                "created_at": form.created_at,
+                "updated_at": form.updated_at,
+                "total_count": total_count,
+                "unread_count": unread_count,
+                "review_count": review_count,
+            })
+        })
+        .collect();
+
+    Ok(api_ok(json!({ "forms": display_forms })))
+}
+
+fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {
+    let fields = fields_from_schema(&form.schema);
+    let settings = FormSettings::from_value(&form.settings);
+    let snippets = build_snippets(&app_url(ctx), &form.slug, &fields, &settings);
+    json!({
+        "form": {
             "id": form.id,
             "name": form.name,
             "slug": form.slug,
-            "description": form.description,
+            "description": form.description.clone().unwrap_or_default(),
             "is_active": form.is_active,
             "created_at": form.created_at,
-            "total_count": total_count,
-            "unread_count": unread_count,
-            "review_count": review_count,
-        }));
+            "updated_at": form.updated_at,
+            "fields": fields,
+            "settings": {
+                "challenge_provider": settings.challenge_provider_id(),
+                "notify_emails": settings.notify_emails,
+                "honeypot": settings.honeypot,
+                "success_redirect_url": settings.success_redirect_url,
+                "hooks": settings.hooks,
+            },
+        },
+        "snippets": snippets,
+    })
+}
+
+async fn api_form_show(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let Some(form) = forms::Entity::find_by_id(id).one(&ctx.db).await? else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
+    };
+    Ok(api_ok(form_detail_json(&ctx, &form)))
+}
+
+#[derive(Deserialize)]
+struct FormSettingsInput {
+    #[serde(default)]
+    challenge_provider: String,
+    #[serde(default)]
+    notify_emails: String,
+    #[serde(default)]
+    honeypot: String,
+    #[serde(default)]
+    success_redirect_url: String,
+    #[serde(default)]
+    hooks: Vec<HookSettings>,
+}
+
+#[derive(Deserialize)]
+struct FormUpsertBody {
+    name: String,
+    slug: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_true")]
+    is_active: bool,
+    fields: Vec<FieldDto>,
+    settings: FormSettingsInput,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn prepare_form_upsert(
+    body: FormUpsertBody,
+) -> std::result::Result<(String, String, String, bool, Value, FormSettings), String> {
+    let challenge_provider = body.settings.challenge_provider.trim().to_string();
+    let honeypot = body.settings.honeypot.trim().to_string();
+    let mut settings = FormSettings {
+        cap_enabled: challenge_provider == "cap",
+        challenge_provider,
+        notify_emails: body.settings.notify_emails.trim().to_string(),
+        honeypot: if honeypot.is_empty() {
+            "_gotcha".to_string()
+        } else {
+            honeypot
+        },
+        success_redirect_url: body.settings.success_redirect_url.trim().to_string(),
+        hooks: body.settings.hooks,
+    };
+
+    if let Some(err) =
+        validate_form_inputs(&body.name, &body.slug, &body.description, &mut settings)
+    {
+        return Err(err);
+    }
+    let (schema_value, parsed_schema) = validate_fields_dto(&body.fields, &settings.honeypot)?;
+    if let Some(sf_err) = validate_hook_send_fields(&settings.hooks, &parsed_schema) {
+        return Err(sf_err);
     }
 
-    let mut context = base_context(&admin, &session, "表单", "forms", query.flash.as_deref());
-    context.insert("forms", &display_forms);
-    render("forms.html", context)
+    Ok((
+        body.name.trim().to_string(),
+        body.slug.trim().to_string(),
+        body.description,
+        body.is_active,
+        schema_value,
+        settings,
+    ))
 }
 
-async fn form_new(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
-    let context = form_context(
-        base_context(&admin, &session, "新建表单", "forms", None),
-        true,
-        "",
-        "",
-        "",
-        "",
-        &fields_from_schema(&default_schema_value()),
-        &FormSettings::default(),
-        None,
-        true,
-        "",
-        &app_url,
-    );
-    render("form_form.html", context)
-}
-
-async fn form_create(
+async fn api_form_create(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
+    Json(body): Json<FormUpsertBody>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
-
-    let name = form.get("name").cloned().unwrap_or_default();
-    let slug = form.get("slug").cloned().unwrap_or_default();
-    let description = form.get("description").cloned().unwrap_or_default();
-    let (mut settings, raw_hooks_json, hooks_error) = settings_from_form(&form);
-    let is_active = form.contains_key("is_active");
-    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
-
-    let mut error = hooks_error.unwrap_or_default();
-    if error.is_empty() {
-        error = validate_form_inputs(&name, &slug, &description, &mut settings).unwrap_or_default();
-    }
-    let (submitted_fields, parsed) = fields_from_form(&form, &settings.honeypot);
-    let (schema_value, fields_for_render) = match parsed {
-        Ok((value, schema)) => {
-            if error.is_empty() {
-                if let Some(sf_err) = validate_hook_send_fields(&settings.hooks, &schema) {
-                    error = sf_err;
-                }
-            }
-            (value, submitted_fields)
-        }
-        Err(e) => {
-            if error.is_empty() {
-                error = e;
-            }
-            let fallback = if submitted_fields.is_empty() {
-                fields_from_schema(&default_schema_value())
-            } else {
-                submitted_fields
-            };
-            (default_schema_value(), fallback)
-        }
-    };
-
-    if !error.is_empty() {
-        let context = form_context(
-            base_context(&admin, &session, "新建表单", "forms", None),
-            true,
-            "",
-            &name,
-            &slug,
-            &description,
-            &fields_for_render,
-            &settings,
-            Some(&raw_hooks_json),
-            is_active,
-            &error,
-            &app_url,
-        );
-        return render("form_form.html", context);
-    }
+    let (name, slug, description, is_active, schema_value, settings) =
+        match prepare_form_upsert(body) {
+            Ok(v) => v,
+            Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+        };
 
     let now = Utc::now();
     let form_id = Uuid::new_v4().to_string();
-    let model = forms::ActiveModel {
-        id: Set(form_id.clone()),
-        slug: Set(slug.trim().to_string()),
-        name: Set(name.trim().to_string()),
-        description: Set(Some(description.clone()).filter(|v| !v.trim().is_empty())),
-        schema: Set(schema_value),
-        settings: Set(settings.to_value()),
-        is_active: Set(is_active),
-        created_by: Set(admin.id.clone()),
-        created_at: Set(now),
-        updated_at: Set(now),
+    let model = forms::Model {
+        id: form_id.clone(),
+        slug: slug.clone(),
+        name: name.clone(),
+        description: Some(description.clone()).filter(|v| !v.trim().is_empty()),
+        schema: schema_value.clone(),
+        settings: settings.to_value(),
+        is_active,
+        created_by: admin.id.clone(),
+        created_at: now,
+        updated_at: now,
     };
-    if let Err(e) = forms::Entity::insert(model).exec(&ctx.db).await {
+    let active: forms::ActiveModel = model.clone().into();
+    if let Err(e) = forms::Entity::insert(active).exec(&ctx.db).await {
         tracing::warn!(error = %e, "form insert failed");
-        let context = form_context(
-            base_context(&admin, &session, "新建表单", "forms", None),
-            true,
-            "",
-            &name,
-            &slug,
-            &description,
-            &fields_for_render,
-            &settings,
-            Some(&raw_hooks_json),
-            is_active,
-            friendly_db_save_error(&e),
-            &app_url,
-        );
-        return render("form_form.html", context);
+        return Ok(api_error(StatusCode::CONFLICT, friendly_db_save_error(&e)));
     }
     audit(
         &ctx,
@@ -1541,170 +1135,72 @@ async fn form_create(
         "create",
         "form",
         Some(&form_id),
-        Some(&format!("slug={}, is_active={is_active}", slug.trim())),
+        Some(&format!("slug={slug}, is_active={is_active}")),
     )
     .await;
-    format::redirect("/admin/forms?flash=created")
+    Ok(json_response(
+        StatusCode::CREATED,
+        form_detail_json(&ctx, &model),
+    ))
 }
 
-async fn form_show(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Path(id): Path<String>,
-    Query(query): Query<FlashQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let Some(form) = forms::Entity::find_by_id(id).one(&ctx.db).await? else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
-    };
-    let fields = fields_from_schema(&form.schema);
-    let settings = FormSettings::from_value(&form.settings);
-    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
-    let context = form_context(
-        base_context(
-            &admin,
-            &session,
-            "编辑表单",
-            "forms",
-            query.flash.as_deref(),
-        ),
-        false,
-        &form.id,
-        &form.name,
-        &form.slug,
-        form.description.as_deref().unwrap_or(""),
-        &fields,
-        &settings,
-        None,
-        form.is_active,
-        "",
-        &app_url,
-    );
-    render("form_form.html", context)
-}
-
-async fn form_update(
+async fn api_form_update(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(form): Form<HashMap<String, String>>,
+    Json(body): Json<FormUpsertBody>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
     let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
-
-    let name = form.get("name").cloned().unwrap_or_default();
-    let slug = form.get("slug").cloned().unwrap_or_default();
-    let description = form.get("description").cloned().unwrap_or_default();
-    let (mut settings, raw_hooks_json, hooks_error) = settings_from_form(&form);
-    let is_active = form.contains_key("is_active");
-    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
-
-    let mut error = hooks_error.unwrap_or_default();
-    if error.is_empty() {
-        error = validate_form_inputs(&name, &slug, &description, &mut settings).unwrap_or_default();
-    }
-    let (submitted_fields, parsed) = fields_from_form(&form, &settings.honeypot);
-    let (schema_value, fields_for_render) = match parsed {
-        Ok((value, schema)) => {
-            if error.is_empty() {
-                if let Some(sf_err) = validate_hook_send_fields(&settings.hooks, &schema) {
-                    error = sf_err;
-                }
-            }
-            (value, submitted_fields)
-        }
-        Err(e) => {
-            if error.is_empty() {
-                error = e;
-            }
-            let fallback = if submitted_fields.is_empty() {
-                fields_from_schema(&existing.schema)
-            } else {
-                submitted_fields
-            };
-            (existing.schema.clone(), fallback)
-        }
-    };
-
-    if !error.is_empty() {
-        let context = form_context(
-            base_context(&admin, &session, "编辑表单", "forms", None),
-            false,
-            &id,
-            &name,
-            &slug,
-            &description,
-            &fields_for_render,
-            &settings,
-            Some(&raw_hooks_json),
-            is_active,
-            &error,
-            &app_url,
-        );
-        return render("form_form.html", context);
-    }
+    let (name, slug, description, is_active, schema_value, settings) =
+        match prepare_form_upsert(body) {
+            Ok(v) => v,
+            Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+        };
 
     let old_slug = existing.slug.clone();
     let mut active: forms::ActiveModel = existing.into();
-    active.name = Set(name.trim().to_string());
-    active.slug = Set(slug.trim().to_string());
-    active.description = Set(Some(description.clone()).filter(|v| !v.trim().is_empty()));
+    active.name = Set(name);
+    active.slug = Set(slug.clone());
+    active.description = Set(Some(description).filter(|v| !v.trim().is_empty()));
     active.schema = Set(schema_value);
     active.settings = Set(settings.to_value());
     active.is_active = Set(is_active);
     active.updated_at = Set(Utc::now());
-    if let Err(e) = active.update(&ctx.db).await {
-        tracing::warn!(error = %e, form_id = %id, "form update failed");
-        let context = form_context(
-            base_context(&admin, &session, "编辑表单", "forms", None),
-            false,
-            &id,
-            &name,
-            &slug,
-            &description,
-            &fields_for_render,
-            &settings,
-            Some(&raw_hooks_json),
-            is_active,
-            friendly_db_save_error(&e),
-            &app_url,
-        );
-        return render("form_form.html", context);
-    }
-    let detail = if old_slug != slug.trim() {
-        format!("slug: {old_slug} -> {}, is_active={is_active}", slug.trim())
+    let updated = match active.update(&ctx.db).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, form_id = %id, "form update failed");
+            return Ok(api_error(StatusCode::CONFLICT, friendly_db_save_error(&e)));
+        }
+    };
+    let detail = if old_slug != slug {
+        format!("slug: {old_slug} -> {slug}, is_active={is_active}")
     } else {
-        format!("slug={}, is_active={is_active}", slug.trim())
+        format!("slug={slug}, is_active={is_active}")
     };
     audit(&ctx, &admin.id, "update", "form", Some(&id), Some(&detail)).await;
-    format::redirect(&format!("/admin/forms/{id}?flash=saved"))
+    Ok(api_ok(form_detail_json(&ctx, &updated)))
 }
 
-async fn form_delete(
+async fn api_form_delete(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(form): Form<HashMap<String, String>>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
     let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
 
     email_outbox::Entity::delete_many()
@@ -1732,16 +1228,19 @@ async fn form_delete(
         Some(&format!("slug={}", existing.slug)),
     )
     .await;
-    format::redirect("/admin/forms?flash=deleted")
+    Ok(api_ok(json!({ "ok": true })))
 }
 
-#[derive(serde::Deserialize, Default)]
+// ---------------------------------------------------------------------------
+// Submissions
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
 struct SubmissionsQuery {
     status: Option<String>,
     hook_status: Option<String>,
     q: Option<String>,
     page: Option<u64>,
-    flash: Option<String>,
 }
 
 fn summarize_payload(schema: Option<&FormSchema>, payload: &Value) -> String {
@@ -1802,17 +1301,17 @@ fn submission_matches_query(item: &submissions::Model, needle: &str) -> bool {
         .contains(needle)
 }
 
-async fn submissions_index(
+async fn api_submissions_index(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     Path(id): Path<String>,
     Query(query): Query<SubmissionsQuery>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
     let Some(form) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
 
     let status_filter = query
@@ -1850,17 +1349,16 @@ async fn submissions_index(
         base_query = base_query.filter(submissions::Column::HookStatus.eq(&hook_status_filter));
     }
 
-    let (page, total_pages, total_count, has_prev, has_next, rows) = if search_query.is_empty() {
+    let (page, total_pages, total_count, rows) = if search_query.is_empty() {
         let total_count = base_query.clone().count(&ctx.db).await?;
-        let (page, total_pages, offset, has_prev, has_next) =
-            pagination_meta(total_count, query.page.unwrap_or(1));
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
         let rows = base_query
             .order_by_desc(submissions::Column::CreatedAt)
             .offset(offset)
             .limit(PAGE_SIZE)
             .all(&ctx.db)
             .await?;
-        (page, total_pages, total_count, has_prev, has_next, rows)
+        (page, total_pages, total_count, rows)
     } else {
         let needle = search_query.to_ascii_lowercase();
         let candidates = base_query
@@ -1873,14 +1371,13 @@ async fn submissions_index(
             .filter(|item| submission_matches_query(item, &needle))
             .collect();
         let total_count = matched.len() as u64;
-        let (page, total_pages, offset, has_prev, has_next) =
-            pagination_meta(total_count, query.page.unwrap_or(1));
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
         let rows = matched
             .into_iter()
             .skip(offset as usize)
             .take(PAGE_SIZE as usize)
             .collect();
-        (page, total_pages, total_count, has_prev, has_next, rows)
+        (page, total_pages, total_count, rows)
     };
 
     let parsed_schema = parse_schema(&form.schema).ok();
@@ -1891,9 +1388,7 @@ async fn submissions_index(
             json!({
                 "id": item.id,
                 "status": item.status,
-                "status_label": status_label(&item.status),
                 "hook_status": item.hook_status,
-                "hook_status_label": hook_status_label(&item.hook_status),
                 "ip": item.ip,
                 "created_at": item.created_at,
                 "summary": summary,
@@ -1901,31 +1396,19 @@ async fn submissions_index(
         })
         .collect();
 
-    let mut context = base_context(
-        &admin,
-        &session,
-        "提交记录",
-        "forms",
-        query.flash.as_deref(),
-    );
-    context.insert("form", &form);
-    context.insert("submissions", &display_rows);
-    context.insert("statuses", &status_options());
-    context.insert("hook_statuses", &hook_status_options());
-    context.insert("status_filter", &status_filter);
-    context.insert("hook_status_filter", &hook_status_filter);
-    context.insert("search_query", &search_query);
-    context.insert("page", &page);
-    context.insert("total_pages", &total_pages);
-    context.insert("total_count", &total_count);
-    context.insert("has_prev", &has_prev);
-    context.insert("has_next", &has_next);
-    context.insert("prev_page", &page.saturating_sub(1));
-    context.insert("next_page", &(page + 1));
-    render("submissions.html", context)
+    Ok(api_ok(json!({
+        "form": {
+            "id": form.id,
+            "name": form.name,
+            "slug": form.slug,
+            "is_active": form.is_active,
+        },
+        "submissions": display_rows,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(Deserialize, Default)]
 struct ExportQuery {
     format: Option<String>,
     status: Option<String>,
@@ -1952,17 +1435,17 @@ fn csv_escape_cell(raw: &str) -> String {
     }
 }
 
-async fn submissions_export(
+async fn api_submissions_export(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     Path(id): Path<String>,
     Query(query): Query<ExportQuery>,
 ) -> Result<Response> {
     let Some((admin, _session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     };
     let Some(form) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
 
     let status_filter = query
@@ -2013,6 +1496,9 @@ async fn submissions_export(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),
         );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         if let Ok(val) = HeaderValue::from_str(&disposition) {
             response
                 .headers_mut()
@@ -2025,7 +1511,6 @@ async fn submissions_export(
         .map(|s| s.fields.into_iter().map(|f| f.name).collect())
         .unwrap_or_default();
 
-    // UTF-8 BOM helps Excel open Chinese CSV files cleanly.
     let mut csv = String::from("\u{FEFF}");
     let mut header_cols = vec![
         "id".to_string(),
@@ -2083,6 +1568,9 @@ async fn submissions_export(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/csv; charset=utf-8"),
     );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(val) = HeaderValue::from_str(&disposition) {
         response
             .headers_mut()
@@ -2091,152 +1579,208 @@ async fn submissions_export(
     Ok(response)
 }
 
-async fn submissions_bulk(
+#[derive(Deserialize)]
+struct BulkBody {
+    action: String,
+    ids: Vec<String>,
+}
+
+async fn api_submissions_bulk(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(form_id): Path<String>,
-    body: Bytes,
+    Json(body): Json<BulkBody>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let pairs: Vec<(String, String)> = match serde_urlencoded::from_bytes(&body) {
-        Ok(pairs) => pairs,
-        Err(_) => return Ok(html_message(StatusCode::BAD_REQUEST, "请求格式无效")),
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
 
-    let mut csrf_token: Option<String> = None;
-    let mut bulk_action = String::new();
-    let mut ids: Vec<String> = Vec::new();
-    for (k, v) in pairs {
-        match k.as_str() {
-            "_csrf" => csrf_token = Some(v),
-            "bulk_action" => bulk_action = v,
-            "ids" if !v.is_empty() && ids.len() < 200 => ids.push(v),
-            _ => {}
+    let ids: Vec<String> = body
+        .ids
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .take(200)
+        .collect();
+    if ids.is_empty() {
+        return Ok(api_error(StatusCode::BAD_REQUEST, "请至少选择一条记录"));
+    }
+
+    let action = body.action.trim();
+    match action {
+        "new" | "read" | "handled" | "archived" => {
+            submissions::Entity::update_many()
+                .col_expr(submissions::Column::Status, Expr::value(action.to_string()))
+                .col_expr(submissions::Column::UpdatedAt, Expr::value(Utc::now()))
+                .filter(submissions::Column::FormId.eq(&form_id))
+                .filter(submissions::Column::Id.is_in(ids.clone()))
+                .exec(&ctx.db)
+                .await?;
+            audit(
+                &ctx,
+                &admin.id,
+                "bulk_update",
+                "form",
+                Some(&form_id),
+                Some(&format!("status={action}, count={}", ids.len())),
+            )
+            .await;
         }
-    }
-
-    if !same_origin_ok(&headers) || !csrf_ok(&session, csrf_token.as_deref()) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
-
-    if !ids.is_empty() {
-        match bulk_action.as_str() {
-            "new" | "read" | "handled" | "archived" => {
-                let target_rows = submissions::Entity::find()
-                    .filter(submissions::Column::FormId.eq(&form_id))
-                    .filter(submissions::Column::Id.is_in(ids.clone()))
-                    .all(&ctx.db)
-                    .await?;
-                let now = Utc::now();
-                for row in target_rows {
-                    let mut active: submissions::ActiveModel = row.into();
-                    active.status = Set(bulk_action.clone());
-                    active.updated_at = Set(now);
-                    active.update(&ctx.db).await?;
-                }
-                audit(
-                    &ctx,
-                    &admin.id,
-                    "bulk_update",
-                    "form",
-                    Some(&form_id),
-                    Some(&format!("status={bulk_action}, count={}", ids.len())),
-                )
-                .await;
-            }
-            "hook_approve" | "hook_reject" | "hook_retry" => {
-                let Some(form_model) = forms::Entity::find_by_id(form_id.clone())
-                    .one(&ctx.db)
-                    .await?
-                else {
-                    return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
-                };
-                let target_rows = submissions::Entity::find()
-                    .filter(submissions::Column::FormId.eq(&form_id))
-                    .filter(submissions::Column::Id.is_in(ids.clone()))
-                    .all(&ctx.db)
-                    .await?;
-                for row in target_rows {
-                    let res = match bulk_action.as_str() {
-                        "hook_approve" => {
-                            hooks::manual_decision(
-                                &ctx.db,
-                                &form_model,
-                                &row,
-                                "approved",
-                                &ctx.config.server.host,
-                            )
-                            .await
-                        }
-                        "hook_reject" => {
-                            hooks::manual_decision(
-                                &ctx.db,
-                                &form_model,
-                                &row,
-                                "rejected",
-                                &ctx.config.server.host,
-                            )
-                            .await
-                        }
-                        _ => hooks::retry_submission(&ctx.db, &form_model, &row).await,
-                    };
-                    if let Err(e) = res {
-                        tracing::warn!(error = %e, submission = %row.id, action = %bulk_action, "bulk hook action failed");
+        "hook_approve" | "hook_reject" | "hook_retry" => {
+            let Some(form_model) = forms::Entity::find_by_id(form_id.clone())
+                .one(&ctx.db)
+                .await?
+            else {
+                return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
+            };
+            let target_rows = submissions::Entity::find()
+                .filter(submissions::Column::FormId.eq(&form_id))
+                .filter(submissions::Column::Id.is_in(ids.clone()))
+                .all(&ctx.db)
+                .await?;
+            for row in target_rows {
+                let res = match action {
+                    "hook_approve" => {
+                        hooks::manual_decision(
+                            &ctx.db,
+                            &form_model,
+                            &row,
+                            "approved",
+                            &ctx.config.server.host,
+                        )
+                        .await
                     }
+                    "hook_reject" => {
+                        hooks::manual_decision(
+                            &ctx.db,
+                            &form_model,
+                            &row,
+                            "rejected",
+                            &ctx.config.server.host,
+                        )
+                        .await
+                    }
+                    _ => hooks::retry_submission(&ctx.db, &form_model, &row).await,
+                };
+                if let Err(e) = res {
+                    tracing::warn!(error = %e, submission = %row.id, action = %action, "bulk hook action failed");
                 }
-                audit(
-                    &ctx,
-                    &admin.id,
-                    &bulk_action,
-                    "form",
-                    Some(&form_id),
-                    Some(&format!("count={}", ids.len())),
-                )
-                .await;
             }
-            "delete" => {
-                email_outbox::Entity::delete_many()
-                    .filter(email_outbox::Column::FormId.eq(&form_id))
-                    .filter(email_outbox::Column::SubmissionId.is_in(ids.clone()))
-                    .exec(&ctx.db)
-                    .await?;
-                hook_jobs::Entity::delete_many()
-                    .filter(hook_jobs::Column::FormId.eq(&form_id))
-                    .filter(hook_jobs::Column::SubmissionId.is_in(ids.clone()))
-                    .exec(&ctx.db)
-                    .await?;
-                submissions::Entity::delete_many()
-                    .filter(submissions::Column::FormId.eq(&form_id))
-                    .filter(submissions::Column::Id.is_in(ids.clone()))
-                    .exec(&ctx.db)
-                    .await?;
-                audit(
-                    &ctx,
-                    &admin.id,
-                    "bulk_delete",
-                    "form",
-                    Some(&form_id),
-                    Some(&format!("count={}", ids.len())),
-                )
-                .await;
-            }
-            _ => {
-                return Ok(html_message(StatusCode::BAD_REQUEST, "无效的批量操作"));
-            }
+            audit(
+                &ctx,
+                &admin.id,
+                action,
+                "form",
+                Some(&form_id),
+                Some(&format!("count={}", ids.len())),
+            )
+            .await;
         }
+        "delete" => {
+            email_outbox::Entity::delete_many()
+                .filter(email_outbox::Column::FormId.eq(&form_id))
+                .filter(email_outbox::Column::SubmissionId.is_in(ids.clone()))
+                .exec(&ctx.db)
+                .await?;
+            hook_jobs::Entity::delete_many()
+                .filter(hook_jobs::Column::FormId.eq(&form_id))
+                .filter(hook_jobs::Column::SubmissionId.is_in(ids.clone()))
+                .exec(&ctx.db)
+                .await?;
+            submissions::Entity::delete_many()
+                .filter(submissions::Column::FormId.eq(&form_id))
+                .filter(submissions::Column::Id.is_in(ids.clone()))
+                .exec(&ctx.db)
+                .await?;
+            audit(
+                &ctx,
+                &admin.id,
+                "bulk_delete",
+                "form",
+                Some(&form_id),
+                Some(&format!("count={}", ids.len())),
+            )
+            .await;
+        }
+        _ => return Ok(api_error(StatusCode::BAD_REQUEST, "无效的批量操作")),
     }
 
-    format::redirect(&format!(
-        "/admin/forms/{form_id}/submissions?flash=bulk_done"
-    ))
+    Ok(api_ok(json!({ "ok": true, "affected": ids.len() })))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct LookupQuery {
     q: Option<String>,
+}
+
+async fn api_submission_lookup(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<LookupQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Ok(api_ok(json!({ "matches": [], "exact": null })));
+    }
+    if !q.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "提交 ID 只能包含十六进制字母、数字和连字符",
+        ));
+    }
+
+    if let Some(submission) = submissions::Entity::find_by_id(q.clone())
+        .one(&ctx.db)
+        .await?
+    {
+        return Ok(api_ok(json!({
+            "exact": submission.id,
+            "matches": [{
+                "id": submission.id,
+                "status": submission.status,
+                "hook_status": submission.hook_status,
+                "created_at": submission.created_at,
+            }],
+        })));
+    }
+
+    if q.len() < 8 {
+        return Ok(api_error(
+            StatusCode::NOT_FOUND,
+            "没有找到该提交；前缀查找至少需要 8 位",
+        ));
+    }
+
+    let matches = submissions::Entity::find()
+        .filter(submissions::Column::Id.starts_with(&q))
+        .order_by_desc(submissions::Column::CreatedAt)
+        .limit(20)
+        .all(&ctx.db)
+        .await?;
+    let exact = if matches.len() == 1 {
+        Some(matches[0].id.clone())
+    } else {
+        None
+    };
+    let display_matches: Vec<Value> = matches
+        .into_iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "status": item.status,
+                "hook_status": item.hook_status,
+                "created_at": item.created_at,
+            })
+        })
+        .collect();
+    Ok(api_ok(json!({
+        "exact": exact,
+        "matches": display_matches,
+    })))
 }
 
 fn submission_rows(form: &forms::Model, payload: &Map<String, Value>) -> Vec<Value> {
@@ -2297,109 +1841,16 @@ fn submission_rows(form: &forms::Model, payload: &Map<String, Value>) -> Vec<Val
     rows
 }
 
-async fn submission_lookup(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Query(query): Query<LookupQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
-    let mut context = base_context(&admin, &session, "查找提交", "lookup", None);
-    context.insert("query", &q);
-    context.insert("error", "");
-    context.insert("matches", &Vec::<Value>::new());
-
-    if q.is_empty() {
-        return render("lookup.html", context);
-    }
-    if !q.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        context.insert("error", "提交 ID 只能包含十六进制字母、数字和连字符");
-        return render("lookup.html", context);
-    }
-
-    if let Some(submission) = submissions::Entity::find_by_id(q.clone())
-        .one(&ctx.db)
-        .await?
-    {
-        return format::redirect(&format!("/admin/submissions/{}", submission.id));
-    }
-
-    if q.len() < 8 {
-        context.insert("error", "没有找到该提交；前缀查找至少需要 8 位");
-        return render("lookup.html", context);
-    }
-
-    let matches = submissions::Entity::find()
-        .filter(submissions::Column::Id.starts_with(&q))
-        .order_by_desc(submissions::Column::CreatedAt)
-        .limit(20)
-        .all(&ctx.db)
-        .await?;
-    if matches.len() == 1 {
-        return format::redirect(&format!("/admin/submissions/{}", matches[0].id));
-    }
-    if matches.is_empty() {
-        context.insert("error", "没有找到匹配的提交");
-    }
-    let display_matches: Vec<Value> = matches
-        .into_iter()
-        .map(|item| {
-            json!({
-                "id": item.id,
-                "status": item.status,
-                "status_label": status_label(&item.status),
-                "hook_status": item.hook_status,
-                "hook_status_label": hook_status_label(&item.hook_status),
-                "created_at": item.created_at,
-            })
-        })
-        .collect();
-    context.insert("matches", &display_matches);
-    render("lookup.html", context)
-}
-
-async fn submission_show(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Path(id): Path<String>,
-    Query(query): Query<FlashQuery>,
-) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
-    };
-    let Some(submission) = submissions::Entity::find_by_id(id).one(&ctx.db).await? else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "记录不存在"));
-    };
-    let Some(form) = forms::Entity::find_by_id(submission.form_id.clone())
-        .one(&ctx.db)
-        .await?
-    else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
-    };
-    let payload_pretty =
-        serde_json::to_string_pretty(&submission.payload).unwrap_or_else(|_| "{}".to_string());
-    let payload = submission.payload.as_object().cloned().unwrap_or_default();
-    let payload_rows = submission_rows(&form, &payload);
-    let mut context = base_context(
-        &admin,
-        &session,
-        "提交详情",
-        "forms",
-        query.flash.as_deref(),
-    );
-    context.insert("form", &form);
-    context.insert("status_label", status_label(&submission.status));
-    context.insert(
-        "hook_status_label",
-        hook_status_label(&submission.hook_status),
-    );
-    context.insert("submission", &submission);
-    context.insert("payload_pretty", &payload_pretty);
-    context.insert("payload_rows", &payload_rows);
-    context.insert("statuses", &status_options());
-
+async fn submission_detail_payload(
+    ctx: &AppContext,
+    submission: &submissions::Model,
+    form: &forms::Model,
+) -> Result<Value> {
+    let payload_rows = submission
+        .payload
+        .as_object()
+        .map(|map| submission_rows(form, map))
+        .unwrap_or_default();
     let jobs = hook_jobs::Entity::find()
         .filter(hook_jobs::Column::SubmissionId.eq(&submission.id))
         .order_by_asc(hook_jobs::Column::CreatedAt)
@@ -2426,7 +1877,6 @@ async fn submission_show(
                 "hook_id": job.hook_id,
                 "hook_type": job.hook_type,
                 "status": job.status,
-                "status_label": hook_status_label(&job.status),
                 "attempts": job.attempts,
                 "last_error": job.last_error,
                 "reason": reason,
@@ -2439,52 +1889,96 @@ async fn submission_show(
         .collect();
     let form_settings = FormSettings::from_value(&form.settings);
     let has_enabled_hooks = form_settings.enabled_hooks().next().is_some();
-    context.insert("hook_jobs", &job_rows);
-    context.insert("has_enabled_hooks", &has_enabled_hooks);
-    render("submission.html", context)
+
+    Ok(json!({
+        "submission": {
+            "id": submission.id,
+            "form_id": submission.form_id,
+            "status": submission.status,
+            "hook_status": submission.hook_status,
+            "ip": submission.ip,
+            "user_agent": submission.user_agent,
+            "notes": submission.notes.clone().unwrap_or_default(),
+            "payload": submission.payload,
+            "created_at": submission.created_at,
+            "updated_at": submission.updated_at,
+        },
+        "form": {
+            "id": form.id,
+            "name": form.name,
+            "slug": form.slug,
+        },
+        "payload_rows": payload_rows,
+        "hook_jobs": job_rows,
+        "has_enabled_hooks": has_enabled_hooks,
+    }))
 }
 
-async fn submission_update(
+async fn api_submission_show(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let Some(submission) = submissions::Entity::find_by_id(id).one(&ctx.db).await? else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
+    };
+    let Some(form) = forms::Entity::find_by_id(submission.form_id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "所属表单不存在"));
+    };
+    Ok(api_ok(
+        submission_detail_payload(&ctx, &submission, &form).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SubmissionUpdateBody {
+    status: Option<String>,
+    notes: Option<String>,
+}
+
+async fn api_submission_update(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(form): Form<HashMap<String, String>>,
+    Json(body): Json<SubmissionUpdateBody>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
     let Some(existing) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
     else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "记录不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
-    let status = form
-        .get("status")
-        .cloned()
-        .unwrap_or_else(|| existing.status.clone());
+    let status = body.status.unwrap_or_else(|| existing.status.clone());
     if !["new", "read", "handled", "archived"].contains(&status.as_str()) {
-        return Ok(html_message(StatusCode::BAD_REQUEST, "无效状态"));
+        return Ok(api_error(StatusCode::BAD_REQUEST, "无效状态"));
     }
-    let notes = form.get("notes").cloned().unwrap_or_default();
+    let notes = body
+        .notes
+        .unwrap_or_else(|| existing.notes.clone().unwrap_or_default());
     if notes.chars().count() > MAX_NOTES_LEN {
-        return Ok(html_message(
+        return Ok(api_error(
             StatusCode::BAD_REQUEST,
             "备注过长（最多 10000 字符）",
         ));
     }
 
-    let form_id = existing.form_id.clone();
     let old_status = existing.status.clone();
     let mut active: submissions::ActiveModel = existing.into();
     active.status = Set(status.clone());
     active.notes = Set(Some(notes).filter(|v| !v.trim().is_empty()));
     active.updated_at = Set(Utc::now());
-    active.update(&ctx.db).await?;
+    let updated = active.update(&ctx.db).await?;
 
     audit(
         &ctx,
@@ -2496,39 +1990,48 @@ async fn submission_update(
     )
     .await;
 
-    if form.get("after").map(String::as_str) == Some("list") {
-        format::redirect(&format!("/admin/forms/{form_id}/submissions?flash=saved"))
-    } else {
-        format::redirect(&format!("/admin/submissions/{id}?flash=saved"))
-    }
+    Ok(api_ok(json!({
+        "submission": {
+            "id": updated.id,
+            "form_id": updated.form_id,
+            "status": updated.status,
+            "hook_status": updated.hook_status,
+            "notes": updated.notes.unwrap_or_default(),
+            "updated_at": updated.updated_at,
+        }
+    })))
 }
 
-async fn submission_hook_action(
+#[derive(Deserialize)]
+struct HookDecisionBody {
+    decision: String,
+}
+
+async fn api_submission_hook_action(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(form): Form<HashMap<String, String>>,
+    Json(body): Json<HookDecisionBody>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
     let Some(submission) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
     else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "记录不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
     let Some(form_model) = forms::Entity::find_by_id(submission.form_id.clone())
         .one(&ctx.db)
         .await?
     else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
-    let action = form.get("decision").map(String::as_str).unwrap_or("");
+
+    let action = body.decision.trim();
     let result = match action {
         "approve" => {
             hooks::manual_decision(
@@ -2551,37 +2054,41 @@ async fn submission_hook_action(
             .await
         }
         "retry" => hooks::retry_submission(&ctx.db, &form_model, &submission).await,
-        _ => return Ok(html_message(StatusCode::BAD_REQUEST, "无效的审核操作")),
+        _ => return Ok(api_error(StatusCode::BAD_REQUEST, "无效的审核操作")),
     };
     if let Err(e) = result {
         tracing::warn!(error = %e, submission = %id, "manual hook action failed");
-        return Ok(html_message(
+        return Ok(api_error(
             StatusCode::BAD_REQUEST,
             "审核操作失败，请稍后重试",
         ));
     }
     audit(&ctx, &admin.id, action, "submission", Some(&id), None).await;
-    format::redirect(&format!("/admin/submissions/{id}?flash=saved"))
+
+    let refreshed = submissions::Entity::find_by_id(id)
+        .one(&ctx.db)
+        .await?
+        .unwrap_or(submission);
+    Ok(api_ok(
+        submission_detail_payload(&ctx, &refreshed, &form_model).await?,
+    ))
 }
 
-async fn submission_delete(
+async fn api_submission_delete(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(form): Form<HashMap<String, String>>,
 ) -> Result<Response> {
-    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
-        return format::redirect("/admin/login");
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
-    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
-        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
-    }
     let Some(existing) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
     else {
-        return Ok(html_message(StatusCode::NOT_FOUND, "记录不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
     let form_id = existing.form_id.clone();
     email_outbox::Entity::delete_many()
@@ -2596,12 +2103,261 @@ async fn submission_delete(
         .exec(&ctx.db)
         .await?;
     audit(&ctx, &admin.id, "delete", "submission", Some(&id), None).await;
-    format::redirect(&format!("/admin/forms/{form_id}/submissions?flash=deleted"))
+    Ok(api_ok(json!({ "ok": true, "form_id": form_id })))
+}
+
+// ---------------------------------------------------------------------------
+// Operations: Hooks, Outbox, Audit
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct PageQuery {
+    page: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct HooksPageQuery {
+    status: Option<String>,
+    page: Option<u64>,
+}
+
+async fn api_hooks_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<HooksPageQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            [
+                "pending",
+                "approved",
+                "rejected",
+                "needs_review",
+                "error",
+                "skipped",
+            ]
+            .contains(s)
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let mut q = hook_jobs::Entity::find();
+    if !status_filter.is_empty() {
+        q = q.filter(hook_jobs::Column::Status.eq(&status_filter));
+    }
+    let total_count = q.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+
+    let rows = q
+        .order_by_desc(hook_jobs::Column::UpdatedAt)
+        .offset(offset)
+        .limit(PAGE_SIZE)
+        .all(&ctx.db)
+        .await?;
+
+    let form_map: HashMap<String, (String, String)> = forms::Entity::find()
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .map(|f| (f.id, (f.name, f.slug)))
+        .collect();
+
+    let display_rows: Vec<Value> = rows
+        .into_iter()
+        .map(|job| {
+            let (form_name, form_slug) = form_map
+                .get(&job.form_id)
+                .cloned()
+                .unwrap_or_else(|| ("(已删除)".to_string(), String::new()));
+            let result = job.result.clone().unwrap_or(Value::Null);
+            let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
+            json!({
+                "id": job.id,
+                "form_id": job.form_id,
+                "form_name": form_name,
+                "form_slug": form_slug,
+                "submission_id": job.submission_id,
+                "hook_id": job.hook_id,
+                "hook_type": job.hook_type,
+                "status": job.status,
+                "attempts": job.attempts,
+                "last_error": job.last_error,
+                "reason": reason,
+                "next_attempt_at": job.next_attempt_at,
+                "updated_at": job.updated_at,
+                "can_retry": job.status != "approved",
+            })
+        })
+        .collect();
+
+    Ok(api_ok(json!({
+        "rows": display_rows,
+        "status_filter": status_filter,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
+}
+
+async fn api_hook_job_retry(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    match hooks::retry_single_job(&ctx.db, &id).await {
+        Ok(true) => {
+            audit(&ctx, &admin.id, "retry", "hook_job", Some(&id), None).await;
+            Ok(api_ok(json!({ "ok": true })))
+        }
+        Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "Hook 任务不存在")),
+        Err(e) => {
+            tracing::warn!(error = %e, job_id = %id, "failed to retry hook job");
+            Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "重试失败，请稍后再试",
+            ))
+        }
+    }
+}
+
+async fn api_outbox_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<PageQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let total_count = email_outbox::Entity::find().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+
+    let rows = email_outbox::Entity::find()
+        .order_by_desc(email_outbox::Column::CreatedAt)
+        .offset(offset)
+        .limit(PAGE_SIZE)
+        .all(&ctx.db)
+        .await?;
+
+    let display_rows: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "submission_id": row.submission_id,
+                "status": row.status,
+                "attempts": row.attempts,
+                "recipients": row.recipients,
+                "last_error": row.last_error,
+                "created_at": row.created_at,
+                "can_retry": row.status != "sent",
+            })
+        })
+        .collect();
+
+    Ok(api_ok(json!({
+        "rows": display_rows,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
+}
+
+async fn api_outbox_retry(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    match email::retry_outbox_row(&ctx.db, &id).await {
+        Ok(true) => {
+            audit(&ctx, &admin.id, "retry", "email_outbox", Some(&id), None).await;
+            Ok(api_ok(json!({ "ok": true })))
+        }
+        Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "邮件记录不存在或已发送")),
+        Err(e) => {
+            tracing::warn!(error = %e, outbox_id = %id, "failed to retry outbox row");
+            Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "重试失败，请稍后再试",
+            ))
+        }
+    }
+}
+
+async fn api_audit_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<PageQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let total_count = audit_logs::Entity::find().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+
+    let logs = audit_logs::Entity::find()
+        .order_by_desc(audit_logs::Column::CreatedAt)
+        .offset(offset)
+        .limit(PAGE_SIZE)
+        .all(&ctx.db)
+        .await?;
+
+    let admin_map: HashMap<String, String> = admins::Entity::find()
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .map(|a| (a.id, a.email))
+        .collect();
+
+    let display_logs: Vec<Value> = logs
+        .into_iter()
+        .map(|log| {
+            let admin_display = admin_map
+                .get(&log.admin_id)
+                .cloned()
+                .unwrap_or_else(|| log.admin_id.clone());
+            let target_url = match (log.target_type.as_str(), log.target_id.as_deref()) {
+                ("form", Some(tid)) if log.action != "delete" => {
+                    Some(format!("/admin/forms/{tid}"))
+                }
+                ("submission", Some(tid)) if log.action != "delete" => {
+                    Some(format!("/admin/submissions/{tid}"))
+                }
+                _ => None,
+            };
+            json!({
+                "id": log.id,
+                "created_at": log.created_at,
+                "action": log.action,
+                "target_type": log.target_type,
+                "target_id": log.target_id,
+                "target_url": target_url,
+                "admin_display": admin_display,
+                "detail": log.detail,
+            })
+        })
+        .collect();
+
+    Ok(api_ok(json!({
+        "logs": display_logs,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::csv_escape_cell;
+    use super::{csv_escape_cell, sanitize_static_rel_path};
 
     #[test]
     fn csv_escape_neutralizes_formulas_and_quotes() {
@@ -2614,5 +2370,19 @@ mod tests {
             "\"hello, \"\"world\"\"\""
         );
         assert_eq!(csv_escape_cell("plain text"), "plain text");
+    }
+
+    #[test]
+    fn static_rel_path_blocks_traversal() {
+        assert!(sanitize_static_rel_path("../secret").is_none());
+        assert!(sanitize_static_rel_path("a/../../etc/passwd").is_none());
+        assert!(sanitize_static_rel_path("foo\\bar.js").is_none());
+        assert!(sanitize_static_rel_path("").is_none());
+        assert_eq!(
+            sanitize_static_rel_path("index-abc123.js")
+                .unwrap()
+                .to_str(),
+            Some("index-abc123.js")
+        );
     }
 }
