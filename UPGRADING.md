@@ -94,6 +94,12 @@ TRUST_PROXY=true
 - **Hook 主机白名单与保留期**：建议在 `.env` 配置 `HOOK_ALLOWED_HOSTS=api.example.com`，可选配置 `HOOK_JOB_RETENTION_DAYS=30`。
 - **Cap Sitekey**：公开元数据接口 `GET /api/forms/{slug}` 支持通过 `CAP_SITEKEY` 显式指定 sitekey（未设时会从 `CAP_VERIFY_URL` 的 `.../siteverify` 前一段自动提取）。
 
+### 7. 自定义状态、公开结果 API 与外部 API Token 注意事项
+
+- **数据库迁移**：新增迁移 `m20261208_000006_admin_api_tokens`（创建 `admin_api_tokens` 表与索引），应用启动时自动执行，不影响存量表单与提交数据。
+- **公开结果接口安全**：`GET /api/forms/{slug}/results` 默认关闭（每表单显式勾选 `public_results` 后启用），响应自带 `Cache-Control: no-store` 与 `Vary: Authorization`，匿名调用仅返回勾选为「公开可见」的状态及非 `admin_only` 字段。
+- **外部 API Token**：仅在 **账号与安全（`/admin/account`）** 创建时显示一次明文（`rform_pat_*`）；修改管理员密码仅吊销浏览器会话，不会自动吊销外部 API Token，如发生泄露请手动吊销。
+
 ---
 
 ## 三、Nginx 配置升级

@@ -166,6 +166,60 @@ pub fn validate_and_sanitize_payload_for_admin(
     validate_and_sanitize_payload_with_visibility(schema, payload, true)
 }
 
+/// Validates updates to `admin_only` fields on an existing submission without
+/// permitting edits to user-submitted public fields or breaking legacy records
+/// whose public schema evolved after submission.
+pub fn validate_admin_only_updates(
+    schema: &FormSchema,
+    existing: &Map<String, Value>,
+    changes: &Map<String, Value>,
+) -> Result<Map<String, Value>, ValidationError> {
+    let admin_fields: std::collections::HashMap<&str, &Field> = schema
+        .fields
+        .iter()
+        .filter(|f| f.admin_only)
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+
+    for key in changes.keys() {
+        if !admin_fields.contains_key(key.as_str()) {
+            return Err(ValidationError {
+                code: "forbidden_field",
+                field: key.clone(),
+                message: format!("字段 {key} 不是管理员字段，禁止修改"),
+            });
+        }
+    }
+
+    let mut merged = existing.clone();
+    for (key, value) in changes {
+        if value.is_null() {
+            merged.remove(key);
+        } else {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+
+    let admin_schema = FormSchema {
+        fields: schema
+            .fields
+            .iter()
+            .filter(|f| f.admin_only)
+            .cloned()
+            .collect(),
+    };
+    let validated_admin =
+        validate_and_sanitize_payload_with_visibility(&admin_schema, &merged, true)?;
+    for field in &admin_schema.fields {
+        if let Some(val) = validated_admin.get(&field.name) {
+            merged.insert(field.name.clone(), val.clone());
+        } else {
+            merged.remove(&field.name);
+        }
+    }
+    Ok(merged)
+}
+
 fn validate_and_sanitize_payload_with_visibility(
     schema: &FormSchema,
     payload: &Map<String, Value>,
@@ -334,5 +388,28 @@ mod admin_only_tests {
             Value::String("internal".to_string()),
         );
         assert!(validate_and_sanitize_payload_for_admin(&admin_schema(), &input).is_ok());
+    }
+
+    #[test]
+    fn admin_only_updates_reject_public_fields_and_preserve_legacy_records() {
+        let mut existing = Map::new();
+        // Simulate a legacy submission missing a newly added required public field ("message").
+        existing.insert("old_field".to_string(), Value::String("kept".to_string()));
+
+        // Tampering with public field must be rejected.
+        let mut tamper = Map::new();
+        tamper.insert("message".to_string(), Value::String("forged".to_string()));
+        let err = validate_admin_only_updates(&admin_schema(), &existing, &tamper).unwrap_err();
+        assert_eq!(err.code, "forbidden_field");
+
+        // Updating only admin_only field succeeds and preserves existing payload.
+        let mut ok_change = Map::new();
+        ok_change.insert(
+            "admin_note".to_string(),
+            Value::String("approved note".to_string()),
+        );
+        let updated = validate_admin_only_updates(&admin_schema(), &existing, &ok_change).unwrap();
+        assert_eq!(updated.get("old_field").unwrap(), "kept");
+        assert_eq!(updated.get("admin_note").unwrap(), "approved note");
     }
 }

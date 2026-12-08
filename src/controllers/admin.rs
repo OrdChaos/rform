@@ -507,7 +507,7 @@ fn validate_form_inputs(
     if let Err(e) = crate::services::settings::validate_hooks(&mut settings.hooks) {
         return Some(e);
     }
-    if let Err(e) = crate::services::statuses::validate(settings) {
+    if let Err(e) = crate::services::statuses::validate_and_normalize(settings) {
         return Some(e);
     }
     None
@@ -522,9 +522,12 @@ fn build_snippets(
     let base = base_url.trim().trim_end_matches('/');
     let meta_url = format!("{base}/api/forms/{slug}");
     let submit_url = format!("{base}/api/forms/{slug}/submit");
+    let results_url = format!("{base}/api/forms/{slug}/results");
+
+    let public_fields: Vec<&FieldDto> = fields.iter().filter(|f| !f.admin_only).collect();
 
     let mut html_lines = vec![format!("<form method=\"post\" action=\"{submit_url}\">")];
-    for field in fields {
+    for field in &public_fields {
         let req = if field.required { " required" } else { "" };
         let label = if field.label.is_empty() {
             &field.name
@@ -572,7 +575,7 @@ fn build_snippets(
     html_lines.push("</form>".to_string());
 
     let mut sample = Map::new();
-    for field in fields {
+    for field in &public_fields {
         let v = match field.kind.as_str() {
             "email" => Value::String("alice@example.com".to_string()),
             "url" => Value::String("https://example.com".to_string()),
@@ -609,6 +612,7 @@ fn build_snippets(
     json!({
         "meta_url": meta_url,
         "submit_url": submit_url,
+        "results_url": results_url,
         "html": html_lines.join("\n"),
         "fetch": snippet_fetch,
     })
@@ -1908,6 +1912,7 @@ async fn api_submission_lookup(
         .map(|item| {
             json!({
                 "id": item.id,
+                "status": item.status,
                 "hook_status": item.hook_status,
                 "created_at": item.created_at,
             })
@@ -1954,6 +1959,7 @@ fn submission_rows(form: &forms::Model, payload: &Map<String, Value>) -> Vec<Val
                 "name": field.name,
                 "label": if field.label.trim().is_empty() { field.name.clone() } else { field.label },
                 "kind": field.kind,
+                "admin_only": field.admin_only,
                 "value": value,
             }));
         }
@@ -1971,6 +1977,7 @@ fn submission_rows(form: &forms::Model, payload: &Map<String, Value>) -> Vec<Val
             "name": key,
             "label": key,
             "kind": "unknown",
+            "admin_only": false,
             "value": value,
         }));
     }
@@ -2133,22 +2140,25 @@ async fn api_submission_update(
         return Ok(api_error(StatusCode::BAD_REQUEST, "无效状态"));
     }
     let mut payload_value = existing.payload.clone();
+    let mut admin_fields_updated = false;
     if let Some(changes) = body.payload {
-        let schema = match crate::services::schema::parse_schema(&form.schema) {
-            Ok(schema) => schema,
-            Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e)),
-        };
-        let mut merged = existing.payload.as_object().cloned().unwrap_or_default();
-        for (key, value) in changes {
-            if value.is_null() {
-                merged.remove(&key);
-            } else {
-                merged.insert(key, value);
+        if !changes.is_empty() {
+            let schema = match crate::services::schema::parse_schema(&form.schema) {
+                Ok(schema) => schema,
+                Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e)),
+            };
+            let existing_map = existing.payload.as_object().cloned().unwrap_or_default();
+            match crate::services::schema::validate_admin_only_updates(
+                &schema,
+                &existing_map,
+                &changes,
+            ) {
+                Ok(clean) => {
+                    payload_value = Value::Object(clean);
+                    admin_fields_updated = true;
+                }
+                Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e.message)),
             }
-        }
-        match crate::services::schema::validate_and_sanitize_payload_for_admin(&schema, &merged) {
-            Ok(clean) => payload_value = Value::Object(clean),
-            Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e.message)),
         }
     }
     let notes = body
@@ -2169,26 +2179,24 @@ async fn api_submission_update(
     active.updated_at = Set(Utc::now());
     let updated = active.update(&ctx.db).await?;
 
+    let audit_detail = if admin_fields_updated {
+        format!("status: {old_status} -> {status}, admin_fields_updated=true")
+    } else {
+        format!("status: {old_status} -> {status}")
+    };
     audit(
         &ctx,
         &admin.id,
         "update",
         "submission",
         Some(&id),
-        Some(&format!("status: {old_status} -> {status}")),
+        Some(&audit_detail),
     )
     .await;
 
-    Ok(api_ok(json!({
-        "submission": {
-            "id": updated.id,
-            "form_id": updated.form_id,
-            "status": updated.status,
-            "hook_status": updated.hook_status,
-            "notes": updated.notes.unwrap_or_default(),
-            "updated_at": updated.updated_at,
-        }
-    })))
+    Ok(api_ok(
+        submission_detail_payload(&ctx, &updated, &form).await?,
+    ))
 }
 
 #[derive(Deserialize)]

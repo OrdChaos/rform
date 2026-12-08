@@ -131,6 +131,9 @@ fn results_json_error(status: StatusCode, code: &str, message: &str) -> Response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Authorization"));
+    response
 }
 
 async fn results(
@@ -165,11 +168,23 @@ async fn results_inner(
         Some(raw) => match api_tokens::authenticate(&ctx.db, &raw).await {
             Ok(Some(auth)) => Some(auth),
             Ok(None) => {
+                tracing::warn!(ip = %ip, slug = %slug, "invalid api token on results endpoint");
+                if !ratelimit::allow(
+                    &format!("results_auth_fail:{ip}"),
+                    10,
+                    Duration::from_secs(60),
+                ) {
+                    return results_json_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "too many invalid token attempts",
+                    );
+                }
                 return results_json_error(
                     StatusCode::UNAUTHORIZED,
                     "invalid_token",
                     "invalid or expired token",
-                )
+                );
             }
             Err(e) => {
                 tracing::warn!(error = %e, "api token authentication failed");
@@ -223,8 +238,38 @@ async fn results_inner(
         .filter(|status| authenticated || status.public)
         .map(|status| status.key.clone())
         .collect();
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
     if visible_statuses.is_empty() {
-        return results_json_error(StatusCode::OK, "empty", "no public results");
+        let mut response = (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "form": {
+                    "id": form.id,
+                    "slug": form.slug,
+                    "name": form.name,
+                    "description": form.description,
+                },
+                "authenticated": authenticated,
+                "restricted_fields": include_admin_fields,
+                "statuses": [],
+                "results": [],
+                "pagination": {
+                    "page": 1,
+                    "page_size": limit,
+                    "total_pages": 1,
+                    "total_count": 0,
+                },
+            })),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Authorization"));
+        return response;
     }
     let exposed_statuses: Vec<&statuses::StatusView> = status_views
         .iter()
@@ -251,7 +296,6 @@ async fn results_inner(
         })
         .unwrap_or_default();
 
-    let limit = query.limit.unwrap_or(20).clamp(1, 50);
     let page = query.page.unwrap_or(1).max(1);
     let mut base = submissions::Entity::find()
         .filter(submissions::Column::FormId.eq(form.id.clone()))
@@ -339,6 +383,9 @@ async fn results_inner(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Authorization"));
     response
 }
 
