@@ -110,11 +110,11 @@
   <label for="success_redirect_url">表单提交成功跳转 URL（可选，仅对原生 HTML 表单提交生效）</label>
   <input id="success_redirect_url" name="success_redirect_url" value="{{ success_redirect_url | default(value='') }}" placeholder="https://example.com/thanks 或 /thanks">
 
-  <label for="hooks_json">异步 Hook（JSON 数组）</label>
+  <label for="hooks_json">异步 Hook（JSON 数组，最多 5 个）</label>
   <textarea id="hooks_json" name="hooks_json" rows="12" spellcheck="false" placeholder="[]">{{ hooks_json }}</textarea>
   <p class="muted">
-    每个 Hook 在提交入库后异步执行。支持 <code>http_json</code> 和
-    <code>openai_compatible</code>；返回 reject 的记录仍会保留，可在后台复审。
+    每个 Hook 在提交入库后异步执行。支持 <code>http_json</code> 和 <code>openai_compatible</code>；密钥环境变量名必须以 <code>RFORM_HOOK_</code> 开头。
+    {% if hook_allowed_hosts %}当前白名单主机：<code>{{ hook_allowed_hosts }}</code>。{% endif %}
   </p>
   <details class="details-block">
     <summary class="muted">Hook 配置示例</summary>
@@ -127,7 +127,8 @@
     "config": {
       "endpoint": "https://api.example.com/v1/chat/completions",
       "model": "gpt-4o-mini",
-      "api_key_ref": "RFORM_LLM_API_KEY",
+      "max_tokens": 256,
+      "api_key_ref": "RFORM_HOOK_LLM_API_KEY",
       "system_prompt": "你是内容审核器，只返回 JSON。"
     }
   }
@@ -137,7 +138,7 @@
   <label for="challenge_provider">验证方式</label>
   <select id="challenge_provider" name="challenge_provider">
     <option value="" {% if challenge_provider == '' %}selected{% endif %}>不启用</option>
-    <option value="cap" {% if challenge_provider == 'cap' %}selected{% endif %}>Cap</option>
+    <option value="cap" {% if challenge_provider == 'cap' %}selected{% endif %}>Cap{% if not cap_server_enabled %}（服务端未启用 CAP_ENABLED）{% endif %}</option>
   </select>
   <label class="checkbox-label">
     <input type="checkbox" name="is_active" value="1" {% if is_active %}checked{% endif %}>

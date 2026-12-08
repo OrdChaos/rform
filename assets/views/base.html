@@ -13,8 +13,9 @@
   {% if admin_email %}
     <nav class="nav-links" aria-label="主导航">
       <a href="/admin/forms" class="nav-link{% if nav == 'forms' %} active{% endif %}">表单</a>
-      <a href="/admin/audit" class="nav-link{% if nav == 'audit' %} active{% endif %}">审计</a>
+      <a href="/admin/hooks" class="nav-link{% if nav == 'hooks' %} active{% endif %}">Hook</a>
       <a href="/admin/outbox" class="nav-link{% if nav == 'outbox' %} active{% endif %}">邮件</a>
+      <a href="/admin/audit" class="nav-link{% if nav == 'audit' %} active{% endif %}">审计</a>
       <a href="/admin/account" class="nav-link{% if nav == 'account' %} active{% endif %}">账号</a>
     </nav>
     <form class="header-search" method="get" action="/admin/submissions">

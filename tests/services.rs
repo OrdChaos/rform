@@ -141,6 +141,9 @@ fn schema_rejects_unsupported_type_empty_select_and_reserved_names() {
     let reserved = json!({ "fields": [{"name": "cap_token", "type": "text"}] });
     assert!(parse_schema(&reserved).is_err());
 
+    let reserved_challenge = json!({ "fields": [{"name": "challenge_token", "type": "text"}] });
+    assert!(parse_schema(&reserved_challenge).is_err());
+
     let bad_chars = json!({ "fields": [{"name": "bad field!", "type": "text"}] });
     assert!(parse_schema(&bad_chars).is_err());
 }

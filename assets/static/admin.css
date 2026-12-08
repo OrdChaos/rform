@@ -649,7 +649,12 @@ code {
   border-color: var(--danger-border);
 }
 
-.pill-hook-pending,
+.pill-hook-pending {
+  color: var(--info);
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+
 .pill-hook-needs_review {
   color: var(--warn);
   background: var(--warn-bg);

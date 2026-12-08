@@ -6,8 +6,8 @@
     <p class="muted page-subtitle"><code>{{ form.slug }}</code> · 共 {{ total_count }} 条记录 · <a href="/admin/forms/{{ form.id }}">编辑表单</a></p>
   </div>
   <div class="actions-inline">
-    <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=csv{% if status_filter %}&amp;status={{ status_filter }}{% endif %}">导出 CSV</a>
-    <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=json{% if status_filter %}&amp;status={{ status_filter }}{% endif %}">导出 JSON</a>
+    <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=csv{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}">导出 CSV</a>
+    <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=json{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}">导出 JSON</a>
     <a class="button secondary btn-sm" href="/admin/forms">返回表单</a>
   </div>
 </div>
@@ -15,17 +15,28 @@
 <div class="card">
   <div class="filter-bar">
     <div class="filter-tabs" role="tablist" aria-label="状态筛选">
-      <a class="filter-tab{% if status_filter == '' %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions{% if search_query %}?q={{ search_query | urlencode }}{% endif %}">全部</a>
+      <a class="filter-tab{% if status_filter == '' %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?{% if hook_status_filter %}hook_status={{ hook_status_filter }}&amp;{% endif %}{% if search_query %}q={{ search_query | urlencode }}{% endif %}">全部状态</a>
       {% for st in statuses %}
-        <a class="filter-tab{% if status_filter == st.value %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?status={{ st.value }}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">{{ st.label }}</a>
+        <a class="filter-tab{% if status_filter == st.value %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?status={{ st.value }}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">{{ st.label }}</a>
       {% endfor %}
     </div>
     <span class="spacer"></span>
     <form class="search-form" method="get" action="/admin/forms/{{ form.id }}/submissions">
       {% if status_filter %}<input type="hidden" name="status" value="{{ status_filter }}">{% endif %}
+      {% if hook_status_filter %}<input type="hidden" name="hook_status" value="{{ hook_status_filter }}">{% endif %}
       <input name="q" value="{{ search_query }}" placeholder="搜索内容、IP 或 ID" aria-label="搜索提交记录">
       <button class="secondary btn-sm" type="submit">搜索</button>
     </form>
+  </div>
+  <div class="filter-bar">
+    <div class="filter-tabs" role="tablist" aria-label="审核状态筛选">
+      <a class="filter-tab{% if hook_status_filter == '' %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?{% if status_filter %}status={{ status_filter }}&amp;{% endif %}{% if search_query %}q={{ search_query | urlencode }}{% endif %}">全部审核</a>
+      {% for hs in hook_statuses %}
+        {% if hs.value != 'skipped' %}
+          <a class="filter-tab{% if hook_status_filter == hs.value %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?hook_status={{ hs.value }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">{{ hs.label }}</a>
+        {% endif %}
+      {% endfor %}
+    </div>
   </div>
 
 {% if submissions | length == 0 %}
@@ -45,6 +56,9 @@
         <option value="handled">标为已处理</option>
         <option value="archived">标为已归档</option>
         <option value="new">标为未读</option>
+        <option value="hook_approve">批量人工通过</option>
+        <option value="hook_reject">批量人工拒绝</option>
+        <option value="hook_retry">批量重新审核</option>
         <option value="delete">批量删除</option>
       </select>
       <button type="submit" class="secondary btn-sm" data-confirm="确认对已勾选的记录执行该批量操作？">执行</button>

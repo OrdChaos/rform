@@ -56,14 +56,15 @@
   {% if hook_jobs | length > 0 %}
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Hook</th><th>状态</th><th>次数</th><th>结果</th></tr></thead>
+        <thead><tr><th>Hook</th><th>状态</th><th>次数</th><th>更新时间</th><th>结果</th></tr></thead>
         <tbody>
         {% for job in hook_jobs %}
           <tr>
             <td><strong>{{ job.hook_id }}</strong><div class="muted"><code>{{ job.hook_type }}</code></div></td>
             <td><span class="pill pill-hook-{{ job.status }}">{{ job.status_label }}</span></td>
-            <td>{{ job.attempts }}</td>
-            <td>
+            <td class="cell-nowrap">{{ job.attempts }}</td>
+            <td class="muted cell-nowrap"><time data-local-time datetime="{{ job.updated_at }}">{{ job.updated_at }}</time></td>
+            <td class="cell-pre">
               {% if job.reason %}<div>{{ job.reason }}</div>{% endif %}
               {% if job.labels %}<div class="muted">标签：{{ job.labels }}</div>{% endif %}
               {% if job.last_error %}<div class="muted">错误：{{ job.last_error }}</div>{% endif %}
@@ -77,27 +78,29 @@
   {% else %}
     <p class="muted">该提交没有异步 Hook 任务。</p>
   {% endif %}
-  {% if submission.hook_status != 'none' %}
+  {% if submission.hook_status != 'none' or has_enabled_hooks %}
     <div class="actions-inline hook-actions">
       {% if submission.hook_status != 'approved' %}
-      <form method="post" action="/admin/submissions/{{ submission.id }}/hook">
+      <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/hook">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="decision" value="approve">
-        <button type="submit">人工通过并发通知</button>
+        <button type="submit">人工通过</button>
       </form>
       {% endif %}
       {% if submission.hook_status != 'rejected' %}
-      <form method="post" action="/admin/submissions/{{ submission.id }}/hook">
+      <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/hook">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="decision" value="reject">
-        <button type="submit" class="danger-outline">人工拒绝</button>
+        <button type="submit" class="danger-outline" data-confirm="确认将该提交标记为人工拒绝？">人工拒绝</button>
       </form>
       {% endif %}
-      <form method="post" action="/admin/submissions/{{ submission.id }}/hook">
+      {% if has_enabled_hooks %}
+      <form class="inline-form" method="post" action="/admin/submissions/{{ submission.id }}/hook">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="decision" value="retry">
-        <button type="submit" class="secondary">重新审核</button>
+        <button type="submit" class="secondary" data-confirm="确认按当前表单 Hook 配置重新执行审核？">重新审核</button>
       </form>
+      {% endif %}
     </div>
   {% endif %}
 

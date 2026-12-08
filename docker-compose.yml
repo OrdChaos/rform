@@ -17,10 +17,12 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp
-    # Pass through optional integration secrets referenced by hooks (e.g.
-    # RFORM_LLM_API_KEY) without hardcoding each one in this file.
+    # Pass through optional RFORM_HOOK_* secrets from a dedicated file so
+    # database/bootstrap secrets in .env (e.g. POSTGRES_PASSWORD) are never
+    # injected into the app container.
     env_file:
-      - .env
+      - path: ./hooks.env
+        required: false
     environment:
       TZ: ${TZ:-UTC}
       # If POSTGRES_PASSWORD contains URL-reserved characters (@:/#?), set DATABASE_URL directly with percent-encoding.
@@ -36,6 +38,7 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       CAP_ENABLED: ${CAP_ENABLED:-false}
+      CAP_SITEKEY: ${CAP_SITEKEY:-}
       CAP_VERIFY_URL: ${CAP_VERIFY_URL:-}
       CAP_SECRET: ${CAP_SECRET:-}
       EMAIL_ENABLED: ${EMAIL_ENABLED:-false}
@@ -46,6 +49,8 @@ services:
       SMTP_FROM: ${SMTP_FROM:-}
       NOTIFY_EMAIL: ${NOTIFY_EMAIL:-}
       OUTBOX_RETENTION_DAYS: ${OUTBOX_RETENTION_DAYS:-30}
+      HOOK_ALLOWED_HOSTS: ${HOOK_ALLOWED_HOSTS:-}
+      HOOK_JOB_RETENTION_DAYS: ${HOOK_JOB_RETENTION_DAYS:-30}
     ports:
       - "127.0.0.1:8090:5150"
     expose:

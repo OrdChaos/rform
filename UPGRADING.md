@@ -84,6 +84,13 @@ TRUST_PROXY=true
 - **邮件队列自动清理**：新增 `OUTBOX_RETENTION_DAYS`（默认 `30` 天，设为 `0` 关闭），定期清理已发送超过保留期的邮件队列记录以减少 PII 冗余存储。
 - **CSP 移除 `style-src 'unsafe-inline'`**：样式已抽离至 `/static/admin.css`，确保 Nginx 已放行 `/static/`。
 
+### 6. 异步 Hook 与 Challenge Provider 升级注意
+
+- **数据库迁移**：本次包含新增迁移 `m20261208_000005_submission_hooks`（为 `submissions` 新增 `hook_status` 列默认 `'none'`，并创建 `hook_jobs` 表），应用启动时会自动执行，不影响存量提交数据。
+- **Hook 密钥隔离（重要）**：Hook 配置中的 `secret_ref` / `api_key_ref` **必须以 `RFORM_HOOK_` 开头**（例如 `RFORM_HOOK_LLM_API_KEY`）。在 Docker Compose 部署中，请将 `RFORM_HOOK_*` 写入独立的 `./hooks.env` 文件（`chmod 600 hooks.env`），不再整份挂载 `.env`。
+- **Hook 主机白名单与保留期**：建议在 `.env` 配置 `HOOK_ALLOWED_HOSTS=api.example.com`，可选配置 `HOOK_JOB_RETENTION_DAYS=30`。
+- **Cap Sitekey**：公开元数据接口 `GET /api/forms/{slug}` 支持通过 `CAP_SITEKEY` 显式指定 sitekey（未设时会从 `CAP_VERIFY_URL` 的 `.../siteverify` 前一段自动提取）。
+
 ---
 
 ## 三、Nginx 配置升级

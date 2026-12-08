@@ -29,6 +29,7 @@ impl ChallengeProvider for CapProvider {
     fn public_config(&self) -> Value {
         json!({
             "provider": "cap",
+            "available": self.available(),
             "sitekey": cap::sitekey(),
         })
     }

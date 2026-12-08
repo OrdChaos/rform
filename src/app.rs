@@ -74,7 +74,7 @@ impl Hooks for App {
 
     async fn before_run(ctx: &AppContext) -> Result<()> {
         email::spawn_worker(ctx.db.clone());
-        hooks::spawn_worker(ctx.db.clone());
+        hooks::spawn_worker(ctx.db.clone(), ctx.config.server.host.clone());
         let count = admins::Entity::find().count(&ctx.db).await?;
         if count > 0 {
             if !std::env::var("ADMIN_PASSWORD")

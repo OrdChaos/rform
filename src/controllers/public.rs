@@ -21,6 +21,7 @@ const MAX_BODY: usize = 16 * 1024;
 pub fn routes() -> Routes {
     Routes::new()
         .get("/api/forms/{slug}", form_meta)
+        .options("/api/forms/{slug}", preflight)
         .post("/api/forms/{slug}/submit", submit)
         .options("/api/forms/{slug}/submit", preflight)
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -58,7 +59,7 @@ fn apply_cors_headers(response: &mut Response, request_headers: &HeaderMap, env:
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("POST, OPTIONS"),
+            HeaderValue::from_static("GET, POST, OPTIONS"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -116,30 +117,39 @@ async fn form_meta(
     State(ctx): State<AppContext>,
     Path(slug): Path<String>,
     headers: HeaderMap,
+    remote: RemoteIP,
 ) -> Response {
-    let mut response = form_meta_inner(&ctx, &slug).await;
+    let mut response = form_meta_inner(&ctx, &slug, &headers, remote).await;
     apply_cors_headers(&mut response, &headers, &ctx.environment);
     response
 }
 
-async fn form_meta_inner(ctx: &AppContext, slug: &str) -> Response {
+async fn form_meta_inner(
+    ctx: &AppContext,
+    slug: &str,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+) -> Response {
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(&format!("meta:global:{ip}"), 120, Duration::from_secs(60)) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+            None,
+        );
+    }
+
     let Some(form) = forms::Entity::find()
         .filter(forms::Column::Slug.eq(slug))
         .one(&ctx.db)
         .await
         .ok()
         .flatten()
+        .filter(|f| f.is_active)
     else {
         return json_error(StatusCode::NOT_FOUND, "not_found", "form not found", None);
     };
-    if !form.is_active {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "form_disabled",
-            "form disabled",
-            None,
-        );
-    }
     let settings = FormSettings::from_value(&form.settings);
     let provider = match challenge::provider_for(&settings) {
         Ok(provider) => provider,
@@ -210,6 +220,7 @@ async fn submit_inner(
         .filter(forms::Column::Slug.eq(slug))
         .one(&ctx.db)
         .await?
+        .filter(|f| f.is_active)
     else {
         return Ok(json_error(
             StatusCode::NOT_FOUND,
@@ -218,14 +229,6 @@ async fn submit_inner(
             None,
         ));
     };
-    if !form.is_active {
-        return Ok(json_error(
-            StatusCode::NOT_FOUND,
-            "form_disabled",
-            "form disabled",
-            None,
-        ));
-    }
 
     // Per-form rate limit keyed by existing form.id so random nonexistent slugs
     // cannot exhaust rate-limiter memory.

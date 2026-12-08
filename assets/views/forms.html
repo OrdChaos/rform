@@ -40,6 +40,9 @@
             {% if form.unread_count > 0 %}
               <span class="pill pill-new">{{ form.unread_count }} 未读</span>
             {% endif %}
+            {% if form.review_count > 0 %}
+              <a class="pill pill-hook-needs_review" href="/admin/forms/{{ form.id }}/submissions?hook_status=needs_review">{{ form.review_count }} 待复核</a>
+            {% endif %}
           </td>
           <td class="muted cell-nowrap"><time data-local-time datetime="{{ form.created_at }}">{{ form.created_at }}</time></td>
           <td class="cell-nowrap">

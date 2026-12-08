@@ -24,7 +24,8 @@ Async Hook          提交入库后的异步处理，例如 LLM 审核
     "config": {
       "endpoint": "https://api.example.com/v1/chat/completions",
       "model": "gpt-4o-mini",
-      "api_key_ref": "RFORM_LLM_API_KEY",
+      "max_tokens": 256,
+      "api_key_ref": "RFORM_HOOK_LLM_API_KEY",
       "system_prompt": "你是内容审核器，只返回 JSON。",
       "send_fields": ["message", "target_url"]
     }
@@ -36,7 +37,7 @@ Async Hook          提交入库后的异步处理，例如 LLM 审核
 
 | 字段 | 说明 |
 |---|---|
-| `id` | 表单内唯一 Hook 标识 |
+| `id` | 表单内唯一 Hook 标识（每个表单最多 5 个 Hook） |
 | `type` | `http_json` 或 `openai_compatible` |
 | `enabled` | 是否启用；默认 `true` |
 | `timeout_ms` | 单次请求超时，500–30000 ms |
@@ -55,14 +56,14 @@ Async Hook          提交入库后的异步处理，例如 LLM 审核
   → 立即返回提交 ID
 
 Hook worker
-  → 读取 pending job
-  → 调用 HTTP 或 OpenAI-compatible 服务
+  → 并发读取 pending job（有界并发）
+  → DNS 解析校验并固定公网 IP 后调用 HTTP 或 OpenAI-compatible 服务
   → approved / rejected / needs_review / error
-  → 聚合 submission.hook_status
+  → 条件回写（避免覆盖人工审核决定）并聚合 submission.hook_status
   → 只有聚合结果 approved 才入邮件队列
 ```
 
-审核拒绝不会删除提交。后台仍能看到原始内容、Hook 结果和失败原因，并可人工通过或重新审核。
+审核拒绝不会删除提交。后台仍能看到原始内容、Hook 结果和失败原因，并可在 `/admin/hooks` 查看全局队列，或在提交详情页人工通过/拒绝/重新审核。
 
 ### Hook 结果
 
@@ -79,8 +80,8 @@ Hook 服务返回：
 支持的 `decision`：
 
 ```text
-approve / approved / allow / pass
-reject / denied / block
+approve / approved / allow / pass / ok
+reject / rejected / deny / denied / block / blocked
 review / manual / needs_review / uncertain
 ```
 
@@ -93,7 +94,8 @@ review / manual / needs_review / uncertain
 否则任一 needs_review → needs_review
 否则任一 error      → error
 否则任一 pending    → pending
-全部 approved       → approved
+全部有效任务 approved → approved
+（全部任务为 skipped 时不覆写人工决定的状态）
 ```
 
 ### http_json
@@ -119,16 +121,17 @@ review / manual / needs_review / uncertain
 }
 ```
 
+请求头会自动附带 `X-Rform-Delivery-Id`（任务 ID）和 `X-Rform-Timestamp`（Unix 时间戳）。  
 `meta` 只有在配置了 `include_ip` / `include_user_agent` 时才包含对应字段。  
-`send_fields` 可以限制发送给外部服务的字段；为空时发送全部字段。
+`send_fields` 可以限制发送给外部服务的字段（保存时会校验字段存在性）；为空时发送全部字段。
 
-可选的 `secret_ref` 是环境变量名，值会作为：
+可选的 `secret_ref` 必须是**以 `RFORM_HOOK_` 开头的环境变量名**，值会作为：
 
 ```http
 Authorization: Bearer <value>
 ```
 
-不会把密钥保存进表单 JSON。
+不会把密钥保存进表单 JSON，也禁止引用 `DATABASE_URL`、`SMTP_PASSWORD`、`POSTGRES_PASSWORD` 等系统密钥。在 Docker Compose 部署时，请将 `RFORM_HOOK_*` 放入独立的 `./hooks.env` 文件（而非混入 `.env`）。
 
 ### openai_compatible
 
@@ -138,26 +141,29 @@ Authorization: Bearer <value>
 {
   "endpoint": "https://api.example.com/v1/chat/completions",
   "model": "gpt-4o-mini",
-  "api_key_ref": "RFORM_LLM_API_KEY",
+  "max_tokens": 256,
+  "api_key_ref": "RFORM_HOOK_LLM_API_KEY",
   "system_prompt": "只返回 JSON：{\"decision\":\"approve|reject|review\",\"reason\":\"...\"}"
 }
 ```
 
-服务返回的 `choices[0].message.content` 必须是上面的 Hook 结果 JSON。  
-`api_key_ref` 可留空用于本地无鉴权服务。
+服务返回的 `choices[0].message.content` 必须是上面的 Hook 结果 JSON；`max_tokens` 默认为 `256`（范围 `64–1024`），用户提交内容会包裹在 `<untrusted_submission_json>` 标签内发送以降低 Prompt Injection 风险。  
+`api_key_ref` 同样必须以 `RFORM_HOOK_` 开头（可留空用于本地无鉴权服务）。
 
 ### URL 安全配置
 
 ```env
-# 仅本地开发允许 http Hook
+# 仅本地开发允许 http Hook 与非 443 端口
 HOOK_ALLOW_INSECURE=true
 
-# 推荐生产使用显式主机白名单
+# 推荐生产使用显式主机白名单（支持 host 或 host:port）
 HOOK_ALLOWED_HOSTS=moderation.example.com,api.example.com
+
+# 已完成 Hook 任务保留天数（默认 30 天，0 为不自动清理）
+HOOK_JOB_RETENTION_DAYS=30
 ```
 
-生产 Hook 默认要求 HTTPS，并拒绝 localhost/私网字面地址。  
-注意：DNS 解析仍可能指向内网，生产环境建议配置 `HOOK_ALLOWED_HOSTS`。
+生产 Hook 默认要求 HTTPS 且仅允许 443 端口，拒绝本机、私网 IPv4/IPv6（含 IPv4 映射 IPv6 与 CGNAT）、内网域名，并在发起请求前对 DNS 解析出的全部 IP 进行校验并固定连接地址以防御 DNS Rebinding。生产环境仍强烈建议配置 `HOOK_ALLOWED_HOSTS`。
 
 ## Challenge Provider
 

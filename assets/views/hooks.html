@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Hook 任务队列</h1>
+    <p class="muted page-subtitle">共 {{ total_count }} 条记录</p>
+  </div>
+  <a class="button secondary" href="/admin/forms">返回表单</a>
+</div>
+<div class="card">
+  <div class="filter-bar">
+    <div class="filter-tabs" role="tablist" aria-label="状态筛选">
+      <a class="filter-tab{% if status_filter == '' %} active{% endif %}" href="/admin/hooks">全部</a>
+      {% for st in hook_statuses %}
+        <a class="filter-tab{% if status_filter == st.value %} active{% endif %}" href="/admin/hooks?status={{ st.value }}">{{ st.label }}</a>
+      {% endfor %}
+    </div>
+  </div>
+{% if rows | length == 0 %}
+  <p class="muted">暂无 Hook 任务记录。</p>
+{% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>更新时间</th>
+          <th>表单</th>
+          <th>Hook</th>
+          <th>状态</th>
+          <th>次数</th>
+          <th>提交</th>
+          <th>结果 / 错误</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for row in rows %}
+        <tr>
+          <td class="muted cell-nowrap"><time data-local-time datetime="{{ row.updated_at }}">{{ row.updated_at }}</time></td>
+          <td class="cell-nowrap">
+            {% if row.form_slug %}
+              <a href="/admin/forms/{{ row.form_id }}">{{ row.form_name }}</a>
+            {% else %}
+              <span class="muted">{{ row.form_name }}</span>
+            {% endif %}
+          </td>
+          <td class="cell-nowrap"><strong>{{ row.hook_id }}</strong><div class="muted"><code>{{ row.hook_type }}</code></div></td>
+          <td><span class="pill pill-hook-{{ row.status }}">{{ row.status_label }}</span></td>
+          <td class="cell-nowrap">{{ row.attempts }}</td>
+          <td class="cell-nowrap"><a href="/admin/submissions/{{ row.submission_id }}"><code>{{ row.submission_short }}</code></a></td>
+          <td class="cell-pre">
+            {% if row.reason %}<div>{{ row.reason }}</div>{% endif %}
+            {% if row.last_error %}<div class="muted">{{ row.last_error }}</div>{% endif %}
+            {% if not row.reason and not row.last_error %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td class="cell-nowrap">
+            {% if row.can_retry %}
+              <form class="inline-form" method="post" action="/admin/hooks/{{ row.id }}/retry">
+                <input type="hidden" name="_csrf" value="{{ csrf }}">
+                <button type="submit" class="secondary btn-sm">重试</button>
+              </form>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if total_pages > 1 %}
+  <div class="pagination">
+    <span class="muted">第 {{ page }} / {{ total_pages }} 页（共 {{ total_count }} 条）</span>
+    <div class="actions-inline">
+      {% if has_prev %}<a class="button secondary btn-sm" href="/admin/hooks?page={{ prev_page }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}">上一页</a>{% endif %}
+      {% if has_next %}<a class="button secondary btn-sm" href="/admin/hooks?page={{ next_page }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}">下一页</a>{% endif %}
+    </div>
+  </div>
+  {% endif %}
+{% endif %}
+</div>
+{% endblock %}

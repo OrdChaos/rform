@@ -75,7 +75,10 @@ pub fn valid_field_name(name: &str) -> bool {
     if bytes.is_empty() || bytes.len() > 64 {
         return false;
     }
-    if matches!(name, "cap_token" | "_csrf" | "field_count") {
+    if matches!(
+        name,
+        "cap_token" | "challenge_token" | "_csrf" | "field_count"
+    ) {
         return false;
     }
     bytes
