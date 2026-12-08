@@ -1,56 +1,75 @@
 {% extends "base.html" %}
 {% block content %}
+<nav class="breadcrumb" aria-label="面包屑">
+  <a href="/admin/forms">表单管理</a>
+  <span>/</span>
+  <a href="/admin/forms/{{ form.id }}">{{ form.name }}</a>
+  <span>/</span>
+  <span>提交记录</span>
+</nav>
+
 <div class="page-header">
-  <div>
+  <div class="page-header-main">
     <h1>{{ form.name }}</h1>
-    <p class="muted page-subtitle"><code>{{ form.slug }}</code> · 共 {{ total_count }} 条记录 · <a href="/admin/forms/{{ form.id }}">编辑表单</a></p>
+    <p class="page-subtitle">
+      <code>{{ form.slug }}</code>
+      <span>·</span>
+      <span class="num">共 {{ total_count }} 条记录</span>
+    </p>
   </div>
-  <div class="actions-inline">
-    <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=csv{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}">导出 CSV</a>
-    <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=json{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}">导出 JSON</a>
-    <a class="button secondary btn-sm" href="/admin/forms">返回表单</a>
+  <div class="page-actions">
+    <a class="btn btn-secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=csv{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}">导出 CSV</a>
+    <a class="btn btn-secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions/export?format=json{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}">导出 JSON</a>
+    <a class="btn btn-secondary btn-sm" href="/admin/forms/{{ form.id }}">表单配置</a>
   </div>
 </div>
 
-<div class="card">
-  <div class="filter-bar">
-    <div class="filter-tabs" role="tablist" aria-label="状态筛选">
-      <a class="filter-tab{% if status_filter == '' %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?{% if hook_status_filter %}hook_status={{ hook_status_filter }}&amp;{% endif %}{% if search_query %}q={{ search_query | urlencode }}{% endif %}">全部状态</a>
+<section class="panel">
+  <div class="toolbar">
+    <div class="segmented" role="tablist" aria-label="处理状态筛选">
+      <a class="seg-item{% if status_filter == '' %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?{% if hook_status_filter %}hook_status={{ hook_status_filter }}&amp;{% endif %}{% if search_query %}q={{ search_query | urlencode }}{% endif %}">全部</a>
       {% for st in statuses %}
-        <a class="filter-tab{% if status_filter == st.value %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?status={{ st.value }}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">{{ st.label }}</a>
+        <a class="seg-item{% if status_filter == st.value %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?status={{ st.value }}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">{{ st.label }}</a>
       {% endfor %}
     </div>
-    <span class="spacer"></span>
-    <form class="search-form" method="get" action="/admin/forms/{{ form.id }}/submissions">
+    <form class="search-inline" method="get" action="/admin/forms/{{ form.id }}/submissions">
       {% if status_filter %}<input type="hidden" name="status" value="{{ status_filter }}">{% endif %}
       {% if hook_status_filter %}<input type="hidden" name="hook_status" value="{{ hook_status_filter }}">{% endif %}
-      <input name="q" value="{{ search_query }}" placeholder="搜索内容、IP 或 ID" aria-label="搜索提交记录">
-      <button class="secondary btn-sm" type="submit">搜索</button>
+      <input name="q" type="search" value="{{ search_query }}" placeholder="搜索内容、IP 或 ID…" aria-label="搜索提交记录">
+      <button class="btn-secondary btn-sm" type="submit">搜索</button>
     </form>
   </div>
-  <div class="filter-bar">
-    <div class="filter-tabs" role="tablist" aria-label="审核状态筛选">
-      <a class="filter-tab{% if hook_status_filter == '' %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?{% if status_filter %}status={{ status_filter }}&amp;{% endif %}{% if search_query %}q={{ search_query | urlencode }}{% endif %}">全部审核</a>
+
+  <div class="toolbar-sub">
+    <div class="filter-pills" role="tablist" aria-label="审核状态筛选">
+      <span class="filter-pills-label">审核状态：</span>
+      <a class="filter-pill{% if hook_status_filter == '' %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?{% if status_filter %}status={{ status_filter }}&amp;{% endif %}{% if search_query %}q={{ search_query | urlencode }}{% endif %}">全部</a>
       {% for hs in hook_statuses %}
         {% if hs.value != 'skipped' %}
-          <a class="filter-tab{% if hook_status_filter == hs.value %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?hook_status={{ hs.value }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">{{ hs.label }}</a>
+          <a class="filter-pill{% if hook_status_filter == hs.value %} active{% endif %}" href="/admin/forms/{{ form.id }}/submissions?hook_status={{ hs.value }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">{{ hs.label }}</a>
         {% endif %}
       {% endfor %}
     </div>
   </div>
 
 {% if submissions | length == 0 %}
-  <p class="muted">没有符合条件的提交记录。</p>
+  <div class="empty-state">
+    <p class="empty-state-title">没有符合条件的提交记录</p>
+    <p class="empty-state-desc">尝试切换筛选条件，或前往表单配置页获取前端接入代码。</p>
+  </div>
 {% else %}
   <form method="post" action="/admin/forms/{{ form.id }}/submissions/bulk">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="return_status" value="{{ status_filter }}">
     <input type="hidden" name="return_q" value="{{ search_query }}">
     <input type="hidden" name="return_page" value="{{ page }}">
+
     <div class="bulk-bar">
-      <label class="checkbox-label">
-        <input type="checkbox" id="select-all-submissions"> 全选
+      <label class="check-row">
+        <input type="checkbox" id="select-all-submissions">
+        <span>全选</span>
       </label>
+      <span class="bulk-count" id="bulk-selected-count">已选 0 项</span>
       <select name="bulk_action" aria-label="批量操作">
         <option value="read">标为已读</option>
         <option value="handled">标为已处理</option>
@@ -61,32 +80,32 @@
         <option value="hook_retry">批量重新审核</option>
         <option value="delete">批量删除</option>
       </select>
-      <button type="submit" class="secondary btn-sm" data-confirm="确认对已勾选的记录执行该批量操作？">执行</button>
+      <button type="submit" id="bulk-submit" class="btn-secondary btn-sm" disabled data-confirm="确认对已勾选的记录执行该批量操作？">执行</button>
     </div>
 
     <div class="table-wrap">
-      <table>
+      <table class="data-table">
         <thead>
           <tr>
             <th class="col-check"></th>
             <th>时间</th>
-            <th>状态</th>
-            <th>审核</th>
+            <th>处理状态</th>
+            <th>审核状态</th>
             <th>内容摘要</th>
             <th>IP</th>
-            <th>操作</th>
+            <th class="cell-right">操作</th>
           </tr>
         </thead>
         <tbody>
         {% for item in submissions %}
           <tr>
-            <td><input type="checkbox" name="ids" value="{{ item.id }}" aria-label="选择提交 {{ item.id }}"></td>
-            <td class="muted cell-nowrap"><time data-local-time datetime="{{ item.created_at }}">{{ item.created_at }}</time></td>
-            <td><span class="pill pill-{{ item.status }}">{{ item.status_label }}</span></td>
-            <td><span class="pill pill-hook-{{ item.hook_status }}">{{ item.hook_status_label }}</span></td>
-            <td class="summary-cell" title="{{ item.summary }}">{{ item.summary }}</td>
-            <td class="muted cell-nowrap">{{ item.ip | default(value='—') }}</td>
-            <td class="cell-nowrap"><a href="/admin/submissions/{{ item.id }}">查看</a></td>
+            <td class="col-check"><input type="checkbox" name="ids" value="{{ item.id }}" aria-label="选择提交 {{ item.id }}"></td>
+            <td class="cell-muted cell-nowrap"><time data-local-time datetime="{{ item.created_at }}">{{ item.created_at }}</time></td>
+            <td class="cell-nowrap"><span class="badge badge-{{ item.status }}">{{ item.status_label }}</span></td>
+            <td class="cell-nowrap"><span class="badge badge-hook-{{ item.hook_status }}">{{ item.hook_status_label }}</span></td>
+            <td class="cell-summary" title="{{ item.summary }}"><a href="/admin/submissions/{{ item.id }}">{{ item.summary }}</a></td>
+            <td class="cell-muted cell-nowrap num">{{ item.ip | default(value='—') }}</td>
+            <td class="cell-right cell-nowrap"><a class="btn btn-secondary btn-sm" href="/admin/submissions/{{ item.id }}">查看</a></td>
           </tr>
         {% endfor %}
         </tbody>
@@ -96,17 +115,17 @@
 
   {% if total_pages > 1 %}
   <div class="pagination">
-    <span class="muted">第 {{ page }} / {{ total_pages }} 页（共 {{ total_count }} 条）</span>
-    <div class="actions-inline">
+    <span class="muted num">第 {{ page }} / {{ total_pages }} 页（共 {{ total_count }} 条）</span>
+    <div class="btn-group-tight">
       {% if has_prev %}
-        <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions?page={{ prev_page }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">上一页</a>
+        <a class="btn btn-secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions?page={{ prev_page }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">上一页</a>
       {% endif %}
       {% if has_next %}
-        <a class="button secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions?page={{ next_page }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">下一页</a>
+        <a class="btn btn-secondary btn-sm" href="/admin/forms/{{ form.id }}/submissions?page={{ next_page }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}{% if hook_status_filter %}&amp;hook_status={{ hook_status_filter }}{% endif %}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}">下一页</a>
       {% endif %}
     </div>
   </div>
   {% endif %}
 {% endif %}
-</div>
+</section>
 {% endblock %}

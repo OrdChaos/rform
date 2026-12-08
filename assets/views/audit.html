@@ -1,25 +1,38 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="page-header">
-  <h1>审计日志</h1>
-  <a class="button secondary" href="/admin/forms">返回表单</a>
+  <div class="page-header-main">
+    <h1>审计日志</h1>
+    <p class="page-subtitle">记录管理员登录、失败尝试、表单变更、数据导出及审核操作，共 <span class="num">{{ total_count }}</span> 条。</p>
+  </div>
 </div>
-<div class="card">
+
+<section class="panel">
 {% if logs | length == 0 %}
-  <p class="muted">暂无记录。</p>
+  <div class="empty-state">
+    <p class="empty-state-title">暂无审计记录</p>
+  </div>
 {% else %}
   <div class="table-wrap">
-    <table>
-      <thead><tr><th>时间</th><th>动作</th><th>对象</th><th>管理员</th><th>详情</th></tr></thead>
+    <table class="data-table align-top">
+      <thead>
+        <tr>
+          <th>时间</th>
+          <th>动作</th>
+          <th>对象</th>
+          <th>操作者</th>
+          <th>详情</th>
+        </tr>
+      </thead>
       <tbody>
       {% for log in logs %}
         <tr>
-          <td class="muted cell-nowrap"><time data-local-time datetime="{{ log.created_at }}">{{ log.created_at }}</time></td>
-          <td><code>{{ log.action }}</code></td>
+          <td class="cell-muted cell-nowrap"><time data-local-time datetime="{{ log.created_at }}">{{ log.created_at }}</time></td>
+          <td class="cell-nowrap"><code>{{ log.action }}</code></td>
           <td class="cell-nowrap">
-            {{ log.target_type }}
+            <span>{{ log.target_type }}</span>
             {% if log.target_id %}
-              ·
+              <span class="muted">·</span>
               {% if log.target_url %}
                 <a href="{{ log.target_url }}"><code>{{ log.target_id }}</code></a>
               {% else %}
@@ -27,22 +40,23 @@
               {% endif %}
             {% endif %}
           </td>
-          <td class="muted">{{ log.admin_display }}</td>
-          <td class="muted cell-pre">{{ log.detail | default(value='—') }}</td>
+          <td class="cell-muted cell-nowrap">{{ log.admin_display }}</td>
+          <td class="cell-muted cell-pre">{{ log.detail | default(value='—') }}</td>
         </tr>
       {% endfor %}
       </tbody>
     </table>
   </div>
+
   {% if total_pages > 1 %}
   <div class="pagination">
-    <span class="muted">第 {{ page }} / {{ total_pages }} 页（共 {{ total_count }} 条）</span>
-    <div class="actions-inline">
-      {% if has_prev %}<a class="button secondary btn-sm" href="/admin/audit?page={{ prev_page }}">上一页</a>{% endif %}
-      {% if has_next %}<a class="button secondary btn-sm" href="/admin/audit?page={{ next_page }}">下一页</a>{% endif %}
+    <span class="muted num">第 {{ page }} / {{ total_pages }} 页（共 {{ total_count }} 条）</span>
+    <div class="btn-group-tight">
+      {% if has_prev %}<a class="btn btn-secondary btn-sm" href="/admin/audit?page={{ prev_page }}">上一页</a>{% endif %}
+      {% if has_next %}<a class="btn btn-secondary btn-sm" href="/admin/audit?page={{ next_page }}">下一页</a>{% endif %}
     </div>
   </div>
   {% endif %}
 {% endif %}
-</div>
+</section>
 {% endblock %}
