@@ -152,6 +152,28 @@ fn build_session_cookie(
         .build()
 }
 
+fn clear_legacy_session_cookie(ctx: &AppContext) -> Cookie<'static> {
+    // Before the upgrade the session cookie used Path=/. Setting a new
+    // Path=/admin cookie does not remove that old cookie, and browsers would
+    // send both. Clear the legacy root-scoped cookie on login/logout so the
+    // old invalid session cannot shadow the new one.
+    Cookie::build((SESSION_COOKIE, ""))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_cookie_secure(ctx))
+        .max_age(CookieDuration::seconds(0))
+        .build()
+}
+
+fn attach_legacy_cookie_clear(ctx: &AppContext, mut response: Response) -> Response {
+    let clear = clear_legacy_session_cookie(ctx);
+    if let Ok(value) = HeaderValue::from_str(&clear.to_string()) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
 fn same_origin_ok(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if !matches!(site, "same-origin" | "none") {
@@ -656,7 +678,8 @@ async fn login_form(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Res
     if current_admin(&ctx, &jar).await.is_some() {
         return format::redirect("/admin/forms");
     }
-    render_login_page("", "")
+    let response = render_login_page("", "")?;
+    Ok(attach_legacy_cookie_clear(&ctx, response))
 }
 
 fn render_login_page(email: &str, message: &str) -> Result<Response> {
@@ -758,7 +781,8 @@ async fn login_submit(
     .await;
 
     let cookie = build_session_cookie(&ctx, token, CookieDuration::hours(SESSION_HOURS));
-    Ok((jar.add(cookie), Redirect::to("/admin/forms")).into_response())
+    let response = (jar.add(cookie), Redirect::to("/admin/forms")).into_response();
+    Ok(attach_legacy_cookie_clear(&ctx, response))
 }
 
 async fn logout(
@@ -778,7 +802,8 @@ async fn logout(
         .await?;
     audit(&ctx, &admin.id, "logout", "admin", Some(&admin.id), None).await;
     let cookie = build_session_cookie(&ctx, String::new(), CookieDuration::seconds(0));
-    Ok((jar.add(cookie), Redirect::to("/admin/login")).into_response())
+    let response = (jar.add(cookie), Redirect::to("/admin/login")).into_response();
+    Ok(attach_legacy_cookie_clear(&ctx, response))
 }
 
 async fn logout_all(
@@ -807,7 +832,8 @@ async fn logout_all(
     )
     .await;
     let cookie = build_session_cookie(&ctx, String::new(), CookieDuration::seconds(0));
-    Ok((jar.add(cookie), Redirect::to("/admin/login")).into_response())
+    let response = (jar.add(cookie), Redirect::to("/admin/login")).into_response();
+    Ok(attach_legacy_cookie_clear(&ctx, response))
 }
 
 #[derive(serde::Deserialize, Default)]
