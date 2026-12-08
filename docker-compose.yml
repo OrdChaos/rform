@@ -30,6 +30,7 @@ services:
       BINDING: 0.0.0.0
       PORT: 5150
       APP_URL: ${APP_URL:-https://forms.example.com}
+      ADMIN_STATIC_DIR: /app/web/dist
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:?set CORS_ALLOW_ORIGINS}
       COOKIE_SECURE: "true"
       TRUST_PROXY: ${TRUST_PROXY:-true}
