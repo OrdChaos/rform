@@ -17,6 +17,10 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp
+    # Pass through optional integration secrets referenced by hooks (e.g.
+    # RFORM_LLM_API_KEY) without hardcoding each one in this file.
+    env_file:
+      - .env
     environment:
       TZ: ${TZ:-UTC}
       # If POSTGRES_PASSWORD contains URL-reserved characters (@:/#?), set DATABASE_URL directly with percent-encoding.

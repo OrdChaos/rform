@@ -635,3 +635,39 @@ code {
     margin-top: 1.1rem;
   }
 }
+
+.pill-hook-approved {
+  color: var(--success);
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.pill-hook-rejected,
+.pill-hook-error {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.pill-hook-pending,
+.pill-hook-needs_review {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.pill-hook-none {
+  color: var(--muted);
+  background: var(--bg);
+  border-color: var(--line);
+}
+
+.pill-hook-skipped {
+  color: var(--muted);
+  background: var(--bg);
+  border-color: var(--line);
+}
+
+.hook-actions {
+  margin-top: 1rem;
+}

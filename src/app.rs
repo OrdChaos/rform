@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::controllers;
 use crate::models::admins;
 use crate::services::auth::hash_password_async;
-use crate::services::email;
+use crate::services::{email, hooks};
 
 const MIN_PASSWORD_LEN: usize = 12;
 
@@ -74,6 +74,7 @@ impl Hooks for App {
 
     async fn before_run(ctx: &AppContext) -> Result<()> {
         email::spawn_worker(ctx.db.clone());
+        hooks::spawn_worker(ctx.db.clone());
         let count = admins::Entity::find().count(&ctx.db).await?;
         if count > 0 {
             if !std::env::var("ADMIN_PASSWORD")

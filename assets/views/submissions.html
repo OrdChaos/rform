@@ -57,6 +57,7 @@
             <th class="col-check"></th>
             <th>时间</th>
             <th>状态</th>
+            <th>审核</th>
             <th>内容摘要</th>
             <th>IP</th>
             <th>操作</th>
@@ -68,6 +69,7 @@
             <td><input type="checkbox" name="ids" value="{{ item.id }}" aria-label="选择提交 {{ item.id }}"></td>
             <td class="muted cell-nowrap"><time data-local-time datetime="{{ item.created_at }}">{{ item.created_at }}</time></td>
             <td><span class="pill pill-{{ item.status }}">{{ item.status_label }}</span></td>
+            <td><span class="pill pill-hook-{{ item.hook_status }}">{{ item.hook_status_label }}</span></td>
             <td class="summary-cell" title="{{ item.summary }}">{{ item.summary }}</td>
             <td class="muted cell-nowrap">{{ item.ip | default(value='—') }}</td>
             <td class="cell-nowrap"><a href="/admin/submissions/{{ item.id }}">查看</a></td>

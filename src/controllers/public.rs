@@ -14,12 +14,13 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::models::{forms, submissions};
-use crate::services::{cap, email, ratelimit, schema, settings::FormSettings};
+use crate::services::{challenge, email, hooks, ratelimit, schema, settings::FormSettings};
 
 const MAX_BODY: usize = 16 * 1024;
 
 pub fn routes() -> Routes {
     Routes::new()
+        .get("/api/forms/{slug}", form_meta)
         .post("/api/forms/{slug}/submit", submit)
         .options("/api/forms/{slug}/submit", preflight)
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -109,6 +110,62 @@ fn wants_redirect(content_type: &str, headers: &HeaderMap, redirect_url: &str) -
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     !accept.contains("application/json")
+}
+
+async fn form_meta(
+    State(ctx): State<AppContext>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut response = form_meta_inner(&ctx, &slug).await;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+async fn form_meta_inner(ctx: &AppContext, slug: &str) -> Response {
+    let Some(form) = forms::Entity::find()
+        .filter(forms::Column::Slug.eq(slug))
+        .one(&ctx.db)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "form not found", None);
+    };
+    if !form.is_active {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "form_disabled",
+            "form disabled",
+            None,
+        );
+    }
+    let settings = FormSettings::from_value(&form.settings);
+    let provider = match challenge::provider_for(&settings) {
+        Ok(provider) => provider,
+        Err(e) => {
+            tracing::error!(error = %e, form = %form.slug, "invalid challenge provider");
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "challenge_unavailable",
+                "challenge unavailable",
+                None,
+            );
+        }
+    };
+    let challenge = provider.map(|p| p.public_config()).unwrap_or(Value::Null);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "slug": form.slug,
+            "name": form.name,
+            "description": form.description,
+            "schema": form.schema,
+            "challenge": challenge,
+        })),
+    )
+        .into_response()
 }
 
 async fn submit(
@@ -258,9 +315,25 @@ async fn submit_inner(
         return Ok((StatusCode::OK, Json(json!({"ok": true, "id": fake_id}))).into_response());
     }
 
-    if settings.cap_enabled {
-        if !cap::enabled() {
-            tracing::error!(form = %form.slug, "form requires Cap but CAP_ENABLED is false");
+    let challenge_provider = match challenge::provider_for(&settings) {
+        Ok(provider) => provider,
+        Err(e) => {
+            tracing::error!(error = %e, form = %form.slug, "invalid challenge provider");
+            return Ok(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "challenge_unavailable",
+                "challenge unavailable",
+                None,
+            ));
+        }
+    };
+    if let Some(provider) = challenge_provider {
+        if !provider.available() {
+            tracing::error!(
+                form = %form.slug,
+                provider = provider.id(),
+                "form requires a challenge provider that is not enabled"
+            );
             return Ok(json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "captcha_unavailable",
@@ -269,21 +342,23 @@ async fn submit_inner(
             ));
         }
         let token = payload
-            .get("cap_token")
+            .get("challenge_token")
+            .or_else(|| payload.get("cap_token"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if !cap::verify(&token).await {
-            return Ok(json_error(
-                StatusCode::FORBIDDEN,
-                "captcha_failed",
-                "captcha_failed",
-                Some("cap_token"),
-            ));
+        if !provider.verify(&token).await {
+            let (code, field) = if provider.id() == "cap" {
+                ("captcha_failed", "cap_token")
+            } else {
+                ("challenge_failed", "challenge_token")
+            };
+            return Ok(json_error(StatusCode::FORBIDDEN, code, code, Some(field)));
         }
     }
 
     payload.remove("cap_token");
+    payload.remove("challenge_token");
     if !honeypot.is_empty() {
         payload.remove(honeypot);
     }
@@ -306,6 +381,8 @@ async fn submit_inner(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.chars().take(512).collect::<String>());
+    let has_hooks = settings.enabled_hooks().next().is_some();
+    let hook_status = if has_hooks { "pending" } else { "none" };
 
     let model = submissions::ActiveModel {
         id: Set(id.clone()),
@@ -315,27 +392,42 @@ async fn submit_inner(
         user_agent: Set(user_agent),
         status: Set("new".to_string()),
         notes: Set(None),
+        hook_status: Set(hook_status.to_string()),
         created_at: Set(now),
         updated_at: Set(now),
     };
     submissions::Entity::insert(model).exec(&ctx.db).await?;
 
-    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
-    if let Err(e) = email::enqueue(
-        &ctx.db,
-        email::EnqueueEmail {
-            form_name: &form.name,
-            form_id: &form.id,
-            submission_id: &id,
-            recipients: &settings.notify_emails,
-            schema: Some(&form_schema),
-            payload: &sanitized,
-            app_url: &app_url,
-        },
-    )
-    .await
-    {
-        tracing::warn!(error = %e, "could not enqueue notification email");
+    if has_hooks {
+        if let Err(e) = hooks::enqueue_for_submission(&ctx.db, &form, &id).await {
+            tracing::warn!(error = %e, submission = %id, "could not enqueue hook jobs");
+            let mut active: submissions::ActiveModel = submissions::Entity::find_by_id(id.clone())
+                .one(&ctx.db)
+                .await?
+                .ok_or_else(|| Error::InternalServerError)?
+                .into();
+            active.hook_status = Set("error".to_string());
+            active.updated_at = Set(Utc::now());
+            active.update(&ctx.db).await?;
+        }
+    } else {
+        let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
+        if let Err(e) = email::enqueue(
+            &ctx.db,
+            email::EnqueueEmail {
+                form_name: &form.name,
+                form_id: &form.id,
+                submission_id: &id,
+                recipients: &settings.notify_emails,
+                schema: Some(&form_schema),
+                payload: &sanitized,
+                app_url: &app_url,
+            },
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "could not enqueue notification email");
+        }
     }
 
     if wants_redirect(content_type, headers, &settings.success_redirect_url) {

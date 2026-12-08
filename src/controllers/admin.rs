@@ -17,11 +17,12 @@ use tera::{Context as TeraContext, Tera};
 use time::Duration as CookieDuration;
 use uuid::Uuid;
 
-use crate::models::{admins, audit_logs, email_outbox, forms, sessions, submissions};
+use crate::models::{admins, audit_logs, email_outbox, forms, hook_jobs, sessions, submissions};
 use crate::services::auth::{
     constant_time_eq, hash_password_async, hash_token, random_hex, verify_password_timing_safe,
 };
 use crate::services::email;
+use crate::services::hooks;
 use crate::services::ratelimit;
 use crate::services::schema::{default_schema_value, parse_schema, Field, FormSchema};
 use crate::services::settings::{validate_redirect_url, FormSettings};
@@ -93,6 +94,19 @@ fn status_label(status: &str) -> &'static str {
         "read" => "已读",
         "handled" => "已处理",
         "archived" => "已归档",
+        _ => "未知",
+    }
+}
+
+fn hook_status_label(status: &str) -> &'static str {
+    match status {
+        "none" => "未配置",
+        "pending" => "审核中",
+        "approved" => "已通过",
+        "rejected" => "已拒绝",
+        "needs_review" => "待人工",
+        "error" => "审核异常",
+        "skipped" => "人工跳过",
         _ => "未知",
     }
 }
@@ -400,9 +414,20 @@ fn fields_from_form(
     }
 }
 
-fn settings_from_form(form: &HashMap<String, String>) -> FormSettings {
-    FormSettings {
-        cap_enabled: form.contains_key("cap_enabled"),
+fn settings_from_form(form: &HashMap<String, String>) -> (FormSettings, Option<String>) {
+    let challenge_provider = form
+        .get("challenge_provider")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| {
+            if form.contains_key("cap_enabled") {
+                "cap".to_string()
+            } else {
+                String::new()
+            }
+        });
+    let mut settings = FormSettings {
+        cap_enabled: challenge_provider == "cap",
+        challenge_provider,
         notify_emails: form
             .get("notify_emails")
             .map(|v| v.trim().to_string())
@@ -416,7 +441,15 @@ fn settings_from_form(form: &HashMap<String, String>) -> FormSettings {
             .get("success_redirect_url")
             .map(|v| v.trim().to_string())
             .unwrap_or_default(),
+        hooks: Vec::new(),
+    };
+    let raw = form.get("hooks_json").map(String::as_str).unwrap_or("[]");
+    let mut error = None;
+    match serde_json::from_str::<Vec<crate::services::settings::HookSettings>>(raw) {
+        Ok(hooks) => settings.hooks = hooks,
+        Err(e) => error = Some(format!("Hook JSON 无效: {e}")),
     }
+    (settings, error)
 }
 
 fn validate_form_inputs(
@@ -461,6 +494,13 @@ fn validate_form_inputs(
     match validate_redirect_url(&settings.success_redirect_url) {
         Ok(clean) => settings.success_redirect_url = clean,
         Err(e) => return Some(e),
+    }
+    if !matches!(settings.challenge_provider_id(), "" | "cap") {
+        return Some("不支持的验证方式".to_string());
+    }
+
+    if let Err(e) = crate::services::settings::validate_hooks(&mut settings.hooks) {
+        return Some(e);
     }
     None
 }
@@ -585,6 +625,11 @@ fn form_context(
     context.insert("honeypot", &settings.honeypot);
     context.insert("success_redirect_url", &settings.success_redirect_url);
     context.insert("cap_enabled", &settings.cap_enabled);
+    context.insert("challenge_provider", &settings.challenge_provider_id());
+    context.insert(
+        "hooks_json",
+        &serde_json::to_string_pretty(&settings.hooks).unwrap_or_else(|_| "[]".to_string()),
+    );
     context.insert("is_active", &is_active);
     context.insert("error", error);
     if !is_new {
@@ -631,6 +676,7 @@ pub fn routes() -> Routes {
         .post("/admin/forms/{id}/submissions/bulk", submissions_bulk)
         .get("/admin/submissions/{id}", submission_show)
         .post("/admin/submissions/{id}", submission_update)
+        .post("/admin/submissions/{id}/hook", submission_hook_action)
         .post("/admin/submissions/{id}/delete", submission_delete)
         .get("/static/admin.js", admin_js)
         .get("/static/admin.css", admin_css)
@@ -1186,12 +1232,14 @@ async fn form_create(
     let name = form.get("name").cloned().unwrap_or_default();
     let slug = form.get("slug").cloned().unwrap_or_default();
     let description = form.get("description").cloned().unwrap_or_default();
-    let mut settings = settings_from_form(&form);
+    let (mut settings, hooks_error) = settings_from_form(&form);
     let is_active = form.contains_key("is_active");
     let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
 
-    let mut error =
-        validate_form_inputs(&name, &slug, &description, &mut settings).unwrap_or_default();
+    let mut error = hooks_error.unwrap_or_default();
+    if error.is_empty() {
+        error = validate_form_inputs(&name, &slug, &description, &mut settings).unwrap_or_default();
+    }
     let (submitted_fields, parsed) = fields_from_form(&form, &settings.honeypot);
     let (schema_value, fields_for_render) = match parsed {
         Ok((value, _)) => (value, submitted_fields),
@@ -1325,12 +1373,14 @@ async fn form_update(
     let name = form.get("name").cloned().unwrap_or_default();
     let slug = form.get("slug").cloned().unwrap_or_default();
     let description = form.get("description").cloned().unwrap_or_default();
-    let mut settings = settings_from_form(&form);
+    let (mut settings, hooks_error) = settings_from_form(&form);
     let is_active = form.contains_key("is_active");
     let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
 
-    let mut error =
-        validate_form_inputs(&name, &slug, &description, &mut settings).unwrap_or_default();
+    let mut error = hooks_error.unwrap_or_default();
+    if error.is_empty() {
+        error = validate_form_inputs(&name, &slug, &description, &mut settings).unwrap_or_default();
+    }
     let (submitted_fields, parsed) = fields_from_form(&form, &settings.honeypot);
     let (schema_value, fields_for_render) = match parsed {
         Ok((value, _)) => (value, submitted_fields),
@@ -1418,6 +1468,10 @@ async fn form_delete(
 
     email_outbox::Entity::delete_many()
         .filter(email_outbox::Column::FormId.eq(&id))
+        .exec(&ctx.db)
+        .await?;
+    hook_jobs::Entity::delete_many()
+        .filter(hook_jobs::Column::FormId.eq(&id))
         .exec(&ctx.db)
         .await?;
     submissions::Entity::delete_many()
@@ -1576,6 +1630,8 @@ async fn submissions_index(
                 "id": item.id,
                 "status": item.status,
                 "status_label": status_label(&item.status),
+                "hook_status": item.hook_status,
+                "hook_status_label": hook_status_label(&item.hook_status),
                 "ip": item.ip,
                 "created_at": item.created_at,
                 "summary": summary,
@@ -1816,6 +1872,10 @@ async fn submissions_bulk(
                     .filter(email_outbox::Column::SubmissionId.is_in(ids.clone()))
                     .exec(&ctx.db)
                     .await?;
+                hook_jobs::Entity::delete_many()
+                    .filter(hook_jobs::Column::SubmissionId.is_in(ids.clone()))
+                    .exec(&ctx.db)
+                    .await?;
                 submissions::Entity::delete_many()
                     .filter(submissions::Column::FormId.eq(&form_id))
                     .filter(submissions::Column::Id.is_in(ids.clone()))
@@ -1958,6 +2018,8 @@ async fn submission_lookup(
                 "id": item.id,
                 "status": item.status,
                 "status_label": status_label(&item.status),
+                "hook_status": item.hook_status,
+                "hook_status_label": hook_status_label(&item.hook_status),
                 "created_at": item.created_at,
             })
         })
@@ -1997,10 +2059,51 @@ async fn submission_show(
     );
     context.insert("form", &form);
     context.insert("status_label", status_label(&submission.status));
+    context.insert(
+        "hook_status_label",
+        hook_status_label(&submission.hook_status),
+    );
     context.insert("submission", &submission);
     context.insert("payload_pretty", &payload_pretty);
     context.insert("payload_rows", &payload_rows);
     context.insert("statuses", &status_options());
+
+    let jobs = hook_jobs::Entity::find()
+        .filter(hook_jobs::Column::SubmissionId.eq(&submission.id))
+        .order_by_asc(hook_jobs::Column::CreatedAt)
+        .all(&ctx.db)
+        .await?;
+    let job_rows: Vec<Value> = jobs
+        .into_iter()
+        .map(|job| {
+            let result = job.result.clone().unwrap_or(Value::Null);
+            let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
+            let labels = result
+                .get("labels")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            json!({
+                "id": job.id,
+                "hook_id": job.hook_id,
+                "hook_type": job.hook_type,
+                "status": job.status,
+                "status_label": hook_status_label(&job.status),
+                "attempts": job.attempts,
+                "last_error": job.last_error,
+                "reason": reason,
+                "labels": labels,
+                "created_at": job.created_at,
+            })
+        })
+        .collect();
+    context.insert("hook_jobs", &job_rows);
     render("submission.html", context)
 }
 
@@ -2063,6 +2166,49 @@ async fn submission_update(
     }
 }
 
+async fn submission_hook_action(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Result<Response> {
+    let Some((admin, session)) = current_admin(&ctx, &jar).await else {
+        return format::redirect("/admin/login");
+    };
+    if !same_origin_ok(&headers) || !csrf_ok(&session, form.get("_csrf").map(String::as_str)) {
+        return Ok(html_message(StatusCode::FORBIDDEN, "CSRF 校验失败"));
+    }
+    let Some(submission) = submissions::Entity::find_by_id(id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(html_message(StatusCode::NOT_FOUND, "记录不存在"));
+    };
+    let Some(form_model) = forms::Entity::find_by_id(submission.form_id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(html_message(StatusCode::NOT_FOUND, "表单不存在"));
+    };
+    let action = form.get("decision").map(String::as_str).unwrap_or("");
+    let result = match action {
+        "approve" => hooks::manual_decision(&ctx.db, &form_model, &submission, "approved").await,
+        "reject" => hooks::manual_decision(&ctx.db, &form_model, &submission, "rejected").await,
+        "retry" => hooks::retry_submission(&ctx.db, &form_model, &submission).await,
+        _ => return Ok(html_message(StatusCode::BAD_REQUEST, "无效的审核操作")),
+    };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, submission = %id, "manual hook action failed");
+        return Ok(html_message(
+            StatusCode::BAD_REQUEST,
+            "审核操作失败，请稍后重试",
+        ));
+    }
+    audit(&ctx, &admin.id, action, "submission", Some(&id), None).await;
+    format::redirect(&format!("/admin/submissions/{id}?flash=saved"))
+}
+
 async fn submission_delete(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -2085,6 +2231,10 @@ async fn submission_delete(
     let form_id = existing.form_id.clone();
     email_outbox::Entity::delete_many()
         .filter(email_outbox::Column::SubmissionId.eq(&id))
+        .exec(&ctx.db)
+        .await?;
+    hook_jobs::Entity::delete_many()
+        .filter(hook_jobs::Column::SubmissionId.eq(&id))
         .exec(&ctx.db)
         .await?;
     submissions::Entity::delete_by_id(id.clone())

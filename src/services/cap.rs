@@ -24,6 +24,21 @@ pub fn enabled() -> bool {
     env_bool("CAP_ENABLED", false)
 }
 
+pub fn sitekey() -> Option<String> {
+    if let Ok(value) = std::env::var("CAP_SITEKEY") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let raw = std::env::var("CAP_VERIFY_URL").ok()?;
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    parsed
+        .path_segments()?
+        .find(|segment| !segment.is_empty())
+        .map(ToString::to_string)
+}
+
 fn validate_verify_url(raw: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("invalid CAP_VERIFY_URL: {e}"))?;
     let allow_insecure = env_bool("CAP_ALLOW_INSECURE", false);

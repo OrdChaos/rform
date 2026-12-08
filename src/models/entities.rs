@@ -83,6 +83,34 @@ pub mod submissions {
         pub user_agent: Option<String>,
         pub status: String,
         pub notes: Option<String>,
+        pub hook_status: String,
+        pub created_at: DateTimeUtc,
+        pub updated_at: DateTimeUtc,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod hook_jobs {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "hook_jobs")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub form_id: String,
+        pub submission_id: String,
+        pub hook_id: String,
+        pub hook_type: String,
+        pub status: String,
+        pub attempts: i32,
+        pub last_error: Option<String>,
+        pub result: Option<Json>,
+        pub next_attempt_at: DateTimeUtc,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
