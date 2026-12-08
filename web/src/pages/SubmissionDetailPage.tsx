@@ -9,7 +9,7 @@ import {
   hookStatusLabel,
   statusBadgeClass,
   statusLabel,
-  SUBMISSION_STATUS_OPTIONS,
+
 } from '../lib/format';
 import type { SubmissionDetailResponse } from '../lib/types';
 
@@ -26,6 +26,7 @@ export function SubmissionDetailPage() {
 
   const [status, setStatus] = useState(cached?.submission.status ?? 'read');
   const [notes, setNotes] = useState(cached?.submission.notes ?? '');
+  const [adminFieldValues, setAdminFieldValues] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   const [hookBusy, setHookBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -38,6 +39,9 @@ export function SubmissionDetailPage() {
       setDetail(res);
       setStatus(res.submission.status);
       setNotes(res.submission.notes);
+      setAdminFieldValues(
+        Object.fromEntries((res.admin_fields ?? []).map((field) => [field.name, field.value]))
+      );
       setCached(cacheKey, res);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载提交详情失败');
@@ -59,7 +63,7 @@ export function SubmissionDetailPage() {
         submission: { status: string; notes: string; updated_at: string };
       }>(`/api/admin/submissions/${id}`, {
         method: 'PATCH',
-        body: { status, notes },
+        body: { status, notes, payload: adminFieldValues },
       });
       const updated: SubmissionDetailResponse = {
         ...detail,
@@ -171,7 +175,7 @@ export function SubmissionDetailPage() {
           <h1 className="page-title">
             <span>提交详情</span>
             <span className={statusBadgeClass(submission.status)}>
-              {statusLabel(submission.status)}
+              {submission.status_label || statusLabel(submission.status)}
             </span>
             <span className={hookStatusBadgeClass(submission.hook_status)}>
               {hookStatusLabel(submission.hook_status)}
@@ -224,6 +228,63 @@ export function SubmissionDetailPage() {
               <h2 className="card-title">处理状态与备注</h2>
             </div>
             <form className="card-body form-stack" onSubmit={(e) => void handleSave(e, false)}>
+              {((detail.admin_fields ?? []).length > 0) && (
+                <div className="admin-fields">
+                  <div className="admin-fields-title">管理员字段</div>
+                  {(detail.admin_fields ?? []).map((field) => (
+                    <div className="field" key={field.name}>
+                      <label htmlFor={`admin-${field.name}`}>
+                        {field.label}
+                        {field.required ? ' *' : ''}
+                      </label>
+                      {field.kind === 'checkbox' ? (
+                        <input
+                          id={`admin-${field.name}`}
+                          type="checkbox"
+                          checked={Boolean(adminFieldValues[field.name])}
+                          onChange={(e) =>
+                            setAdminFieldValues((prev) => ({
+                              ...prev,
+                              [field.name]: e.target.checked,
+                            }))
+                          }
+                        />
+                      ) : field.kind === 'select' ? (
+                        <select
+                          id={`admin-${field.name}`}
+                          className="select"
+                          value={String(adminFieldValues[field.name] ?? '')}
+                          onChange={(e) =>
+                            setAdminFieldValues((prev) => ({
+                              ...prev,
+                              [field.name]: e.target.value,
+                            }))
+                          }
+                        >
+                          <option value="">—</option>
+                          {field.options.map((option) => (
+                            <option key={option} value={option}>{option}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id={`admin-${field.name}`}
+                          className="input"
+                          type={field.kind === 'email' ? 'email' : field.kind === 'url' ? 'url' : 'text'}
+                          maxLength={field.max_length}
+                          value={String(adminFieldValues[field.name] ?? '')}
+                          onChange={(e) =>
+                            setAdminFieldValues((prev) => ({
+                              ...prev,
+                              [field.name]: e.target.value,
+                            }))
+                          }
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="field">
                 <label htmlFor="sub-status">状态</label>
                 <select
@@ -232,8 +293,8 @@ export function SubmissionDetailPage() {
                   value={status}
                   onChange={(e) => setStatus(e.target.value)}
                 >
-                  {SUBMISSION_STATUS_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
+                  {(detail.statuses ?? []).map((opt) => (
+                    <option key={opt.key} value={opt.key}>
                       {opt.label}
                     </option>
                   ))}

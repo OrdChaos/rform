@@ -571,20 +571,33 @@ async fn aggregate_submission(
         return Ok(());
     };
     let prev_status = submission.hook_status.clone();
+    let form = forms::Entity::find_by_id(submission.form_id.clone())
+        .one(db)
+        .await
+        .map_err(|e| e.to_string())?;
     if prev_status != status {
         let mut active: submissions::ActiveModel = submission.clone().into();
         active.hook_status = Set(status.to_string());
+        if let Some(form) = form.as_ref() {
+            let settings = FormSettings::from_value(&form.settings);
+            let mapped = if status == "approved" {
+                settings.hook_on_approve_status.trim()
+            } else if status == "rejected" {
+                settings.hook_on_reject_status.trim()
+            } else {
+                ""
+            };
+            if !mapped.is_empty() && crate::services::statuses::allowed(&settings, mapped) {
+                active.status = Set(mapped.to_string());
+            }
+        }
         active.updated_at = Set(Utc::now());
         active.update(db).await.map_err(|e| e.to_string())?;
     }
 
     if status == "approved" && prev_status != "approved" {
-        if let Some(form) = forms::Entity::find_by_id(submission.form_id.clone())
-            .one(db)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            if let Err(e) = notify_approved(db, &form, &submission, default_app_url).await {
+        if let Some(form) = form.as_ref() {
+            if let Err(e) = notify_approved(db, form, &submission, default_app_url).await {
                 tracing::warn!(error = %e, submission = %submission.id, "could not enqueue approved notification");
             }
         }

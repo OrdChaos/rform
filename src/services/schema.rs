@@ -16,6 +16,8 @@ pub struct Field {
     pub max_length: usize,
     #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
+    pub admin_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,7 @@ impl Default for FormSchema {
                 required: true,
                 max_length: 4000,
                 options: Vec::new(),
+                admin_only: false,
             }],
         }
     }
@@ -151,9 +154,29 @@ pub fn validate_and_sanitize_payload(
     schema: &FormSchema,
     payload: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ValidationError> {
+    validate_and_sanitize_payload_with_visibility(schema, payload, false)
+}
+
+/// Admin-side validation includes `admin_only` fields. Public submissions use
+/// the wrapper above and never accept or require admin-only values.
+pub fn validate_and_sanitize_payload_for_admin(
+    schema: &FormSchema,
+    payload: &Map<String, Value>,
+) -> Result<Map<String, Value>, ValidationError> {
+    validate_and_sanitize_payload_with_visibility(schema, payload, true)
+}
+
+fn validate_and_sanitize_payload_with_visibility(
+    schema: &FormSchema,
+    payload: &Map<String, Value>,
+    include_admin_only: bool,
+) -> Result<Map<String, Value>, ValidationError> {
     let mut sanitized = Map::new();
 
     for field in &schema.fields {
+        if field.admin_only && !include_admin_only {
+            continue;
+        }
         let raw = payload.get(&field.name);
 
         if field.kind == "checkbox" {
@@ -260,5 +283,56 @@ impl Field {
         } else {
             &self.label
         }
+    }
+}
+
+#[cfg(test)]
+mod admin_only_tests {
+    use super::*;
+
+    fn admin_schema() -> FormSchema {
+        FormSchema {
+            fields: vec![
+                Field {
+                    name: "message".to_string(),
+                    label: "Message".to_string(),
+                    kind: "text".to_string(),
+                    required: true,
+                    max_length: 100,
+                    options: Vec::new(),
+                    admin_only: false,
+                },
+                Field {
+                    name: "admin_note".to_string(),
+                    label: "Admin note".to_string(),
+                    kind: "text".to_string(),
+                    required: true,
+                    max_length: 100,
+                    options: Vec::new(),
+                    admin_only: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn public_validation_ignores_admin_only_fields() {
+        let mut input = Map::new();
+        input.insert("message".to_string(), Value::String("hello".to_string()));
+        let sanitized = validate_and_sanitize_payload(&admin_schema(), &input).unwrap();
+        assert_eq!(sanitized.get("message").unwrap(), "hello");
+        assert!(!sanitized.contains_key("admin_note"));
+    }
+
+    #[test]
+    fn admin_validation_requires_admin_only_fields() {
+        let mut input = Map::new();
+        input.insert("message".to_string(), Value::String("hello".to_string()));
+        assert!(validate_and_sanitize_payload_for_admin(&admin_schema(), &input).is_err());
+        input.insert(
+            "admin_note".to_string(),
+            Value::String("internal".to_string()),
+        );
+        assert!(validate_and_sanitize_payload_for_admin(&admin_schema(), &input).is_ok());
     }
 }

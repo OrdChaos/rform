@@ -5,12 +5,17 @@ import { HookBuilder } from '../components/HookBuilder';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../lib/api';
 import { copyToClipboard } from '../lib/format';
-import type { FieldItem, FormDetailResponse, FormSnippets, HookConfig } from '../lib/types';
+import type { FieldItem, FormDetailResponse, FormSnippets, HookConfig, StatusDefinition } from '../lib/types';
 
 const DEFAULT_FIELDS: FieldItem[] = [
-  { name: 'name', label: '姓名', type: 'text', required: true, max_length: 100, options: [] },
-  { name: 'email', label: '邮箱', type: 'email', required: true, max_length: 200, options: [] },
-  { name: 'message', label: '留言内容', type: 'textarea', required: true, max_length: 2000, options: [] },
+  { name: 'name', label: '姓名', type: 'text', required: true, max_length: 100, options: [], admin_only: false },
+  { name: 'email', label: '邮箱', type: 'email', required: true, max_length: 200, options: [], admin_only: false },
+  { name: 'message', label: '留言内容', type: 'textarea', required: true, max_length: 2000, options: [], admin_only: false },
+];
+
+const DEFAULT_STATUSES: StatusDefinition[] = [
+  { key: 'read', label: '已读', public: false },
+  { key: 'handled', label: '已处理', public: false },
 ];
 
 export function FormEditorPage() {
@@ -39,6 +44,16 @@ export function FormEditorPage() {
   const [honeypot, setHoneypot] = useState(cached?.form.settings.honeypot ?? '_gotcha');
   const [redirectUrl, setRedirectUrl] = useState(cached?.form.settings.success_redirect_url ?? '');
   const [hooks, setHooks] = useState<HookConfig[]>(cached?.form.settings.hooks ?? []);
+  const [statuses, setStatuses] = useState<StatusDefinition[]>(
+    (cached?.form.settings.statuses ?? DEFAULT_STATUSES).filter((s) => !s.builtin && !["new", "archived"].includes(s.key))
+  );
+  const [publicResults, setPublicResults] = useState(cached?.form.settings.public_results ?? false);
+  const [hookOnApprove, setHookOnApprove] = useState(
+    cached?.form.settings.hook_on_approve_status ?? ''
+  );
+  const [hookOnReject, setHookOnReject] = useState(
+    cached?.form.settings.hook_on_reject_status ?? ''
+  );
   const [snippets, setSnippets] = useState<FormSnippets | null>(cached?.snippets ?? null);
   const [snippetTab, setSnippetTab] = useState<'fetch' | 'html' | 'meta'>('fetch');
   const [copiedKey, setCopiedKey] = useState('');
@@ -54,6 +69,10 @@ export function FormEditorPage() {
     setHoneypot(res.form.settings.honeypot);
     setRedirectUrl(res.form.settings.success_redirect_url);
     setHooks(res.form.settings.hooks);
+    setStatuses((res.form.settings.statuses ?? DEFAULT_STATUSES).filter((s) => !s.builtin && !["new", "archived"].includes(s.key)));
+    setPublicResults(res.form.settings.public_results);
+    setHookOnApprove(res.form.settings.hook_on_approve_status);
+    setHookOnReject(res.form.settings.hook_on_reject_status);
     setSnippets(res.snippets);
   }, []);
 
@@ -107,6 +126,7 @@ export function FormEditorPage() {
         required: false,
         max_length: 500,
         options: [],
+        admin_only: false,
       },
     ]);
   };
@@ -131,6 +151,10 @@ export function FormEditorPage() {
         honeypot,
         success_redirect_url: redirectUrl,
         hooks,
+        statuses,
+        public_results: publicResults,
+        hook_on_approve_status: hookOnApprove,
+        hook_on_reject_status: hookOnReject,
       },
     };
     try {
@@ -226,6 +250,142 @@ export function FormEditorPage() {
         <section className="card">
           <div className="card-header">
             <div>
+              <h2 className="card-title">提交状态与公开结果</h2>
+              <p className="card-desc">
+                「未读」「已归档」为强制内置状态；其余状态由表单自定义。公开结果只返回标记为公开的状态。
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                setStatuses((prev) => [
+                  ...prev,
+                  { key: `status_${prev.length + 1}`, label: '', public: false },
+                ])
+              }
+            >
+              <Plus size={14} />
+              <span>添加状态</span>
+            </button>
+          </div>
+          <div className="card-body">
+            <div className="table-wrap">
+              <table className="builder-table">
+                <thead>
+                  <tr>
+                    <th>状态 key</th>
+                    <th>显示名称</th>
+                    <th className="col-admin">公开可见</th>
+                    <th className="col-row-ops">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {statuses.map((status, index) => (
+                    <tr key={index}>
+                      <td>
+                        <input
+                          className="input input-sm mono"
+                          value={status.key}
+                          placeholder="published"
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) => (i === index ? { ...s, key: e.target.value } : s))
+                            )
+                          }
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="input input-sm"
+                          value={status.label}
+                          placeholder="已公开"
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) => (i === index ? { ...s, label: e.target.value } : s))
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="col-admin">
+                        <input
+                          type="checkbox"
+                          checked={status.public}
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) =>
+                                i === index ? { ...s, public: e.target.checked } : s
+                              )
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="col-row-ops">
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-ghost"
+                          title="删除"
+                          onClick={() => setStatuses((prev) => prev.filter((_, i) => i !== index))}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="form-grid status-form-grid">
+              <div className="field field-full">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={publicResults}
+                    onChange={(e) => setPublicResults(e.target.checked)}
+                  />
+                  <span>启用公开结果 API（GET /api/forms/&#123;slug&#125;/results）</span>
+                </label>
+              </div>
+              <div className="field">
+                <label htmlFor="hook-approve-status">Hook 通过后状态</label>
+                <select
+                  id="hook-approve-status"
+                  className="select"
+                  value={hookOnApprove}
+                  onChange={(e) => setHookOnApprove(e.target.value)}
+                >
+                  <option value="">不修改</option>
+                  <option value="archived">已归档</option>
+                  {statuses.map((s) => (
+                    <option key={s.key} value={s.key}>{s.label || s.key}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="hook-reject-status">Hook 拒绝后状态</label>
+                <select
+                  id="hook-reject-status"
+                  className="select"
+                  value={hookOnReject}
+                  onChange={(e) => setHookOnReject(e.target.value)}
+                >
+                  <option value="">不修改</option>
+                  <option value="archived">已归档</option>
+                  {statuses.map((s) => (
+                    <option key={s.key} value={s.key}>{s.label || s.key}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <p className="field-hint">
+              内置状态：未读、已归档（不可公开）。公开 API 未带管理员 Token 时只返回公开状态和公开字段。
+            </p>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="card-header">
+            <div>
               <h2 className="card-title">基础信息</h2>
               <p className="card-desc">定义表单名称、URL Slug 与启停状态</p>
             </div>
@@ -298,6 +458,7 @@ export function FormEditorPage() {
                     <th>显示标签</th>
                     <th className="col-type">类型</th>
                     <th className="col-req">必填</th>
+                    <th className="col-admin">仅管理员</th>
                     <th className="col-maxlen">最大长度</th>
                     <th>下拉选项（逗号分隔）</th>
                     <th className="col-row-ops">操作</th>
@@ -343,6 +504,14 @@ export function FormEditorPage() {
                           type="checkbox"
                           checked={field.required}
                           onChange={(e) => updateField(index, { required: e.target.checked })}
+                        />
+                      </td>
+                      <td className="col-admin">
+                        <input
+                          type="checkbox"
+                          checked={field.admin_only}
+                          onChange={(e) => updateField(index, { admin_only: e.target.checked })}
+                          title="公开提交不接受此字段；管理员可在提交详情补填"
                         />
                       </td>
                       <td>

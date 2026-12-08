@@ -44,6 +44,7 @@ export interface FieldItem {
   required: boolean;
   max_length: number;
   options: string[];
+  admin_only: boolean;
 }
 
 export interface HookConfig {
@@ -55,12 +56,23 @@ export interface HookConfig {
   config: Record<string, unknown>;
 }
 
+export interface StatusDefinition {
+  key: string;
+  label: string;
+  public: boolean;
+  builtin?: boolean;
+}
+
 export interface FormSettingsDto {
   challenge_provider: string;
   notify_emails: string;
   honeypot: string;
   success_redirect_url: string;
   hooks: HookConfig[];
+  statuses: StatusDefinition[];
+  public_results: boolean;
+  hook_on_approve_status: string;
+  hook_on_reject_status: string;
 }
 
 export interface FormDetail {
@@ -83,6 +95,7 @@ export interface FormSnippets {
 }
 
 export interface FormDetailResponse {
+  statuses: StatusDefinition[];
   form: FormDetail;
   snippets: FormSnippets;
 }
@@ -90,6 +103,7 @@ export interface FormDetailResponse {
 export interface SubmissionListItem {
   id: string;
   status: string;
+  status_label?: string;
   hook_status: string;
   ip: string | null;
   created_at: string;
@@ -104,6 +118,7 @@ export interface SubmissionsListResponse {
     is_active: boolean;
   };
   submissions: SubmissionListItem[];
+  statuses: StatusDefinition[];
   pagination: Pagination;
 }
 
@@ -119,6 +134,7 @@ export interface HookJobDetail {
   hook_id: string;
   hook_type: string;
   status: string;
+  status_label?: string;
   attempts: number;
   last_error: string | null;
   reason: string;
@@ -128,11 +144,22 @@ export interface HookJobDetail {
   next_attempt_at: string;
 }
 
+export interface AdminFieldItem {
+  name: string;
+  label: string;
+  kind: string;
+  required: boolean;
+  max_length: number;
+  options: string[];
+  value: unknown;
+}
+
 export interface SubmissionDetailResponse {
   submission: {
     id: string;
     form_id: string;
     status: string;
+  status_label?: string;
     hook_status: string;
     ip: string | null;
     user_agent: string | null;
@@ -149,6 +176,8 @@ export interface SubmissionDetailResponse {
   payload_rows: PayloadRow[];
   hook_jobs: HookJobDetail[];
   has_enabled_hooks: boolean;
+  statuses: StatusDefinition[];
+  admin_fields: AdminFieldItem[];
 }
 
 export interface HookQueueRow {
@@ -160,6 +189,7 @@ export interface HookQueueRow {
   hook_id: string;
   hook_type: string;
   status: string;
+  status_label?: string;
   attempts: number;
   last_error: string | null;
   reason: string;
@@ -172,6 +202,7 @@ export interface OutboxRow {
   id: string;
   submission_id: string;
   status: string;
+  status_label?: string;
   attempts: number;
   recipients: string;
   last_error: string | null;
@@ -193,6 +224,22 @@ export interface AuditLogRow {
 export interface LookupMatch {
   id: string;
   status: string;
+  status_label?: string;
   hook_status: string;
   created_at: string;
+}
+
+export interface ApiTokenRecord {
+  id: string;
+  name: string;
+  scopes: string[];
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked: boolean;
+}
+
+export interface ApiTokensResponse {
+  tokens: ApiTokenRecord[];
+  available_scopes: string[];
 }

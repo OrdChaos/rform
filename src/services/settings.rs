@@ -42,6 +42,14 @@ fn default_hook_max_attempts() -> i32 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StatusDefinition {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub public: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FormSettings {
     #[serde(default)]
     pub cap_enabled: bool,
@@ -55,6 +63,14 @@ pub struct FormSettings {
     pub success_redirect_url: String,
     #[serde(default)]
     pub hooks: Vec<HookSettings>,
+    #[serde(default = "crate::services::statuses::default_definitions")]
+    pub statuses: Vec<StatusDefinition>,
+    #[serde(default)]
+    pub public_results: bool,
+    #[serde(default)]
+    pub hook_on_approve_status: String,
+    #[serde(default)]
+    pub hook_on_reject_status: String,
 }
 
 impl Default for FormSettings {
@@ -66,6 +82,10 @@ impl Default for FormSettings {
             honeypot: default_honeypot(),
             success_redirect_url: String::new(),
             hooks: Vec::new(),
+            statuses: crate::services::statuses::default_definitions(),
+            public_results: false,
+            hook_on_approve_status: String::new(),
+            hook_on_reject_status: String::new(),
         }
     }
 }

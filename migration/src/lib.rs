@@ -8,6 +8,7 @@ mod m20261207_000002_audit;
 mod m20261207_000003_email_outbox;
 mod m20261207_000004_email_html;
 mod m20261208_000005_submission_hooks;
+mod m20261208_000006_admin_api_tokens;
 
 pub struct Migrator;
 
@@ -20,6 +21,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261207_000003_email_outbox::Migration),
             Box::new(m20261207_000004_email_html::Migration),
             Box::new(m20261208_000005_submission_hooks::Migration),
+            Box::new(m20261208_000006_admin_api_tokens::Migration),
         ]
     }
 }

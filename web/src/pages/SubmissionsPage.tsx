@@ -11,7 +11,6 @@ import {
   hookStatusLabel,
   statusBadgeClass,
   statusLabel,
-  SUBMISSION_STATUS_OPTIONS,
 } from '../lib/format';
 import type { SubmissionsListResponse } from '../lib/types';
 
@@ -47,8 +46,11 @@ export function SubmissionsPage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    if (data?.statuses && data.statuses.length > 0 && !data.statuses.some((s) => s.key === bulkAction)) {
+      setBulkAction(data.statuses[0].key);
+    }
     setSearchInput(qParam);
-  }, [qParam]);
+  }, [qParam, data, bulkAction]);
 
   const load = useCallback(
     async (background = false) => {
@@ -92,6 +94,7 @@ export function SubmissionsPage() {
   };
 
   const rows = data?.submissions ?? [];
+  const statusOptions = data?.statuses ?? [];
   const allChecked = rows.length > 0 && rows.every((r) => selected.has(r.id));
 
   const toggleAll = () => {
@@ -195,12 +198,12 @@ export function SubmissionsPage() {
               >
                 全部
               </button>
-              {SUBMISSION_STATUS_OPTIONS.map((opt) => (
+              {statusOptions.map((opt) => (
                 <button
-                  key={opt.value}
+                  key={opt.key}
                   type="button"
-                  className={`pill${statusFilter === opt.value ? ' active' : ''}`}
-                  onClick={() => updateParams({ status: opt.value })}
+                  className={`pill${statusFilter === opt.key ? ' active' : ''}`}
+                  onClick={() => updateParams({ status: opt.key })}
                 >
                   {opt.label}
                 </button>
@@ -247,10 +250,11 @@ export function SubmissionsPage() {
             value={bulkAction}
             onChange={(e) => setBulkAction(e.target.value)}
           >
-            <option value="read">标记为已读</option>
-            <option value="handled">标记为已处理</option>
-            <option value="archived">标记为已归档</option>
-            <option value="new">标记为未读</option>
+            {statusOptions.map((opt) => (
+              <option key={opt.key} value={opt.key}>
+                标记为{opt.label}
+              </option>
+            ))}
             <option value="hook_approve">审核：批量通过</option>
             <option value="hook_reject">审核：批量拒绝</option>
             <option value="hook_retry">审核：批量重试 Hook</option>
@@ -319,7 +323,7 @@ export function SubmissionsPage() {
                     </td>
                     <td>
                       <span className={statusBadgeClass(row.status)}>
-                        {statusLabel(row.status)}
+                        {row.status_label || statusLabel(row.status)}
                       </span>
                     </td>
                     <td>

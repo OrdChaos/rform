@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
@@ -10,11 +10,14 @@ use chrono::Utc;
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::models::{forms, submissions};
-use crate::services::{challenge, email, hooks, ratelimit, schema, settings::FormSettings};
+use crate::services::{
+    api_tokens, challenge, email, hooks, ratelimit, schema, settings::FormSettings, statuses,
+};
 
 const MAX_BODY: usize = 16 * 1024;
 
@@ -22,6 +25,8 @@ pub fn routes() -> Routes {
     Routes::new()
         .get("/api/forms/{slug}", form_meta)
         .options("/api/forms/{slug}", preflight)
+        .get("/api/forms/{slug}/results", results)
+        .options("/api/forms/{slug}/results", preflight)
         .post("/api/forms/{slug}/submit", submit)
         .options("/api/forms/{slug}/submit", preflight)
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -63,7 +68,7 @@ fn apply_cors_headers(response: &mut Response, request_headers: &HeaderMap, env:
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("content-type"),
+            HeaderValue::from_static("content-type, authorization"),
         );
         headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -111,6 +116,230 @@ fn wants_redirect(content_type: &str, headers: &HeaderMap, redirect_url: &str) -
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     !accept.contains("application/json")
+}
+
+#[derive(Deserialize, Default)]
+struct ResultsQuery {
+    page: Option<u64>,
+    limit: Option<u64>,
+    status: Option<String>,
+}
+
+fn results_json_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let mut response = json_error(status, code, message, None);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn results(
+    State(ctx): State<AppContext>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+    Query(query): Query<ResultsQuery>,
+) -> Response {
+    let mut response = results_inner(&ctx, &slug, &headers, remote, query).await;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+async fn results_inner(
+    ctx: &AppContext,
+    slug: &str,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+    query: ResultsQuery,
+) -> Response {
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(&format!("results:{ip}"), 120, Duration::from_secs(60)) {
+        return results_json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+        );
+    }
+
+    let token = match api_tokens::bearer(headers) {
+        Some(raw) => match api_tokens::authenticate(&ctx.db, &raw).await {
+            Ok(Some(auth)) => Some(auth),
+            Ok(None) => {
+                return results_json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "invalid or expired token",
+                )
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "api token authentication failed");
+                return results_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "authentication failed",
+                );
+            }
+        },
+        None => None,
+    };
+
+    let (authenticated, include_admin_fields) = match token.as_ref() {
+        Some(auth) => {
+            if !api_tokens::has_scope(&auth.token, api_tokens::SCOPE_RESULTS_READ) {
+                return results_json_error(
+                    StatusCode::FORBIDDEN,
+                    "insufficient_scope",
+                    "token lacks results:read",
+                );
+            }
+            (
+                true,
+                api_tokens::has_scope(&auth.token, api_tokens::SCOPE_RESULTS_ADMIN_FIELDS),
+            )
+        }
+        None => (false, false),
+    };
+
+    let Some(form) = forms::Entity::find()
+        .filter(forms::Column::Slug.eq(slug))
+        .one(&ctx.db)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form not found");
+    };
+    if !form.is_active {
+        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form not found");
+    }
+    let settings = FormSettings::from_value(&form.settings);
+    if !settings.public_results {
+        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form not found");
+    }
+
+    let status_views = statuses::views(&settings);
+    let visible_statuses: Vec<String> = status_views
+        .iter()
+        .filter(|status| authenticated || status.public)
+        .map(|status| status.key.clone())
+        .collect();
+    if visible_statuses.is_empty() {
+        return results_json_error(StatusCode::OK, "empty", "no public results");
+    }
+    let exposed_statuses: Vec<&statuses::StatusView> = status_views
+        .iter()
+        .filter(|status| authenticated || status.public)
+        .collect();
+
+    let status_filter = query.status.unwrap_or_default().trim().to_string();
+    if !status_filter.is_empty() && !visible_statuses.iter().any(|s| s == &status_filter) {
+        return results_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_status",
+            "status is not visible",
+        );
+    }
+
+    let schema = schema::parse_schema(&form.schema).ok();
+    let public_fields: Vec<&schema::Field> = schema
+        .as_ref()
+        .map(|s| {
+            s.fields
+                .iter()
+                .filter(|f| include_admin_fields || !f.admin_only)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let page = query.page.unwrap_or(1).max(1);
+    let mut base = submissions::Entity::find()
+        .filter(submissions::Column::FormId.eq(form.id.clone()))
+        .filter(submissions::Column::Status.is_in(visible_statuses));
+    if !status_filter.is_empty() {
+        base = base.filter(submissions::Column::Status.eq(status_filter));
+    }
+    let total_count = match base.clone().count(&ctx.db).await {
+        Ok(count) => count,
+        Err(e) => {
+            tracing::warn!(error = %e, "public results count failed");
+            return results_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "could not load results",
+            );
+        }
+    };
+    let total_pages = total_count.div_ceil(limit).max(1);
+    let page = page.min(total_pages.max(1));
+    let offset = (page - 1) * limit;
+    let rows = match base
+        .order_by_desc(submissions::Column::CreatedAt)
+        .offset(offset)
+        .limit(limit)
+        .all(&ctx.db)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "public results query failed");
+            return results_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "could not load results",
+            );
+        }
+    };
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let payload = row.payload.as_object().cloned().unwrap_or_default();
+            let mut fields = Map::new();
+            for field in &public_fields {
+                if let Some(value) = payload.get(&field.name) {
+                    if !value.is_null() {
+                        fields.insert(field.name.clone(), value.clone());
+                    }
+                }
+            }
+            json!({
+                "id": row.id,
+                "created_at": row.created_at,
+                "status": row.status,
+                "status_label": statuses::label(&settings, &row.status),
+                "fields": fields,
+            })
+        })
+        .collect();
+
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "form": {
+                "id": form.id,
+                "slug": form.slug,
+                "name": form.name,
+                "description": form.description,
+            },
+            "authenticated": authenticated,
+            "restricted_fields": include_admin_fields,
+            "statuses": exposed_statuses,
+            "results": items,
+            "pagination": {
+                "page": page,
+                "page_size": limit,
+                "total_pages": total_pages,
+                "total_count": total_count,
+            },
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn form_meta(
@@ -163,6 +392,14 @@ async fn form_meta_inner(
             );
         }
     };
+    let mut public_schema = form.schema.clone();
+    if let Some(fields) = public_schema
+        .get_mut("fields")
+        .and_then(Value::as_array_mut)
+    {
+        fields.retain(|field| field.get("admin_only").and_then(Value::as_bool) != Some(true));
+    }
+
     let challenge = provider.map(|p| p.public_config()).unwrap_or(Value::Null);
     (
         StatusCode::OK,
@@ -171,7 +408,12 @@ async fn form_meta_inner(
             "slug": form.slug,
             "name": form.name,
             "description": form.description,
-            "schema": form.schema,
+            "schema": public_schema,
+            "public_results": settings.public_results,
+            "statuses": statuses::views(&settings)
+                .into_iter()
+                .filter(|status| status.public)
+                .collect::<Vec<_>>(),
             "challenge": challenge,
         })),
     )

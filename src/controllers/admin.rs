@@ -19,6 +19,7 @@ use time::Duration as CookieDuration;
 use uuid::Uuid;
 
 use crate::models::{admins, audit_logs, email_outbox, forms, hook_jobs, sessions, submissions};
+use crate::services::api_tokens;
 use crate::services::auth::{
     constant_time_eq, hash_password_async, hash_token, random_hex, verify_password_timing_safe,
 };
@@ -26,7 +27,9 @@ use crate::services::email;
 use crate::services::hooks;
 use crate::services::ratelimit;
 use crate::services::schema::{parse_schema, Field, FormSchema};
-use crate::services::settings::{validate_redirect_url, FormSettings, HookSettings};
+use crate::services::settings::{
+    validate_redirect_url, FormSettings, HookSettings, StatusDefinition,
+};
 
 const SESSION_COOKIE: &str = "rform_session";
 const SESSION_COOKIE_PATH: &str = "/api/admin";
@@ -334,6 +337,8 @@ struct FieldDto {
     max_length: usize,
     #[serde(default)]
     options: Vec<String>,
+    #[serde(default)]
+    admin_only: bool,
 }
 
 fn default_field_kind() -> String {
@@ -353,6 +358,7 @@ impl From<&Field> for FieldDto {
             required: field.required,
             max_length: field.max_length,
             options: field.options.clone(),
+            admin_only: field.admin_only,
         }
     }
 }
@@ -415,6 +421,7 @@ fn validate_fields_dto(
             required: row.required,
             max_length: row.max_length.clamp(1, 20_000),
             options,
+            admin_only: row.admin_only,
         });
     }
 
@@ -498,6 +505,9 @@ fn validate_form_inputs(
         return Some("不支持的验证方式".to_string());
     }
     if let Err(e) = crate::services::settings::validate_hooks(&mut settings.hooks) {
+        return Some(e);
+    }
+    if let Err(e) = crate::services::statuses::validate(settings) {
         return Some(e);
     }
     None
@@ -643,6 +653,9 @@ pub fn routes() -> Routes {
         .post("/api/admin/logout", api_logout)
         .post("/api/admin/logout-all", api_logout_all)
         .post("/api/admin/account/password", api_password_update)
+        .get("/api/admin/tokens", api_tokens_index)
+        .post("/api/admin/tokens", api_token_create)
+        .delete("/api/admin/tokens/{id}", api_token_revoke)
         .get("/api/admin/forms", api_forms_index)
         .post("/api/admin/forms", api_form_create)
         .get("/api/admin/forms/{id}", api_form_show)
@@ -678,6 +691,103 @@ async fn root_home() -> Result<Response> {
 }
 
 // ---------------------------------------------------------------------------
+// Admin API tokens
+// ---------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct TokenCreateBody {
+    name: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    expires_days: Option<i64>,
+}
+
+async fn api_tokens_index(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
+    let Some((admin, _session)) = current_admin(&ctx, &jar).await else {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    };
+    let rows = match api_tokens::list(&ctx.db, &admin.id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "list api tokens failed");
+            return Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "读取 Token 失败",
+            ));
+        }
+    };
+    Ok(api_ok(json!({
+        "tokens": rows.iter().map(api_tokens::public_json).collect::<Vec<_>>(),
+        "available_scopes": api_tokens::ALL_SCOPES,
+    })))
+}
+
+async fn api_token_create(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(body): Json<TokenCreateBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let (model, raw) = match api_tokens::create(
+        &ctx.db,
+        &admin.id,
+        &body.name,
+        &body.scopes,
+        body.expires_days,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e)),
+    };
+    audit(
+        &ctx,
+        &admin.id,
+        "create",
+        "api_token",
+        Some(&model.id),
+        Some(&format!("name={}", model.name)),
+    )
+    .await;
+    Ok(json_response(
+        StatusCode::CREATED,
+        json!({
+            "ok": true,
+            "token": raw,
+            "record": api_tokens::public_json(&model),
+        }),
+    ))
+}
+
+async fn api_token_revoke(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    match api_tokens::revoke(&ctx.db, &admin.id, &id).await {
+        Ok(true) => {
+            audit(&ctx, &admin.id, "revoke", "api_token", Some(&id), None).await;
+            Ok(api_ok(json!({ "ok": true })))
+        }
+        Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "Token 不存在")),
+        Err(e) => {
+            tracing::warn!(error = %e, "revoke api token failed");
+            Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "吊销 Token 失败",
+            ))
+        }
+    }
+}
+
 // Auth & Account
 // ---------------------------------------------------------------------------
 
@@ -1006,9 +1116,14 @@ fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {
                 "honeypot": settings.honeypot,
                 "success_redirect_url": settings.success_redirect_url,
                 "hooks": settings.hooks,
+                "statuses": settings.statuses,
+                "public_results": settings.public_results,
+                "hook_on_approve_status": settings.hook_on_approve_status,
+                "hook_on_reject_status": settings.hook_on_reject_status,
             },
         },
         "snippets": snippets,
+        "statuses": crate::services::statuses::views(&settings),
     })
 }
 
@@ -1038,6 +1153,14 @@ struct FormSettingsInput {
     success_redirect_url: String,
     #[serde(default)]
     hooks: Vec<HookSettings>,
+    #[serde(default = "crate::services::statuses::default_definitions")]
+    statuses: Vec<StatusDefinition>,
+    #[serde(default)]
+    public_results: bool,
+    #[serde(default)]
+    hook_on_approve_status: String,
+    #[serde(default)]
+    hook_on_reject_status: String,
 }
 
 #[derive(Deserialize)]
@@ -1072,6 +1195,10 @@ fn prepare_form_upsert(
         },
         success_redirect_url: body.settings.success_redirect_url.trim().to_string(),
         hooks: body.settings.hooks,
+        statuses: body.settings.statuses,
+        public_results: body.settings.public_results,
+        hook_on_approve_status: body.settings.hook_on_approve_status.trim().to_string(),
+        hook_on_reject_status: body.settings.hook_on_reject_status.trim().to_string(),
     };
 
     if let Some(err) =
@@ -1318,7 +1445,9 @@ async fn api_submissions_index(
         .status
         .as_deref()
         .map(str::trim)
-        .filter(|s| ["new", "read", "handled", "archived"].contains(s))
+        .filter(|s| {
+            crate::services::statuses::allowed(&FormSettings::from_value(&form.settings), s)
+        })
         .unwrap_or("")
         .to_string();
     let hook_status_filter = query
@@ -1380,6 +1509,7 @@ async fn api_submissions_index(
         (page, total_pages, total_count, rows)
     };
 
+    let settings = FormSettings::from_value(&form.settings);
     let parsed_schema = parse_schema(&form.schema).ok();
     let display_rows: Vec<Value> = rows
         .into_iter()
@@ -1388,6 +1518,7 @@ async fn api_submissions_index(
             json!({
                 "id": item.id,
                 "status": item.status,
+                "status_label": crate::services::statuses::label(&settings, &item.status),
                 "hook_status": item.hook_status,
                 "ip": item.ip,
                 "created_at": item.created_at,
@@ -1403,6 +1534,7 @@ async fn api_submissions_index(
             "slug": form.slug,
             "is_active": form.is_active,
         },
+        "statuses": crate::services::statuses::views(&settings),
         "submissions": display_rows,
         "pagination": pagination_json(page, total_pages, total_count),
     })))
@@ -1448,11 +1580,9 @@ async fn api_submissions_export(
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
 
-    let status_filter = query
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| ["new", "read", "handled", "archived"].contains(s));
+    let status_filter = query.status.as_deref().map(str::trim).filter(|s| {
+        crate::services::statuses::allowed(&FormSettings::from_value(&form.settings), s)
+    });
     let hook_status_filter = query.hook_status.as_deref().map(str::trim).filter(|s| {
         [
             "none",
@@ -1607,9 +1737,16 @@ async fn api_submissions_bulk(
         return Ok(api_error(StatusCode::BAD_REQUEST, "请至少选择一条记录"));
     }
 
+    let Some(form) = forms::Entity::find_by_id(form_id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
+    };
+    let settings = FormSettings::from_value(&form.settings);
     let action = body.action.trim();
     match action {
-        "new" | "read" | "handled" | "archived" => {
+        _ if crate::services::statuses::allowed(&settings, action) => {
             submissions::Entity::update_many()
                 .col_expr(submissions::Column::Status, Expr::value(action.to_string()))
                 .col_expr(submissions::Column::UpdatedAt, Expr::value(Utc::now()))
@@ -1771,7 +1908,6 @@ async fn api_submission_lookup(
         .map(|item| {
             json!({
                 "id": item.id,
-                "status": item.status,
                 "hook_status": item.hook_status,
                 "created_at": item.created_at,
             })
@@ -1887,6 +2023,28 @@ async fn submission_detail_payload(
             })
         })
         .collect();
+    let payload_map = submission.payload.as_object().cloned().unwrap_or_default();
+    let admin_fields: Vec<Value> = crate::services::schema::parse_schema(&form.schema)
+        .map(|schema| {
+            schema
+                .fields
+                .iter()
+                .filter(|field| field.admin_only)
+                .map(|field| {
+                    json!({
+                        "name": field.name,
+                        "label": field.label_or_name(),
+                        "kind": field.kind,
+                        "required": field.required,
+                        "max_length": field.max_length,
+                        "options": field.options,
+                        "value": payload_map.get(&field.name).cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let form_settings = FormSettings::from_value(&form.settings);
     let has_enabled_hooks = form_settings.enabled_hooks().next().is_some();
 
@@ -1895,6 +2053,7 @@ async fn submission_detail_payload(
             "id": submission.id,
             "form_id": submission.form_id,
             "status": submission.status,
+            "status_label": crate::services::statuses::label(&form_settings, &submission.status),
             "hook_status": submission.hook_status,
             "ip": submission.ip,
             "user_agent": submission.user_agent,
@@ -1911,6 +2070,8 @@ async fn submission_detail_payload(
         "payload_rows": payload_rows,
         "hook_jobs": job_rows,
         "has_enabled_hooks": has_enabled_hooks,
+        "statuses": crate::services::statuses::views(&form_settings),
+        "admin_fields": admin_fields,
     }))
 }
 
@@ -1940,6 +2101,7 @@ async fn api_submission_show(
 struct SubmissionUpdateBody {
     status: Option<String>,
     notes: Option<String>,
+    payload: Option<Map<String, Value>>,
 }
 
 async fn api_submission_update(
@@ -1959,9 +2121,35 @@ async fn api_submission_update(
     else {
         return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
+    let Some(form) = forms::Entity::find_by_id(existing.form_id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "所属表单不存在"));
+    };
+    let settings = FormSettings::from_value(&form.settings);
     let status = body.status.unwrap_or_else(|| existing.status.clone());
-    if !["new", "read", "handled", "archived"].contains(&status.as_str()) {
+    if !crate::services::statuses::allowed(&settings, &status) {
         return Ok(api_error(StatusCode::BAD_REQUEST, "无效状态"));
+    }
+    let mut payload_value = existing.payload.clone();
+    if let Some(changes) = body.payload {
+        let schema = match crate::services::schema::parse_schema(&form.schema) {
+            Ok(schema) => schema,
+            Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e)),
+        };
+        let mut merged = existing.payload.as_object().cloned().unwrap_or_default();
+        for (key, value) in changes {
+            if value.is_null() {
+                merged.remove(&key);
+            } else {
+                merged.insert(key, value);
+            }
+        }
+        match crate::services::schema::validate_and_sanitize_payload_for_admin(&schema, &merged) {
+            Ok(clean) => payload_value = Value::Object(clean),
+            Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e.message)),
+        }
     }
     let notes = body
         .notes
@@ -1977,6 +2165,7 @@ async fn api_submission_update(
     let mut active: submissions::ActiveModel = existing.into();
     active.status = Set(status.clone());
     active.notes = Set(Some(notes).filter(|v| !v.trim().is_empty()));
+    active.payload = Set(payload_value);
     active.updated_at = Set(Utc::now());
     let updated = active.update(&ctx.db).await?;
 

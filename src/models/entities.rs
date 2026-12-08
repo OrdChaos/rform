@@ -183,3 +183,28 @@ pub mod email_outbox {
 
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+pub mod admin_api_tokens {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "admin_api_tokens")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub admin_id: String,
+        pub name: String,
+        #[serde(skip_serializing)]
+        pub token_hash: String,
+        pub scopes: Json,
+        pub expires_at: Option<DateTimeUtc>,
+        pub created_at: DateTimeUtc,
+        pub last_used_at: Option<DateTimeUtc>,
+        pub revoked_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

@@ -225,3 +225,111 @@ Cap 的 secret 仍然只从环境变量读取。
 - Hook 只能返回审核决定，不能直接改写提交字段。
 - XSS 仍按字段类型处理：纯文本由 Tera 转义，URL 做协议校验；如果未来支持富文本字段，应再加 HTML allowlist sanitizer。
 - Hook 配置不支持上传/执行任意代码，只能使用内置类型。
+
+## 每表单状态
+
+内置状态固定为：
+
+```text
+new       未读
+archived  已归档
+```
+
+其余状态通过表单配置：
+
+```json
+{
+  "statuses": [
+    {"key": "published", "label": "已公开", "public": true},
+    {"key": "hidden", "label": "已隐藏", "public": false}
+  ]
+}
+```
+
+- 状态 key 只能使用小写字母、数字、`_`、`-`
+- `new` / `archived` 不能重复定义
+- `public: true` 的状态才会出现在匿名公开结果中
+- 内置状态不能设置为公开
+
+Hook 不能直接写任意状态。表单可以配置安全映射：
+
+```json
+{
+  "hook_on_approve_status": "published",
+  "hook_on_reject_status": "hidden"
+}
+```
+
+外部 Hook 只返回审核决定，由 rform 核心在映射合法时更新状态。
+
+## 字段级管理员权限
+
+字段 schema 支持：
+
+```json
+{
+  "name": "internal_note",
+  "label": "内部备注",
+  "type": "text",
+  "required": false,
+  "admin_only": true
+}
+```
+
+- 公开提交不会接收或要求 `admin_only` 字段
+- 公开元数据接口不会返回这些字段
+- 管理员可以在提交详情中补填
+- 公开结果 API 默认不返回这些字段
+
+## 公开结果 API
+
+首先在表单设置中启用：
+
+```json
+{
+  "public_results": true,
+  "statuses": [
+    {"key": "published", "label": "已公开", "public": true}
+  ]
+}
+```
+
+接口：
+
+```http
+GET /api/forms/{slug}/results?page=1&limit=20&status=published
+```
+
+匿名请求只返回：
+
+- `public: true` 的状态
+- 非 `admin_only` 字段
+- 不返回 IP、User-Agent、内部备注或管理员字段
+
+管理员 Token：
+
+```http
+Authorization: Bearer rform_pat_...
+```
+
+Token 通过后台 `/admin/account` 创建，仅显示一次。权限：
+
+```text
+results:read          读取所有状态
+results:admin_fields  额外读取 admin_only 字段（必须同时有 results:read）
+```
+
+Token 只对公开结果 API 有效，不能调用 `/api/admin/*` 的写接口，也不会使用浏览器 Session Cookie。
+
+```bash
+curl -H "Authorization: Bearer rform_pat_..." \
+  "https://statistics.ordchaos.com/api/forms/comment-report/results?page=1"
+```
+
+安全约束：
+
+- Token 只存 SHA-256 哈希，明文只在创建时返回一次
+- Token 可设置过期时间并随时吊销
+- 公开结果接口有 IP 限流
+- 跨域只允许 `CORS_ALLOW_ORIGINS` 配置的站点
+- 无效 Token 返回 401，不会静默降级成匿名
