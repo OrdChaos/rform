@@ -189,13 +189,25 @@ fn attach_legacy_cookie_clear(ctx: &AppContext, mut response: Response) -> Respo
 }
 
 fn same_origin_ok(headers: &HeaderMap) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    let fetch_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    if let Some(site) = fetch_site {
         if !matches!(site, "same-origin" | "none") {
             return false;
         }
     }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        // Browsers may send `Origin: null` on same-origin form POSTs when
+        // `Referrer-Policy: no-referrer` is active; only permit this when
+        // Fetch Metadata explicitly confirms `same-origin`.
+        if origin == "null" {
+            return fetch_site == Some("same-origin");
+        }
+        let host_header = headers
+            .get("x-forwarded-host")
+            .filter(|_| crate::services::cap::env_bool("TRUST_PROXY", false))
+            .or_else(|| headers.get(header::HOST))
+            .and_then(|v| v.to_str().ok());
+        if let Some(host) = host_header {
             let Ok(parsed) = url::Url::parse(origin) else {
                 return false;
             };
