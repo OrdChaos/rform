@@ -1261,20 +1261,50 @@ details.collapsible > .collapsible-body {
   }
 }
 
-.status-form-grid {
-  margin-top: 1rem;
+.col-admin {
+  width: 84px;
+  text-align: center;
+}
+
+.kv-key-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .admin-fields {
-  border: 1px dashed var(--border);
-  border-radius: 8px;
-  padding: 0.75rem;
-  display: grid;
-  gap: 0.65rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .admin-fields-title {
   font-weight: 600;
-  color: var(--text-muted);
-  font-size: 0.85rem;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.token-reveal {
+  border: 1px solid var(--success-border);
+  background: var(--success-bg);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.token-reveal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: var(--success);
+  font-size: 13px;
 }

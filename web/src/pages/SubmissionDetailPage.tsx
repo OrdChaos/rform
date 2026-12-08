@@ -9,9 +9,12 @@ import {
   hookStatusLabel,
   statusBadgeClass,
   statusLabel,
-
 } from '../lib/format';
-import type { SubmissionDetailResponse } from '../lib/types';
+import type { AdminFieldItem, SubmissionDetailResponse } from '../lib/types';
+
+function toAdminFieldMap(fields: AdminFieldItem[] | undefined): Record<string, unknown> {
+  return Object.fromEntries((fields ?? []).map((field) => [field.name, field.value]));
+}
 
 export function SubmissionDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -24,31 +27,38 @@ export function SubmissionDetailPage() {
   const [loading, setLoading] = useState(!cached);
   const [error, setError] = useState('');
 
-  const [status, setStatus] = useState(cached?.submission.status ?? 'read');
+  const [status, setStatus] = useState(cached?.submission.status ?? 'new');
   const [notes, setNotes] = useState(cached?.submission.notes ?? '');
-  const [adminFieldValues, setAdminFieldValues] = useState<Record<string, unknown>>({});
+  const [adminFieldValues, setAdminFieldValues] = useState<Record<string, unknown>>(() =>
+    toAdminFieldMap(cached?.admin_fields)
+  );
   const [saving, setSaving] = useState(false);
   const [hookBusy, setHookBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  const applyDetail = useCallback(
+    (res: SubmissionDetailResponse) => {
+      setDetail(res);
+      setStatus(res.submission.status);
+      setNotes(res.submission.notes);
+      setAdminFieldValues(toAdminFieldMap(res.admin_fields));
+      setCached(cacheKey, res);
+    },
+    [cacheKey]
+  );
 
   const load = useCallback(async () => {
     if (!id) return;
     setError('');
     try {
       const res = await apiFetch<SubmissionDetailResponse>(`/api/admin/submissions/${id}`);
-      setDetail(res);
-      setStatus(res.submission.status);
-      setNotes(res.submission.notes);
-      setAdminFieldValues(
-        Object.fromEntries((res.admin_fields ?? []).map((field) => [field.name, field.value]))
-      );
-      setCached(cacheKey, res);
+      applyDetail(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载提交详情失败');
     } finally {
       setLoading(false);
     }
-  }, [id, cacheKey]);
+  }, [id, applyDetail]);
 
   useEffect(() => {
     void load();
@@ -59,23 +69,16 @@ export function SubmissionDetailPage() {
     if (!id || !detail) return;
     setSaving(true);
     try {
-      const res = await apiFetch<{
-        submission: { status: string; notes: string; updated_at: string };
-      }>(`/api/admin/submissions/${id}`, {
+      const hasAdminFields = (detail.admin_fields ?? []).length > 0;
+      const body: Record<string, unknown> = { status, notes };
+      if (hasAdminFields) {
+        body.payload = adminFieldValues;
+      }
+      const res = await apiFetch<SubmissionDetailResponse>(`/api/admin/submissions/${id}`, {
         method: 'PATCH',
-        body: { status, notes, payload: adminFieldValues },
+        body,
       });
-      const updated: SubmissionDetailResponse = {
-        ...detail,
-        submission: {
-          ...detail.submission,
-          status: res.submission.status,
-          notes: res.submission.notes,
-          updated_at: res.submission.updated_at,
-        },
-      };
-      setDetail(updated);
-      setCached(cacheKey, updated);
+      applyDetail(res);
       invalidateCache(`subs:${detail.form.id}:`);
       invalidateCache('forms:');
       notify('已保存状态与备注');
@@ -97,8 +100,7 @@ export function SubmissionDetailPage() {
         method: 'POST',
         body: { decision },
       });
-      setDetail(res);
-      setCached(cacheKey, res);
+      applyDetail(res);
       invalidateCache(`subs:${detail.form.id}:`);
       invalidateCache('forms:');
       invalidateCache('hooks:');
@@ -204,7 +206,10 @@ export function SubmissionDetailPage() {
                 payload_rows.map((row) => (
                   <div key={row.name} className="kv-row">
                     <div className="kv-key">
-                      <div>{row.label}</div>
+                      <div className="kv-key-head">
+                        <span>{row.label}</span>
+                        {row.admin_only && <span className="badge">仅管理员</span>}
+                      </div>
                       <div className="mono">{row.name}</div>
                     </div>
                     <div className="kv-val">{row.value}</div>
@@ -228,58 +233,90 @@ export function SubmissionDetailPage() {
               <h2 className="card-title">处理状态与备注</h2>
             </div>
             <form className="card-body form-stack" onSubmit={(e) => void handleSave(e, false)}>
-              {((detail.admin_fields ?? []).length > 0) && (
+              {(detail.admin_fields ?? []).length > 0 && (
                 <div className="admin-fields">
                   <div className="admin-fields-title">管理员字段</div>
                   {(detail.admin_fields ?? []).map((field) => (
                     <div className="field" key={field.name}>
-                      <label htmlFor={`admin-${field.name}`}>
-                        {field.label}
-                        {field.required ? ' *' : ''}
-                      </label>
                       {field.kind === 'checkbox' ? (
-                        <input
-                          id={`admin-${field.name}`}
-                          type="checkbox"
-                          checked={Boolean(adminFieldValues[field.name])}
-                          onChange={(e) =>
-                            setAdminFieldValues((prev) => ({
-                              ...prev,
-                              [field.name]: e.target.checked,
-                            }))
-                          }
-                        />
-                      ) : field.kind === 'select' ? (
-                        <select
-                          id={`admin-${field.name}`}
-                          className="select"
-                          value={String(adminFieldValues[field.name] ?? '')}
-                          onChange={(e) =>
-                            setAdminFieldValues((prev) => ({
-                              ...prev,
-                              [field.name]: e.target.value,
-                            }))
-                          }
-                        >
-                          <option value="">—</option>
-                          {field.options.map((option) => (
-                            <option key={option} value={option}>{option}</option>
-                          ))}
-                        </select>
+                        <label className="checkbox-row" htmlFor={`admin-${field.name}`}>
+                          <input
+                            id={`admin-${field.name}`}
+                            type="checkbox"
+                            checked={Boolean(adminFieldValues[field.name])}
+                            onChange={(e) =>
+                              setAdminFieldValues((prev) => ({
+                                ...prev,
+                                [field.name]: e.target.checked,
+                              }))
+                            }
+                          />
+                          <span>
+                            {field.label}
+                            {field.required ? ' *' : ''}
+                          </span>
+                        </label>
                       ) : (
-                        <input
-                          id={`admin-${field.name}`}
-                          className="input"
-                          type={field.kind === 'email' ? 'email' : field.kind === 'url' ? 'url' : 'text'}
-                          maxLength={field.max_length}
-                          value={String(adminFieldValues[field.name] ?? '')}
-                          onChange={(e) =>
-                            setAdminFieldValues((prev) => ({
-                              ...prev,
-                              [field.name]: e.target.value,
-                            }))
-                          }
-                        />
+                        <>
+                          <label htmlFor={`admin-${field.name}`}>
+                            {field.label}
+                            {field.required ? ' *' : ''}
+                          </label>
+                          {field.kind === 'select' ? (
+                            <select
+                              id={`admin-${field.name}`}
+                              className="select"
+                              value={String(adminFieldValues[field.name] ?? '')}
+                              onChange={(e) =>
+                                setAdminFieldValues((prev) => ({
+                                  ...prev,
+                                  [field.name]: e.target.value,
+                                }))
+                              }
+                            >
+                              <option value="">—</option>
+                              {field.options.map((option) => (
+                                <option key={option} value={option}>
+                                  {option}
+                                </option>
+                              ))}
+                            </select>
+                          ) : field.kind === 'textarea' ? (
+                            <textarea
+                              id={`admin-${field.name}`}
+                              className="textarea"
+                              rows={3}
+                              maxLength={field.max_length}
+                              value={String(adminFieldValues[field.name] ?? '')}
+                              onChange={(e) =>
+                                setAdminFieldValues((prev) => ({
+                                  ...prev,
+                                  [field.name]: e.target.value,
+                                }))
+                              }
+                            />
+                          ) : (
+                            <input
+                              id={`admin-${field.name}`}
+                              className="input"
+                              type={
+                                field.kind === 'email'
+                                  ? 'email'
+                                  : field.kind === 'url'
+                                    ? 'url'
+                                    : 'text'
+                              }
+                              maxLength={field.max_length}
+                              value={String(adminFieldValues[field.name] ?? '')}
+                              onChange={(e) =>
+                                setAdminFieldValues((prev) => ({
+                                  ...prev,
+                                  [field.name]: e.target.value,
+                                }))
+                              }
+                            />
+                          )}
+                        </>
                       )}
                     </div>
                   ))}

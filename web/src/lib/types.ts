@@ -49,10 +49,11 @@ export interface FieldItem {
 
 export interface HookConfig {
   id: string;
-  type: 'llm' | 'http';
+  type: 'openai_compatible' | 'http_json';
   enabled: boolean;
-  on_error: 'needs_review' | 'approve' | 'reject';
-  timeout_secs: number;
+  required: boolean;
+  timeout_ms: number;
+  max_attempts: number;
   config: Record<string, unknown>;
 }
 
@@ -90,6 +91,7 @@ export interface FormDetail {
 export interface FormSnippets {
   meta_url: string;
   submit_url: string;
+  results_url?: string;
   html: string;
   fetch: string;
 }
@@ -126,6 +128,7 @@ export interface PayloadRow {
   name: string;
   label: string;
   kind: string;
+  admin_only?: boolean;
   value: string;
 }
 
@@ -237,6 +240,7 @@ export interface ApiTokenRecord {
   expires_at: string | null;
   last_used_at: string | null;
   revoked: boolean;
+  expired?: boolean;
 }
 
 export interface ApiTokensResponse {

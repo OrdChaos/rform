@@ -46,11 +46,20 @@ export function SubmissionsPage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (data?.statuses && data.statuses.length > 0 && !data.statuses.some((s) => s.key === bulkAction)) {
+    setSearchInput(qParam);
+  }, [qParam]);
+
+  useEffect(() => {
+    const staticBulkActions = new Set(['hook_approve', 'hook_reject', 'hook_retry', 'delete']);
+    if (
+      data?.statuses &&
+      data.statuses.length > 0 &&
+      !staticBulkActions.has(bulkAction) &&
+      !data.statuses.some((s) => s.key === bulkAction)
+    ) {
       setBulkAction(data.statuses[0].key);
     }
-    setSearchInput(qParam);
-  }, [qParam, data, bulkAction]);
+  }, [data, bulkAction]);
 
   const load = useCallback(
     async (background = false) => {
