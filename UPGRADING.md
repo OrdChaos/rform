@@ -211,6 +211,7 @@ LOGIN_GLOBAL_PER_MIN=300
 - **组收件箱分页**：支持 `?cursor=<next_cursor>` 的 keyset 分页（按 `created_at,id` 倒序），避免深页 `OFFSET` 与重复 `COUNT(*)`；支持搜索提交内容、ID、IP 与备注。
 - **表单计数**：`forms.submission_count/pending_count/last_submission_at` 为冗余计数，提交、状态变更、删除、Hook 审核和保留期清理都会维护；`FORM_COUNTER_RECONCILE_HOURS`（默认 24，0 关闭）定期分批对账，`POST /api/admin/forms/{id}/reconcile-counters` 可手动修复单个表单。
 - **表单列表分页**：组内表单列表同样支持 `?cursor=<next_cursor>` keyset 分页；模板任务历史可通过 `GET .../template/jobs?page=` 查看（20 条/页）。
+- **管理端表单列表**：`GET /api/admin/forms?page=&q=&include_grouped=` 每页 50 条，返回 `pagination` 与全量汇总 `summary`（提交/未读/待复核），不再一次加载全部表单。
 - **置顶**：使用自定义公开状态 `pinned`（与 `approved` 分开查询），不是 payload 字段；取消置顶需把状态改回 `approved`。
 - 管理端新增“表单组”页面（模板编辑、预览/应用、表单创建/批量创建、组收件箱）。
 

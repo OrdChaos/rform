@@ -1,60 +1,82 @@
-import { useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Inbox, Plus, RefreshCw, Settings2 } from 'lucide-react';
-import { apiFetch, getCached, setCached } from '../lib/api';
+import { Inbox, Plus, RefreshCw, Search, Settings2 } from 'lucide-react';
+import { Pagination } from '../components/Pagination';
+import { apiFetch } from '../lib/api';
 import { formatTime } from '../lib/format';
-import type { FormSummary } from '../lib/types';
-
-const CACHE_KEY = 'forms:index';
-const INITIAL_VISIBLE = 200;
+import type { FormsIndexResponse, FormSummary } from '../lib/types';
 
 export function FormsPage() {
-  const cached = getCached<FormSummary[]>(CACHE_KEY);
-  const [forms, setForms] = useState<FormSummary[]>(cached ?? []);
-  const [loading, setLoading] = useState(!cached);
+  const [forms, setForms] = useState<FormSummary[]>([]);
+  const [summary, setSummary] = useState<FormsIndexResponse['summary']>({
+    total_forms: 0,
+    total_submissions: 0,
+    total_unread: 0,
+    total_review: 0,
+  });
+  const [pagination, setPagination] = useState<FormsIndexResponse['pagination']>({
+    page: 1,
+    total_pages: 1,
+    total_count: 0,
+    page_size: 50,
+  });
+  const [page, setPage] = useState(1);
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
-  const [filter, setFilter] = useState('');
-  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
+  const [query, setQuery] = useState('');
+  const [input, setInput] = useState('');
+  const reqRef = useRef(0);
+
+  const load = useCallback(
+    async (targetPage: number, search: string, background = false, signal?: AbortSignal) => {
+      const reqId = ++reqRef.current;
+      if (background) setRefreshing(true);
+      else setLoading(true);
+      setError('');
+      try {
+        const params = new URLSearchParams({ page: String(targetPage) });
+        if (search) params.set('q', search);
+        const res = await apiFetch<FormsIndexResponse>(
+          `/api/admin/forms?${params.toString()}`,
+          { signal }
+        );
+        if (signal?.aborted || reqId !== reqRef.current) return;
+        setForms(res.forms);
+        setPagination(res.pagination);
+        setSummary(res.summary);
+        setPage(res.pagination.page);
+      } catch (err) {
+        if (signal?.aborted || reqId !== reqRef.current) return;
+        setError(err instanceof Error ? err.message : '加载表单列表失败');
+      } finally {
+        if (reqId === reqRef.current && !signal?.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    setVisibleCount(INITIAL_VISIBLE);
-  }, [filter]);
-
-  const load = useCallback(async (background = false) => {
-    if (background) setRefreshing(true);
-    else setLoading(true);
-    setError('');
-    try {
-      const res = await apiFetch<{ forms: FormSummary[] }>('/api/admin/forms');
-      setForms(res.forms);
-      setCached(CACHE_KEY, res.forms);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加载表单列表失败');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load(Boolean(cached));
+    const controller = new AbortController();
+    void load(1, '', false, controller.signal);
+    return () => controller.abort();
   }, [load]);
 
-  const totalSubmissions = forms.reduce((acc, f) => acc + f.total_count, 0);
-  const totalUnread = forms.reduce((acc, f) => acc + f.unread_count, 0);
-  const totalReview = forms.reduce((acc, f) => acc + f.review_count, 0);
+  const handleSearch = (e: FormEvent) => {
+    e.preventDefault();
+    const next = input.trim();
+    setQuery(next);
+    setPage(1);
+    void load(1, next, true);
+  };
 
-  const normalizedFilter = filter.trim().toLowerCase();
-  const filteredForms = normalizedFilter
-    ? forms.filter((form) =>
-        [form.name, form.slug, form.description].some((value) =>
-          value.toLowerCase().includes(normalizedFilter)
-        )
-      )
-    : forms;
-  const visibleForms = filteredForms.slice(0, visibleCount);
-  const remaining = filteredForms.length - visibleForms.length;
+  const handlePage = (nextPage: number) => {
+    setPage(nextPage);
+    void load(nextPage, query, true);
+  };
 
   return (
     <div>
@@ -68,7 +90,7 @@ export function FormsPage() {
             type="button"
             className="btn"
             disabled={refreshing}
-            onClick={() => void load(true)}
+            onClick={() => void load(page, query, true)}
           >
             <RefreshCw size={14} />
             <span>{refreshing ? '刷新中' : '刷新'}</span>
@@ -80,21 +102,21 @@ export function FormsPage() {
         </div>
       </div>
 
-      {forms.length > 0 && (
+      {summary.total_forms > 0 && (
         <div className="stat-strip">
           <div className="stat-card">
             <div className="stat-label">表单总数</div>
-            <div className="stat-value">{forms.length}</div>
+            <div className="stat-value">{summary.total_forms}</div>
           </div>
           <div className="stat-card">
             <div className="stat-label">累计提交 / 未读</div>
             <div className="stat-value">
-              {totalSubmissions} / {totalUnread}
+              {summary.total_submissions} / {summary.total_unread}
             </div>
           </div>
           <div className="stat-card">
             <div className="stat-label">待人工复核 / 异常</div>
-            <div className="stat-value">{totalReview}</div>
+            <div className="stat-value">{summary.total_review}</div>
           </div>
         </div>
       )}
@@ -102,22 +124,26 @@ export function FormsPage() {
       {error && <div className="alert alert-danger">{error}</div>}
 
       <div className="card">
-        {!loading && forms.length > 0 && (
+        {!loading && summary.total_forms > 0 && (
           <div className="toolbar">
             <div className="toolbar-row">
-              <div className="input-action-row">
+              <form className="input-action-row" onSubmit={handleSearch}>
                 <input
                   className="input input-sm input-search"
                   aria-label="筛选表单"
                   autoComplete="off"
                   placeholder="按名称、Slug 或简介筛选..."
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
                 />
-              </div>
+                <button type="submit" className="btn btn-sm">
+                  <Search size={13} />
+                  <span>筛选</span>
+                </button>
+              </form>
               <span className="text-muted">
-                显示 {visibleForms.length} / {filteredForms.length} 个表单
-                {forms.length > INITIAL_VISIBLE ? `（共 ${forms.length} 个）` : ''}
+                共 {pagination.total_count} 个表单
+                {query ? `（筛选：${query}）` : ''}
               </span>
             </div>
           </div>
@@ -128,7 +154,7 @@ export function FormsPage() {
             <div className="skeleton-bar skeleton-bar-mid" />
             <div className="skeleton-bar skeleton-bar-short" />
           </div>
-        ) : forms.length === 0 ? (
+        ) : pagination.total_count === 0 && !query ? (
           <div className="empty-state">
             <p className="empty-title">还没有任何表单</p>
             <p className="empty-desc">创建第一个表单以获取公开提交 API 与前端接入代码。</p>
@@ -137,7 +163,7 @@ export function FormsPage() {
               <span>新建表单</span>
             </Link>
           </div>
-        ) : filteredForms.length === 0 ? (
+        ) : forms.length === 0 ? (
           <div className="empty-state">
             <p className="empty-title">没有匹配的表单</p>
             <p className="empty-desc">调整筛选关键字，或清空筛选查看全部表单。</p>
@@ -157,7 +183,7 @@ export function FormsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleForms.map((form) => (
+                  {forms.map((form) => (
                     <tr key={form.id}>
                       <td>
                         <div className="cell-primary">
@@ -169,7 +195,9 @@ export function FormsPage() {
                         </div>
                         <div className="cell-sub mono">
                           /api/forms/{form.slug}/submit
-                          {form.enabled_hooks_count > 0 ? ` · ${form.enabled_hooks_count} Hooks` : ''}
+                          {form.enabled_hooks_count > 0
+                            ? ` · ${form.enabled_hooks_count} Hooks`
+                            : ''}
                         </div>
                       </td>
                       <td>
@@ -182,7 +210,9 @@ export function FormsPage() {
                         {form.unread_count > 0 && (
                           <>
                             {' '}
-                            <span className="badge badge-accent">{form.unread_count} 未读</span>
+                            <span className="badge badge-accent">
+                              {form.unread_count} 未读
+                            </span>
                           </>
                         )}
                       </td>
@@ -222,17 +252,7 @@ export function FormsPage() {
                 </tbody>
               </table>
             </div>
-            {remaining > 0 && (
-              <div className="card-footer">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => setVisibleCount((prev) => prev + INITIAL_VISIBLE)}
-                >
-                  显示更多（剩余 {remaining} 个）
-                </button>
-              </div>
-            )}
+            <Pagination pagination={pagination} onPageChange={handlePage} />
           </>
         )}
       </div>

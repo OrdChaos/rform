@@ -469,3 +469,16 @@ export interface GroupFormBatchResponse {
   existing: GroupFormRef[];
   errors: GroupFormBatchError[];
 }
+
+export interface FormsIndexSummary {
+  total_forms: number;
+  total_submissions: number;
+  total_unread: number;
+  total_review: number;
+}
+
+export interface FormsIndexResponse {
+  forms: FormSummary[];
+  pagination: Pagination;
+  summary: FormsIndexSummary;
+}

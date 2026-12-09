@@ -422,6 +422,11 @@ pub fn diff_templates(old: &GroupTemplate, new: &GroupTemplate) -> Value {
     })
 }
 
+fn apply_db_failure(error: impl std::fmt::Display) -> String {
+    tracing::warn!(error = %error, "sync template apply failed");
+    "模板应用失败，请稍后重试".to_string()
+}
+
 pub async fn apply_template(
     db: &DatabaseConnection,
     group: &form_groups::Model,
@@ -432,7 +437,8 @@ pub async fn apply_template(
     template.validate()?;
 
     if crate::services::form_group_apply::active_job(db, &group.id)
-        .await?
+        .await
+        .map_err(apply_db_failure)?
         .is_some()
     {
         return Err("该表单组已有进行中的模板应用任务".to_string());
@@ -441,9 +447,10 @@ pub async fn apply_template(
     let old_template = GroupTemplate::from_value(&group.template)?;
     let diff = diff_templates(&old_template, &template);
 
-    let tx = db.begin().await.map_err(|e| e.to_string())?;
+    let tx = db.begin().await.map_err(apply_db_failure)?;
     if crate::services::form_group_apply::active_job(&tx, &group.id)
-        .await?
+        .await
+        .map_err(apply_db_failure)?
         .is_some()
     {
         return Err("该表单组已有进行中的模板应用任务".to_string());
@@ -465,7 +472,7 @@ pub async fn apply_template(
         .filter(form_groups::Column::DeletedAt.is_null())
         .exec(&tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(apply_db_failure)?;
     if updated_group.rows_affected == 0 {
         return Err("表单组模板已被其他操作更新，请刷新后重试".to_string());
     }
@@ -480,14 +487,14 @@ pub async fn apply_template(
     })
     .exec(&tx)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(apply_db_failure)?;
 
     let group_forms = forms::Entity::find()
         .filter(forms::Column::GroupId.eq(group.id.clone()))
         .order_by_asc(forms::Column::CreatedAt)
         .all(&tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(apply_db_failure)?;
     let mut updated = 0u64;
     let mut unchanged_ids = Vec::new();
     for form in group_forms {
@@ -500,7 +507,7 @@ pub async fn apply_template(
             active.settings = Set(settings_json.clone());
             active.template_version = Set(Some(version));
             active.updated_at = Set(now);
-            active.update(&tx).await.map_err(|e| e.to_string())?;
+            active.update(&tx).await.map_err(apply_db_failure)?;
         }
         updated += 1;
     }
@@ -510,10 +517,10 @@ pub async fn apply_template(
             .filter(forms::Column::Id.is_in(unchanged_ids))
             .exec(&tx)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(apply_db_failure)?;
     }
 
-    tx.commit().await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(apply_db_failure)?;
 
     Ok(json!({
         "version": version,

@@ -14,7 +14,10 @@ use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
 use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr};
-use sea_orm::{Condition, DatabaseConnection, FromQueryResult, Select, TransactionTrait};
+use sea_orm::{
+    Condition, DatabaseConnection, FromQueryResult, QuerySelect, QueryTrait, Select,
+    TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use time::Duration as CookieDuration;
@@ -1122,12 +1125,20 @@ async fn api_password_update(
 #[derive(Deserialize, Default)]
 struct FormsIndexQuery {
     include_grouped: Option<bool>,
+    page: Option<u64>,
+    q: Option<String>,
 }
 
 #[derive(Debug, FromQueryResult)]
 struct FormReviewCountRow {
     form_id: String,
     review_count: i64,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct FormSummaryTotals {
+    total_submissions: Option<i64>,
+    total_unread: Option<i64>,
 }
 
 async fn api_forms_index(
@@ -1143,23 +1154,85 @@ async fn api_forms_index(
     if !query.include_grouped.unwrap_or(false) {
         form_query = form_query.filter(forms::Column::GroupId.is_null());
     }
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(200).collect::<String>());
+    if let Some(q) = q.as_deref() {
+        let pattern = like_contains(&q.to_ascii_lowercase());
+        let lower = |column| Func::lower(Expr::col(column)).like(pattern.clone());
+        form_query = form_query.filter(
+            Condition::any()
+                .add(lower(forms::Column::Name))
+                .add(lower(forms::Column::Slug))
+                .add(lower(forms::Column::Description)),
+        );
+    }
+
+    let total_count = form_query.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
     let form_list = form_query
+        .clone()
         .order_by_desc(forms::Column::CreatedAt)
+        .offset(offset)
+        .limit(PAGE_SIZE)
         .all(&ctx.db)
         .await?;
 
-    let review_map: HashMap<String, i64> = submissions::Entity::find()
+    let summary_row = form_query
+        .clone()
         .select_only()
-        .column(submissions::Column::FormId)
-        .column_as(Expr::col(submissions::Column::Id).count(), "review_count")
-        .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
-        .group_by(submissions::Column::FormId)
-        .into_model::<FormReviewCountRow>()
-        .all(&ctx.db)
+        .column_as(
+            Expr::col(forms::Column::SubmissionCount)
+                .sum()
+                .cast_as("bigint"),
+            "total_submissions",
+        )
+        .column_as(
+            Expr::col(forms::Column::PendingCount)
+                .sum()
+                .cast_as("bigint"),
+            "total_unread",
+        )
+        .into_model::<FormSummaryTotals>()
+        .one(&ctx.db)
         .await?
-        .into_iter()
-        .map(|row| (row.form_id, std::cmp::max(row.review_count, 0)))
-        .collect();
+        .unwrap_or(FormSummaryTotals {
+            total_submissions: None,
+            total_unread: None,
+        });
+
+    let form_ids_query = form_query
+        .select_only()
+        .column(forms::Column::Id)
+        .into_query();
+    let total_review = submissions::Entity::find()
+        .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
+        .filter(submissions::Column::FormId.in_subquery(form_ids_query))
+        .count(&ctx.db)
+        .await?;
+
+    let page_form_ids: Vec<String> = form_list.iter().map(|form| form.id.clone()).collect();
+    let review_map: HashMap<String, i64> = if page_form_ids.is_empty() {
+        HashMap::new()
+    } else {
+        submissions::Entity::find()
+            .select_only()
+            .column(submissions::Column::FormId)
+            .column_as(Expr::col(submissions::Column::Id).count(), "review_count")
+            .filter(submissions::Column::FormId.is_in(page_form_ids))
+            .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
+            .group_by(submissions::Column::FormId)
+            .into_model::<FormReviewCountRow>()
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|row| (row.form_id, std::cmp::max(row.review_count, 0)))
+            .collect()
+    };
+
     let display_forms: Vec<Value> = form_list
         .into_iter()
         .map(|form| {
@@ -1184,7 +1257,16 @@ async fn api_forms_index(
         })
         .collect();
 
-    Ok(api_ok(json!({ "forms": display_forms })))
+    Ok(api_ok(json!({
+        "forms": display_forms,
+        "pagination": pagination_json(page, total_pages, total_count),
+        "summary": {
+            "total_forms": total_count,
+            "total_submissions": summary_row.total_submissions.unwrap_or(0),
+            "total_unread": summary_row.total_unread.unwrap_or(0),
+            "total_review": total_review,
+        },
+    })))
 }
 
 fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {

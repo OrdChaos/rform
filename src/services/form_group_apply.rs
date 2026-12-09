@@ -76,6 +76,11 @@ pub async fn active_job<C: ConnectionTrait>(
         .map_err(|e| e.to_string())
 }
 
+fn job_db_failure(error: impl std::fmt::Display) -> String {
+    tracing::warn!(error = %error, "template apply job database operation failed");
+    "创建模板应用任务失败，请稍后重试".to_string()
+}
+
 pub async fn create_job(
     db: &DatabaseConnection,
     group: &form_groups::Model,
@@ -85,21 +90,25 @@ pub async fn create_job(
     let mut template = GroupTemplate::from_value(template_value)?;
     template.validate()?;
 
-    let tx = db.begin().await.map_err(|e| e.to_string())?;
+    let tx = db.begin().await.map_err(job_db_failure)?;
     let current_group = form_groups::Entity::find_by_id(group.id.clone())
         .filter(form_groups::Column::DeletedAt.is_null())
         .one(&tx)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(job_db_failure)?
         .ok_or_else(|| "表单组不存在".to_string())?;
-    if active_job(&tx, &current_group.id).await?.is_some() {
+    if active_job(&tx, &current_group.id)
+        .await
+        .map_err(job_db_failure)?
+        .is_some()
+    {
         return Err("该表单组已有进行中的模板应用任务".to_string());
     }
     let forms_total = forms::Entity::find()
         .filter(forms::Column::GroupId.eq(current_group.id.clone()))
         .count(&tx)
         .await
-        .map_err(|e| e.to_string())? as i64;
+        .map_err(job_db_failure)? as i64;
 
     let now = Utc::now();
     let job = form_group_template_applies::Model {
@@ -151,7 +160,7 @@ pub async fn create_job(
             return Err("创建模板应用任务失败，请稍后重试".to_string());
         }
     }
-    tx.commit().await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(job_db_failure)?;
     Ok(job)
 }
 
