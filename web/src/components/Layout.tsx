@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import {
   ClipboardList,
   FileText,
+  FolderTree,
   LogOut,
   Mail,
   Menu,
@@ -66,6 +67,17 @@ export function Layout() {
             >
               <FileText size={16} />
               <span>表单</span>
+            </NavLink>
+            <NavLink
+              to="/admin/form-groups"
+              className={({ isActive }) =>
+                `nav-item${
+                  isActive || location.pathname.startsWith('/admin/form-groups') ? ' active' : ''
+                }`
+              }
+            >
+              <FolderTree size={16} />
+              <span>表单组</span>
             </NavLink>
             <NavLink
               to="/admin/submissions"

@@ -46,6 +46,7 @@ impl Hooks for App {
 
     fn routes(_ctx: &AppContext) -> AppRoutes {
         AppRoutes::with_default_routes()
+            .add_route(controllers::form_groups::routes())
             .add_route(controllers::admin::routes())
             .add_route(controllers::public::routes())
     }

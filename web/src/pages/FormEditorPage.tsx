@@ -100,6 +100,7 @@ function FormEditor({ id }: { id: string | undefined }) {
   const [snippets, setSnippets] = useState<FormSnippets | null>(cached?.snippets ?? null);
   const [snippetTab, setSnippetTab] = useState<'fetch' | 'html' | 'meta' | 'results'>('fetch');
   const [copiedKey, setCopiedKey] = useState('');
+  const [groupId, setGroupId] = useState<string | null>(cached?.form.group_id ?? null);
 
   const applyResponse = useCallback((res: FormDetailResponse) => {
     setName(res.form.name);
@@ -117,6 +118,7 @@ function FormEditor({ id }: { id: string | undefined }) {
     setHookOnApprove(res.form.settings.hook_on_approve_status);
     setHookOnReject(res.form.settings.hook_on_reject_status);
     setSnippets(res.snippets);
+    setGroupId(res.form.group_id);
   }, []);
 
   const load = useCallback(
@@ -357,6 +359,14 @@ function FormEditor({ id }: { id: string | undefined }) {
       </div>
 
       {error && <div className="alert alert-danger">{error}</div>}
+      {groupId && (
+        <div className="alert alert-warn">
+          <AlertTriangle size={16} />
+          <span>
+            该表单由表单组模板管理：字段、状态、Hook/Cap/通知等设置请在表单组的「模板」中修改；此处仅可查看。
+          </span>
+        </div>
+      )}
 
       <form className="form-stack" onSubmit={handleSubmit}>
         <section className="card">
@@ -859,7 +869,7 @@ function FormEditor({ id }: { id: string | undefined }) {
             <Link to="/admin/forms" className="btn">
               返回列表
             </Link>
-            <button type="submit" className="btn btn-primary" disabled={saving || !ready}>
+            <button type="submit" className="btn btn-primary" disabled={saving || !ready || Boolean(groupId)}>
               <Save size={15} />
               <span>{saving ? '保存中...' : isNew ? '创建表单' : '保存配置'}</span>
             </button>
@@ -982,7 +992,8 @@ function FormEditor({ id }: { id: string | undefined }) {
             <button
               type="button"
               className="btn btn-danger"
-              disabled={deleting}
+              disabled={deleting || Boolean(groupId)}
+              title={groupId ? '组内表单请使用归档，不直接删除' : undefined}
               onClick={() => void handleDelete()}
             >
               <Trash2 size={14} />

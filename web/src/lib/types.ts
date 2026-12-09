@@ -84,6 +84,10 @@ export interface FormDetail {
   slug: string;
   description: string;
   is_active: boolean;
+  group_id: string | null;
+  form_key: string | null;
+  template_version: number | null;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
   fields: FieldItem[];
@@ -254,4 +258,168 @@ export interface PasswordChangeResponse {
   ok: true;
   csrf: string;
   active_sessions: number;
+}
+
+/* ---------------- Form Groups ---------------- */
+
+/**
+ * Template JSON is dynamic and versioned server-side. Only `sync` and the
+ * basic field identity are guaranteed; everything else is passed through.
+ */
+export interface TemplateField {
+  name: string;
+  label?: string;
+  type?: string;
+  required?: boolean;
+  max_length?: number;
+  public?: boolean;
+  sync?: 'follow' | 'seedonce';
+  derived?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface GroupTemplateSettings {
+  statuses?: StatusDefinition[];
+  public_results?: boolean;
+  hook_on_approve_status?: string;
+  hook_on_reject_status?: string;
+  [key: string]: unknown;
+}
+
+export interface GroupTemplate {
+  fields?: TemplateField[];
+  settings?: GroupTemplateSettings;
+  [key: string]: unknown;
+}
+
+export interface FormGroup {
+  id: string;
+  slug: string;
+  name: string;
+  template: GroupTemplate;
+  template_version: number;
+  form_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FormGroupListResponse {
+  groups: FormGroup[];
+  pagination: Pagination;
+}
+
+export interface FormGroupResponse {
+  group: FormGroup;
+}
+
+export interface GroupForm {
+  id: string;
+  form_key: string | null;
+  slug: string;
+  name: string;
+  description: string;
+  is_active: boolean;
+  group_id: string;
+  template_version: number | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  submission_count: number;
+}
+
+export interface GroupFormListResponse {
+  forms: GroupForm[];
+  pagination: Pagination;
+}
+
+export interface GroupSubmission {
+  id: string;
+  form_id: string;
+  form_key: string;
+  form_slug: string;
+  form_name: string;
+  status: string;
+  status_label: string;
+  hook_status: string;
+  ip: string | null;
+  summary: string;
+  created_at: string;
+}
+
+export interface GroupSubmissionListResponse {
+  group: {
+    id: string;
+    slug: string;
+    name: string;
+  };
+  submissions: GroupSubmission[];
+  pagination: Pagination;
+}
+
+export interface TemplateSyncChange {
+  field: string;
+  from: string;
+  to: string;
+}
+
+export interface TemplateDiff {
+  fields_added: string[];
+  fields_removed: string[];
+  fields_changed: string[];
+  sync_changed: TemplateSyncChange[];
+  settings_changed: boolean;
+}
+
+export interface CreateFormGroupResponse {
+  ok: true;
+  group: FormGroup;
+}
+
+export interface UpdateFormGroupResponse {
+  ok: true;
+  group: FormGroup;
+}
+
+export interface TemplateDryRunResponse {
+  ok: true;
+  dry_run: true;
+  diff: TemplateDiff;
+  form_count: number;
+}
+
+export interface TemplateApplyResult {
+  version: number;
+  forms_updated: number;
+  diff: TemplateDiff;
+  template: GroupTemplate;
+}
+
+export interface TemplateApplyResponse {
+  ok: true;
+  result: TemplateApplyResult;
+}
+
+export interface CreateGroupFormResponse {
+  ok: true;
+  created: boolean;
+  form: GroupForm;
+}
+
+/** Batch responses only identify the affected rows, not the full GroupForm. */
+export interface GroupFormRef {
+  form_key: string | null;
+  slug: string;
+  id: string;
+}
+
+export interface GroupFormBatchError {
+  form_key: string;
+  error: string;
+}
+
+export interface GroupFormBatchResponse {
+  ok: true;
+  created: GroupFormRef[];
+  existing: GroupFormRef[];
+  errors: GroupFormBatchError[];
 }

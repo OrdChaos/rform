@@ -1,0 +1,830 @@
+//! Form groups: one template per group plus template-derived forms.
+//!
+//! Admin endpoints live under `/api/admin/form-groups` (cookie + CSRF).
+//! The public lookup endpoint lives in `controllers::public`.
+
+use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum_extra::extract::cookie::CookieJar;
+use chrono::Utc;
+use loco_rs::prelude::*;
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QueryTrait, Set, TransactionTrait,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::controllers::admin::{
+    api_error, api_ok, audit, current_admin, json_response, pagination_json, pagination_meta,
+    require_mutation_auth,
+};
+use crate::models::{form_group_template_versions, form_groups, forms, submissions};
+use crate::services::form_groups::{self as groups, GroupTemplate};
+use crate::services::settings::FormSettings;
+
+const GROUP_MAX_BODY: usize = 128 * 1024;
+const MAX_BATCH_FORMS: usize = 100;
+
+pub fn routes() -> Routes {
+    Routes::new()
+        .get("/api/admin/form-groups", api_groups_index)
+        .post("/api/admin/form-groups", api_group_create)
+        .get("/api/admin/form-groups/{id}", api_group_show)
+        .put("/api/admin/form-groups/{id}", api_group_update)
+        .put(
+            "/api/admin/form-groups/{id}/template",
+            api_group_template_update,
+        )
+        .get("/api/admin/form-groups/{id}/forms", api_group_forms_index)
+        .post("/api/admin/form-groups/{id}/forms", api_group_form_create)
+        .post(
+            "/api/admin/form-groups/{id}/forms/batch",
+            api_group_form_batch,
+        )
+        .patch(
+            "/api/admin/form-groups/{id}/forms/{form_id}",
+            api_group_form_update,
+        )
+        .get(
+            "/api/admin/form-groups/{id}/submissions",
+            api_group_submissions_index,
+        )
+        .layer(DefaultBodyLimit::max(GROUP_MAX_BODY))
+}
+
+#[derive(Deserialize, Default)]
+struct PageQuery {
+    page: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct FormsQuery {
+    page: Option<u64>,
+    q: Option<String>,
+    include_archived: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct GroupSubmissionsQuery {
+    page: Option<u64>,
+    status: Option<String>,
+    hook_status: Option<String>,
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GroupCreateBody {
+    name: String,
+    slug: String,
+    template: Value,
+}
+
+#[derive(Deserialize)]
+struct GroupUpdateBody {
+    name: Option<String>,
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TemplateUpdateBody {
+    template: Value,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+struct FormCreateBody {
+    #[serde(default, alias = "id")]
+    form_key: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FormBatchBody {
+    forms: Vec<FormCreateBody>,
+}
+
+#[derive(Deserialize)]
+struct FormPatchBody {
+    name: Option<String>,
+    slug: Option<String>,
+    is_active: Option<bool>,
+    archived: Option<bool>,
+}
+
+fn validate_group_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 200 || name.chars().any(char::is_control) {
+        return Err("表单组名称必填、不超过 200 字符且不能包含控制字符".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn group_json(group: &form_groups::Model, form_count: u64) -> Value {
+    json!({
+        "id": group.id,
+        "slug": group.slug,
+        "name": group.name,
+        "template": group.template,
+        "template_version": group.template_version,
+        "form_count": form_count,
+        "created_at": group.created_at,
+        "updated_at": group.updated_at,
+    })
+}
+
+fn form_json(form: &forms::Model, submission_count: u64) -> Value {
+    json!({
+        "id": form.id,
+        "form_key": form.form_key,
+        "slug": form.slug,
+        "name": form.name,
+        "description": form.description.clone().unwrap_or_default(),
+        "is_active": form.is_active,
+        "group_id": form.group_id,
+        "template_version": form.template_version,
+        "archived_at": form.archived_at,
+        "created_at": form.created_at,
+        "updated_at": form.updated_at,
+        "submission_count": submission_count,
+    })
+}
+
+async fn find_group(
+    ctx: &AppContext,
+    id: &str,
+) -> std::result::Result<form_groups::Model, Response> {
+    form_groups::Entity::find_by_id(id.to_string())
+        .filter(form_groups::Column::DeletedAt.is_null())
+        .one(&ctx.db)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取表单组失败"))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "表单组不存在"))
+}
+
+async fn form_count(ctx: &AppContext, group_id: &str) -> u64 {
+    forms::Entity::find()
+        .filter(forms::Column::GroupId.eq(group_id.to_string()))
+        .count(&ctx.db)
+        .await
+        .unwrap_or(0)
+}
+
+async fn submission_count(ctx: &AppContext, form_id: &str) -> u64 {
+    submissions::Entity::find()
+        .filter(submissions::Column::FormId.eq(form_id.to_string()))
+        .count(&ctx.db)
+        .await
+        .unwrap_or(0)
+}
+
+async fn api_groups_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<PageQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let base = form_groups::Entity::find().filter(form_groups::Column::DeletedAt.is_null());
+    let total_count = base.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let rows = base
+        .order_by_desc(form_groups::Column::CreatedAt)
+        .offset(offset)
+        .limit(50)
+        .all(&ctx.db)
+        .await?;
+
+    let mut groups = Vec::with_capacity(rows.len());
+    for group in rows {
+        let count = form_count(&ctx, &group.id).await;
+        groups.push(group_json(&group, count));
+    }
+
+    Ok(api_ok(json!({
+        "groups": groups,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
+}
+
+async fn api_group_create(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<GroupCreateBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let name = match validate_group_name(&body.name) {
+        Ok(name) => name,
+        Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+    };
+    let slug = body.slug.trim().to_string();
+    if !groups::valid_slug(&slug) {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "slug 只能包含小写字母、数字和连字符，且必须以字母或数字开头",
+        ));
+    }
+    let exists = form_groups::Entity::find()
+        .filter(form_groups::Column::Slug.eq(slug.clone()))
+        .count(&ctx.db)
+        .await?;
+    if exists > 0 {
+        return Ok(api_error(StatusCode::CONFLICT, "表单组 slug 已存在"));
+    }
+    let mut template = match GroupTemplate::from_value(&body.template) {
+        Ok(template) => template,
+        Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+    };
+    if let Err(err) = template.validate() {
+        return Ok(api_error(StatusCode::BAD_REQUEST, err));
+    }
+
+    let now = Utc::now();
+    let id = Uuid::new_v4().to_string();
+    let model = form_groups::Model {
+        id: id.clone(),
+        slug,
+        name,
+        template: template.to_value(),
+        template_version: 1,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+    };
+
+    let tx = ctx.db.begin().await?;
+    form_groups::Entity::insert(form_groups::ActiveModel {
+        id: Set(model.id.clone()),
+        slug: Set(model.slug.clone()),
+        name: Set(model.name.clone()),
+        template: Set(model.template.clone()),
+        template_version: Set(1),
+        created_at: Set(now),
+        updated_at: Set(now),
+        deleted_at: Set(None),
+    })
+    .exec(&tx)
+    .await?;
+    form_group_template_versions::Entity::insert(form_group_template_versions::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        group_id: Set(id.clone()),
+        version: Set(1),
+        template: Set(model.template.clone()),
+        created_by: Set(admin.id.clone()),
+        created_at: Set(now),
+    })
+    .exec(&tx)
+    .await?;
+    tx.commit().await?;
+
+    audit(
+        &ctx,
+        &admin.id,
+        "create",
+        "form_group",
+        Some(&id),
+        Some(&format!("slug={}", model.slug)),
+    )
+    .await;
+    Ok(json_response(
+        StatusCode::CREATED,
+        json!({ "ok": true, "group": group_json(&model, 0) }),
+    ))
+}
+
+async fn api_group_show(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+    let count = form_count(&ctx, &group.id).await;
+    Ok(api_ok(json!({ "group": group_json(&group, count) })))
+}
+
+async fn api_group_update(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<GroupUpdateBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+    let mut active: form_groups::ActiveModel = group.clone().into();
+    if let Some(name) = body.name {
+        match validate_group_name(&name) {
+            Ok(name) => active.name = Set(name),
+            Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+        }
+    }
+    if let Some(slug) = body.slug {
+        let slug = slug.trim().to_string();
+        if !groups::valid_slug(&slug) {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "表单组 slug 无效"));
+        }
+        let exists = form_groups::Entity::find()
+            .filter(form_groups::Column::Slug.eq(slug.clone()))
+            .filter(form_groups::Column::Id.ne(group.id.clone()))
+            .count(&ctx.db)
+            .await?;
+        if exists > 0 {
+            return Ok(api_error(StatusCode::CONFLICT, "表单组 slug 已存在"));
+        }
+        active.slug = Set(slug);
+    }
+    active.updated_at = Set(Utc::now());
+    let updated = active.update(&ctx.db).await?;
+    audit(
+        &ctx,
+        &admin.id,
+        "update",
+        "form_group",
+        Some(&id),
+        Some(&format!("slug={}", updated.slug)),
+    )
+    .await;
+    let count = form_count(&ctx, &updated.id).await;
+    Ok(api_ok(
+        json!({ "ok": true, "group": group_json(&updated, count) }),
+    ))
+}
+
+async fn api_group_template_update(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<TemplateUpdateBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+    let mut new_template = match GroupTemplate::from_value(&body.template) {
+        Ok(template) => template,
+        Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+    };
+    if let Err(err) = new_template.validate() {
+        return Ok(api_error(StatusCode::BAD_REQUEST, err));
+    }
+
+    if body.dry_run {
+        let old_template = GroupTemplate::from_value(&group.template).unwrap_or_default();
+        let diff = groups::diff_templates(&old_template, &new_template);
+        let group_forms = forms::Entity::find()
+            .filter(forms::Column::GroupId.eq(group.id.clone()))
+            .all(&ctx.db)
+            .await?;
+        for form in &group_forms {
+            if let Err(err) = groups::resolve_schema(&new_template, Some(&form.schema)) {
+                return Ok(api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("表单 {} 无法应用该模板: {err}", form.slug),
+                ));
+            }
+        }
+        return Ok(api_ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "diff": diff,
+            "form_count": group_forms.len() as u64,
+        })));
+    }
+
+    match groups::apply_template(&ctx.db, &group, &body.template, &admin.id).await {
+        Ok(result) => {
+            audit(
+                &ctx,
+                &admin.id,
+                "update_template",
+                "form_group",
+                Some(&id),
+                Some(&format!(
+                    "version={}, forms={}",
+                    result.get("version").and_then(Value::as_i64).unwrap_or(0),
+                    result
+                        .get("forms_updated")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                )),
+            )
+            .await;
+            Ok(api_ok(json!({ "ok": true, "result": result })))
+        }
+        Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
+    }
+}
+
+async fn api_group_forms_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+    Query(query): Query<FormsQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+    let mut base = forms::Entity::find().filter(forms::Column::GroupId.eq(group.id.clone()));
+    if !query.include_archived.unwrap_or(false) {
+        base = base.filter(forms::Column::ArchivedAt.is_null());
+    }
+    let q_filter = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| q.chars().take(200).collect::<String>());
+    if let Some(q) = q_filter.as_deref() {
+        base = base.filter(
+            Condition::any()
+                .add(forms::Column::Name.contains(q))
+                .add(forms::Column::Slug.contains(q))
+                .add(forms::Column::FormKey.contains(q)),
+        );
+    }
+    let total_count = base.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let rows = base
+        .order_by_desc(forms::Column::CreatedAt)
+        .offset(offset)
+        .limit(50)
+        .all(&ctx.db)
+        .await?;
+
+    let mut forms_json = Vec::with_capacity(rows.len());
+    for form in rows {
+        let count = submission_count(&ctx, &form.id).await;
+        forms_json.push(form_json(&form, count));
+    }
+
+    Ok(api_ok(json!({
+        "forms": forms_json,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
+}
+
+async fn api_group_form_create(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<FormCreateBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+    match groups::create_form(
+        &ctx.db,
+        &group,
+        &body.form_key,
+        body.name.as_deref(),
+        body.slug.as_deref(),
+        &admin.id,
+    )
+    .await
+    {
+        Ok((form, created)) => {
+            if created {
+                audit(
+                    &ctx,
+                    &admin.id,
+                    "create",
+                    "form",
+                    Some(&form.id),
+                    Some(&format!(
+                        "group={}, form_key={}",
+                        group.slug,
+                        form.form_key.clone().unwrap_or_default()
+                    )),
+                )
+                .await;
+            }
+            let count = submission_count(&ctx, &form.id).await;
+            Ok(json_response(
+                if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                json!({ "ok": true, "created": created, "form": form_json(&form, count) }),
+            ))
+        }
+        Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
+    }
+}
+
+async fn api_group_form_update(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path((group_id, form_id)): Path<(String, String)>,
+    Json(body): Json<FormPatchBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let group = match find_group(&ctx, &group_id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(form) = forms::Entity::find_by_id(form_id.clone())
+        .filter(forms::Column::GroupId.eq(group.id))
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
+    };
+
+    let mut active: forms::ActiveModel = form.clone().into();
+    if let Some(name) = body.name {
+        match groups::validate_form_name(&name) {
+            Ok(name) => active.name = Set(name),
+            Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+        }
+    }
+    if let Some(slug) = body.slug {
+        let slug = slug.trim().to_string();
+        if !groups::valid_slug(&slug) {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "slug 无效"));
+        }
+        let exists = forms::Entity::find()
+            .filter(forms::Column::Slug.eq(slug.clone()))
+            .filter(forms::Column::Id.ne(form.id.clone()))
+            .count(&ctx.db)
+            .await?;
+        if exists > 0 {
+            return Ok(api_error(StatusCode::CONFLICT, "slug 已存在"));
+        }
+        active.slug = Set(slug);
+    }
+    if let Some(is_active) = body.is_active {
+        active.is_active = Set(is_active);
+    }
+    if let Some(archived) = body.archived {
+        active.archived_at = Set(if archived { Some(Utc::now()) } else { None });
+    }
+    active.updated_at = Set(Utc::now());
+    let updated = active.update(&ctx.db).await?;
+    audit(
+        &ctx,
+        &admin.id,
+        "update",
+        "form",
+        Some(&updated.id),
+        Some(&format!(
+            "group={}, is_active={}, archived={}",
+            group.slug,
+            updated.is_active,
+            updated.archived_at.is_some()
+        )),
+    )
+    .await;
+    let count = submission_count(&ctx, &updated.id).await;
+    Ok(api_ok(
+        json!({ "ok": true, "form": form_json(&updated, count) }),
+    ))
+}
+
+async fn api_group_form_batch(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<FormBatchBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    if body.forms.is_empty() {
+        return Ok(api_error(StatusCode::BAD_REQUEST, "forms 不能为空"));
+    }
+    if body.forms.len() > MAX_BATCH_FORMS {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("单次最多创建 {MAX_BATCH_FORMS} 个表单"),
+        ));
+    }
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+
+    let mut created = Vec::new();
+    let mut existing = Vec::new();
+    let mut errors = Vec::new();
+    for item in &body.forms {
+        match groups::create_form(
+            &ctx.db,
+            &group,
+            &item.form_key,
+            item.name.as_deref(),
+            item.slug.as_deref(),
+            &admin.id,
+        )
+        .await
+        {
+            Ok((form, was_created)) => {
+                let value = json!({
+                    "form_key": form.form_key,
+                    "slug": form.slug,
+                    "id": form.id,
+                });
+                if was_created {
+                    created.push(value);
+                } else {
+                    existing.push(value);
+                }
+            }
+            Err(err) => errors.push(json!({
+                "form_key": item.form_key,
+                "error": err,
+            })),
+        }
+    }
+    audit(
+        &ctx,
+        &admin.id,
+        "batch_create",
+        "form_group",
+        Some(&id),
+        Some(&format!(
+            "created={}, existing={}, errors={}",
+            created.len(),
+            existing.len(),
+            errors.len()
+        )),
+    )
+    .await;
+    Ok(api_ok(json!({
+        "ok": true,
+        "created": created,
+        "existing": existing,
+        "errors": errors,
+    })))
+}
+
+fn summarize_payload(payload: &Value) -> String {
+    let Some(map) = payload.as_object() else {
+        return "—".to_string();
+    };
+    let mut parts = Vec::new();
+    for (_key, value) in map.iter().take(4) {
+        if let Value::String(text) = value {
+            let snippet: String = text.trim().chars().take(48).collect();
+            if !snippet.is_empty() {
+                parts.push(snippet);
+                if parts.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+async fn api_group_submissions_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+    Query(query): Query<GroupSubmissionsQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+
+    let form_ids = forms::Entity::find()
+        .select_only()
+        .column(forms::Column::Id)
+        .filter(forms::Column::GroupId.eq(group.id.clone()))
+        .into_query();
+    let mut base =
+        submissions::Entity::find().filter(submissions::Column::FormId.in_subquery(form_ids));
+    if let Some(status) = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        base = base.filter(submissions::Column::Status.eq(status));
+    }
+    if let Some(hook_status) = query
+        .hook_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        base = base.filter(submissions::Column::HookStatus.eq(hook_status));
+    }
+    let q_filter = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|q| q.chars().take(200).collect::<String>());
+    if let Some(q) = q_filter.as_deref() {
+        base = base.filter(
+            Condition::any()
+                .add(submissions::Column::Id.contains(q))
+                .add(submissions::Column::Ip.contains(q))
+                .add(submissions::Column::Notes.contains(q)),
+        );
+    }
+
+    let total_count = base.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let rows = base
+        .order_by_desc(submissions::Column::CreatedAt)
+        .offset(offset)
+        .limit(50)
+        .all(&ctx.db)
+        .await?;
+
+    let page_form_ids: Vec<String> = rows.iter().map(|row| row.form_id.clone()).collect();
+    let page_forms = forms::Entity::find()
+        .filter(forms::Column::Id.is_in(page_form_ids))
+        .all(&ctx.db)
+        .await?;
+    let form_map: std::collections::HashMap<String, forms::Model> = page_forms
+        .into_iter()
+        .map(|form| (form.id.clone(), form))
+        .collect();
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let form = form_map.get(&row.form_id);
+            let settings = form
+                .map(|form| FormSettings::from_value(&form.settings))
+                .unwrap_or_default();
+            json!({
+                "id": row.id,
+                "form_id": row.form_id,
+                "form_key": form.and_then(|form| form.form_key.clone()),
+                "form_slug": form.map(|form| form.slug.clone()),
+                "form_name": form.map(|form| form.name.clone()),
+                "status": row.status,
+                "status_label": crate::services::statuses::label(&settings, &row.status),
+                "hook_status": row.hook_status,
+                "ip": row.ip,
+                "summary": summarize_payload(&row.payload),
+                "created_at": row.created_at,
+            })
+        })
+        .collect();
+
+    Ok(api_ok(json!({
+        "group": {
+            "id": group.id,
+            "slug": group.slug,
+            "name": group.name,
+        },
+        "submissions": items,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
+}

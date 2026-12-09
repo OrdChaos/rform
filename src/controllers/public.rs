@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use crate::models::{forms, submissions};
+use crate::models::{form_groups, forms, submissions};
 use crate::services::{
     api_tokens, challenge, email, hooks, ratelimit, schema, settings::FormSettings, statuses,
 };
@@ -30,14 +30,28 @@ fn log_safe(value: &str) -> String {
         .collect()
 }
 
+/// Accepts a client-generated anonymous submitter token. Tokens are bearer
+/// capabilities: the server only ever stores their SHA-256 hash.
+fn submitter_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-submitter-token")?.to_str().ok()?.trim();
+    if raw.len() < 32 || raw.len() > 128 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(raw.to_ascii_lowercase())
+}
+
 pub fn routes() -> Routes {
     Routes::new()
         .get("/api/forms/{slug}", form_meta)
         .options("/api/forms/{slug}", preflight)
         .get("/api/forms/{slug}/results", results)
         .options("/api/forms/{slug}/results", preflight)
+        .get("/api/forms/{slug}/submissions/mine", mine)
+        .options("/api/forms/{slug}/submissions/mine", preflight)
         .post("/api/forms/{slug}/submit", submit)
         .options("/api/forms/{slug}/submit", preflight)
+        .get("/api/form-groups/{group}/forms/{key}", group_form_lookup)
+        .options("/api/form-groups/{group}/forms/{key}", preflight)
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -77,7 +91,7 @@ fn apply_cors_headers(response: &mut Response, request_headers: &HeaderMap, env:
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("content-type, authorization"),
+            HeaderValue::from_static("content-type, authorization, x-submitter-token"),
         );
         headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -226,6 +240,7 @@ async fn results_inner(
 
     let Some(form) = forms::Entity::find()
         .filter(forms::Column::Slug.eq(slug))
+        .filter(forms::Column::ArchivedAt.is_null())
         .one(&ctx.db)
         .await
         .ok()
@@ -358,7 +373,9 @@ async fn results_inner(
             let payload = row.payload.as_object().cloned().unwrap_or_default();
             let mut fields = Map::new();
             for field in &public_fields {
-                if let Some(value) = payload.get(&field.name) {
+                if let Some(value) = schema::derived_value(field, &payload) {
+                    fields.insert(field.name.clone(), value);
+                } else if let Some(value) = payload.get(&field.name) {
                     if !value.is_null() {
                         fields.insert(field.name.clone(), value.clone());
                     }
@@ -435,6 +452,7 @@ async fn form_meta_inner(
 
     let Some(form) = forms::Entity::find()
         .filter(forms::Column::Slug.eq(slug))
+        .filter(forms::Column::ArchivedAt.is_null())
         .one(&ctx.db)
         .await
         .ok()
@@ -461,7 +479,10 @@ async fn form_meta_inner(
         .get_mut("fields")
         .and_then(Value::as_array_mut)
     {
-        fields.retain(|field| field.get("admin_only").and_then(Value::as_bool) != Some(true));
+        fields.retain(|field| {
+            field.get("admin_only").and_then(Value::as_bool) != Some(true)
+                && field.get("derived").is_none()
+        });
     }
 
     let challenge = provider.map(|p| p.public_config()).unwrap_or(Value::Null);
@@ -524,6 +545,7 @@ async fn submit_inner(
 
     let Some(form) = forms::Entity::find()
         .filter(forms::Column::Slug.eq(slug))
+        .filter(forms::Column::ArchivedAt.is_null())
         .one(&ctx.db)
         .await?
         .filter(|f| f.is_active)
@@ -692,6 +714,8 @@ async fn submit_inner(
         .map(|v| v.chars().take(512).collect::<String>());
     let has_hooks = settings.enabled_hooks().next().is_some();
     let hook_status = if has_hooks { "pending" } else { "none" };
+    let submitter_hash =
+        submitter_token(headers).map(|token| crate::services::auth::hash_token(&token));
 
     let model = submissions::ActiveModel {
         id: Set(id.clone()),
@@ -704,6 +728,9 @@ async fn submit_inner(
         hook_status: Set(hook_status.to_string()),
         created_at: Set(now),
         updated_at: Set(now),
+        group_id: Set(form.group_id.clone()),
+        submitter_hash: Set(submitter_hash),
+        status_updated_at: Set(Some(now)),
     };
     submissions::Entity::insert(model).exec(&ctx.db).await?;
 
@@ -744,4 +771,236 @@ async fn submit_inner(
     }
 
     Ok((StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct MineQuery {
+    page: Option<u64>,
+    limit: Option<u64>,
+}
+
+async fn mine(
+    State(ctx): State<AppContext>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+    Query(query): Query<MineQuery>,
+) -> Response {
+    let mut response = mine_inner(&ctx, &slug, &headers, remote, query).await;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+async fn mine_inner(
+    ctx: &AppContext,
+    slug: &str,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+    query: MineQuery,
+) -> Response {
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(&format!("mine:{ip}"), 60, Duration::from_secs(60)) {
+        return results_json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+        );
+    }
+
+    let Some(form) = forms::Entity::find()
+        .filter(forms::Column::Slug.eq(slug))
+        .filter(forms::Column::ArchivedAt.is_null())
+        .filter(forms::Column::IsActive.eq(true))
+        .one(&ctx.db)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form not found");
+    };
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let empty = || {
+        let mut response = (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "submissions": [],
+                "pagination": { "page": 1, "page_size": limit, "total_pages": 1, "total_count": 0 },
+            })),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    };
+
+    let Some(token) = submitter_token(headers) else {
+        return empty();
+    };
+    let hash = crate::services::auth::hash_token(&token);
+
+    let total_count = match submissions::Entity::find()
+        .filter(submissions::Column::FormId.eq(form.id.clone()))
+        .filter(submissions::Column::SubmitterHash.eq(hash.clone()))
+        .count(&ctx.db)
+        .await
+    {
+        Ok(count) => count,
+        Err(e) => {
+            tracing::warn!(error = %e, "mine count failed");
+            return results_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "could not load submissions",
+            );
+        }
+    };
+    if total_count == 0 {
+        return empty();
+    }
+
+    let total_pages = std::cmp::max(total_count.div_ceil(limit), 1);
+    let page = query.page.unwrap_or(1).max(1).min(total_pages);
+    let offset = (page - 1) * limit;
+    let rows = match submissions::Entity::find()
+        .filter(submissions::Column::FormId.eq(form.id.clone()))
+        .filter(submissions::Column::SubmitterHash.eq(hash))
+        .order_by_desc(submissions::Column::CreatedAt)
+        .offset(offset)
+        .limit(limit)
+        .all(&ctx.db)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "mine query failed");
+            return results_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "could not load submissions",
+            );
+        }
+    };
+
+    let settings = FormSettings::from_value(&form.settings);
+    let form_schema = schema::parse_schema(&form.schema).ok();
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let payload = row.payload.as_object().cloned().unwrap_or_default();
+            let mut fields = Map::new();
+            if let Some(schema) = &form_schema {
+                for field in &schema.fields {
+                    if field.admin_only {
+                        continue;
+                    }
+                    if let Some(value) = schema::derived_value(field, &payload) {
+                        fields.insert(field.name.clone(), value);
+                    } else if let Some(value) = payload.get(&field.name) {
+                        if !value.is_null() {
+                            fields.insert(field.name.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            json!({
+                "id": row.id,
+                "status": row.status,
+                "status_label": statuses::label(&settings, &row.status),
+                "created_at": row.created_at,
+                "fields": fields,
+            })
+        })
+        .collect();
+
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "submissions": items,
+            "pagination": {
+                "page": page,
+                "page_size": limit,
+                "total_pages": total_pages,
+                "total_count": total_count,
+            },
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn group_form_lookup(
+    State(ctx): State<AppContext>,
+    Path((group, key)): Path<(String, String)>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+) -> Response {
+    let mut response = group_form_lookup_inner(&ctx, &group, &key, &headers, remote).await;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+async fn group_form_lookup_inner(
+    ctx: &AppContext,
+    group: &str,
+    key: &str,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+) -> Response {
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(&format!("group_lookup:{ip}"), 120, Duration::from_secs(60)) {
+        return results_json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+        );
+    }
+
+    let Some(group) = form_groups::Entity::find()
+        .filter(form_groups::Column::Slug.eq(group))
+        .filter(form_groups::Column::DeletedAt.is_null())
+        .one(&ctx.db)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form group not found");
+    };
+    let Some(form) = forms::Entity::find()
+        .filter(forms::Column::GroupId.eq(group.id))
+        .filter(forms::Column::ArchivedAt.is_null())
+        .filter(forms::Column::FormKey.eq(key))
+        .filter(forms::Column::IsActive.eq(true))
+        .one(&ctx.db)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form not found");
+    };
+
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "form": {
+                "id": form.id,
+                "key": form.form_key,
+                "slug": form.slug,
+                "name": form.name,
+                "description": form.description,
+            },
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }

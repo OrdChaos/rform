@@ -1,7 +1,33 @@
 use std::str::FromStr;
 
+use base64::Engine as _;
+use md5::Md5;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DerivedField {
+    /// Name of the source field whose value is transformed.
+    pub from: String,
+    /// `none` (copy), `md5`, `sha256`.
+    #[serde(default = "default_derive_digest")]
+    pub digest: String,
+    /// `none` (only with digest=none), `hex`, `base32`, `base64`.
+    #[serde(default = "default_derive_encoding")]
+    pub encoding: String,
+    /// `none` or `email` (trim + lowercase, as Gravatar expects).
+    #[serde(default)]
+    pub normalize: String,
+}
+
+fn default_derive_digest() -> String {
+    "none".to_string()
+}
+
+fn default_derive_encoding() -> String {
+    "none".to_string()
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Field {
@@ -21,6 +47,9 @@ pub struct Field {
     /// Include this field in the anonymous public-results API.
     #[serde(default)]
     pub public: bool,
+    /// Read-only value computed from another field (never accepted from clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<DerivedField>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +91,7 @@ impl Default for FormSchema {
                 options: Vec::new(),
                 admin_only: false,
                 public: false,
+                derived: None,
             }],
         }
     }
@@ -127,7 +157,120 @@ pub fn parse_schema(value: &Value) -> Result<FormSchema, String> {
             return Err(format!("下拉字段 {} 至少需要一个选项", field.name));
         }
     }
+
+    let names: std::collections::HashSet<&str> =
+        schema.fields.iter().map(|f| f.name.as_str()).collect();
+    let derived_names: std::collections::HashSet<&str> = schema
+        .fields
+        .iter()
+        .filter(|f| f.derived.is_some())
+        .map(|f| f.name.as_str())
+        .collect();
+    let admin_names: std::collections::HashSet<&str> = schema
+        .fields
+        .iter()
+        .filter(|f| f.admin_only)
+        .map(|f| f.name.as_str())
+        .collect();
+    for field in &schema.fields {
+        let Some(derived) = &field.derived else {
+            continue;
+        };
+        if field.admin_only {
+            return Err(format!("派生字段 {} 不能是管理员字段", field.name));
+        }
+        if field.kind != "text" {
+            return Err(format!("派生字段 {} 必须是 text 类型", field.name));
+        }
+        if field.required {
+            return Err(format!("派生字段 {} 不能设为必填", field.name));
+        }
+        if !matches!(derived.digest.as_str(), "none" | "md5" | "sha256") {
+            return Err(format!("派生字段 {} 的 digest 不支持", field.name));
+        }
+        if !matches!(
+            derived.encoding.as_str(),
+            "none" | "hex" | "base32" | "base64"
+        ) {
+            return Err(format!("派生字段 {} 的 encoding 不支持", field.name));
+        }
+        if !matches!(derived.normalize.as_str(), "" | "none" | "email") {
+            return Err(format!("派生字段 {} 的 normalize 不支持", field.name));
+        }
+        if derived.digest == "none" && derived.encoding != "none" {
+            return Err(format!(
+                "派生字段 {} 在 digest=none 时 encoding 必须为 none",
+                field.name
+            ));
+        }
+        if derived.digest != "none" && derived.encoding == "none" {
+            return Err(format!(
+                "派生字段 {} 在 digest 非 none 时必须指定 encoding",
+                field.name
+            ));
+        }
+        if !names.contains(derived.from.as_str()) {
+            return Err(format!(
+                "派生字段 {} 的来源字段 {} 不存在",
+                field.name, derived.from
+            ));
+        }
+        if derived_names.contains(derived.from.as_str()) {
+            return Err(format!("派生字段 {} 不能引用另一个派生字段", field.name));
+        }
+        if admin_names.contains(derived.from.as_str()) {
+            return Err(format!(
+                "派生字段 {} 不能引用管理员字段 {}",
+                field.name, derived.from
+            ));
+        }
+    }
     Ok(schema)
+}
+
+/// Computes a derived field value from the (already sanitized) payload.
+/// Returns `None` when the source value is missing or not a string.
+pub fn derived_value(field: &Field, payload: &Map<String, Value>) -> Option<Value> {
+    let derived = field.derived.as_ref()?;
+    let raw = payload.get(&derived.from)?.as_str()?;
+    let value = if derived.normalize == "email" {
+        raw.trim().to_lowercase()
+    } else {
+        raw.to_string()
+    };
+    let bytes = match derived.digest.as_str() {
+        "md5" => Md5::digest(value.as_bytes()).to_vec(),
+        "sha256" => Sha256::digest(value.as_bytes()).to_vec(),
+        _ => return Some(Value::String(value)),
+    };
+    let encoded = match derived.encoding.as_str() {
+        "base32" => base32_encode(&bytes),
+        "base64" => base64::engine::general_purpose::STANDARD.encode(&bytes),
+        // hex is the default and also the safe fallback.
+        _ => hex::encode(&bytes),
+    };
+    Some(Value::String(encoded))
+}
+
+fn base32_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in data {
+        buffer = (buffer << 8) | u32::from(*byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let index = ((buffer >> bits) & 0x1f) as usize;
+            out.push(ALPHABET[index] as char);
+        }
+    }
+    if bits > 0 {
+        let index = ((buffer << (5 - bits)) & 0x1f) as usize;
+        out.push(ALPHABET[index] as char);
+    }
+    out
 }
 
 fn is_valid_email(value: &str) -> bool {
@@ -233,6 +376,10 @@ fn validate_and_sanitize_payload_with_visibility(
 
     for field in &schema.fields {
         if field.admin_only && !include_admin_only {
+            continue;
+        }
+        // Derived fields are computed on read; clients never submit them.
+        if field.derived.is_some() {
             continue;
         }
         let raw = payload.get(&field.name);
@@ -360,6 +507,7 @@ mod admin_only_tests {
                     options: Vec::new(),
                     admin_only: false,
                     public: true,
+                    derived: None,
                 },
                 Field {
                     name: "admin_note".to_string(),
@@ -370,6 +518,7 @@ mod admin_only_tests {
                     options: Vec::new(),
                     admin_only: true,
                     public: false,
+                    derived: None,
                 },
             ],
         }

@@ -5,6 +5,8 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { AccountPage } from './pages/AccountPage';
 import { AuditPage } from './pages/AuditPage';
 import { FormEditorPage } from './pages/FormEditorPage';
+import { FormGroupPage } from './pages/FormGroupPage';
+import { FormGroupsPage } from './pages/FormGroupsPage';
 import { FormsPage } from './pages/FormsPage';
 import { HooksPage } from './pages/HooksPage';
 import { LoginPage } from './pages/LoginPage';
@@ -85,6 +87,8 @@ export function App() {
             <Route path="forms/new" element={<FormEditorPage />} />
             <Route path="forms/:id" element={<FormEditorPage />} />
             <Route path="forms/:id/submissions" element={<SubmissionsPage />} />
+            <Route path="form-groups" element={<FormGroupsPage />} />
+            <Route path="form-groups/:id" element={<FormGroupPage />} />
             <Route path="submissions" element={<LookupPage />} />
             <Route path="submissions/:id" element={<SubmissionDetailPage />} />
             <Route path="hooks" element={<HooksPage />} />

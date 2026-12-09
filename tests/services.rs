@@ -5,7 +5,9 @@ use serde_json::{json, Map, Value};
 
 use rform::services::auth::{constant_time_eq, hash_password, verify_password};
 use rform::services::ratelimit;
-use rform::services::schema::{parse_schema, validate_and_sanitize_payload, validate_payload};
+use rform::services::schema::{
+    derived_value, parse_schema, validate_and_sanitize_payload, validate_payload,
+};
 use rform::services::settings::validate_redirect_url;
 
 fn payload(values: &[(&str, &str)]) -> Map<String, Value> {
@@ -243,4 +245,47 @@ fn form_settings_parse_failure_falls_back_to_safe_defaults() {
     }));
     assert!(!settings.public_results);
     assert!(settings.hooks.is_empty());
+}
+
+#[test]
+fn derived_avatar_matches_gravatar_md5_and_is_not_client_supplied() {
+    let schema = parse_schema(&json!({
+        "fields": [
+            {"name": "email", "type": "email", "public": false},
+            {"name": "avatar_hash", "type": "text", "public": true,
+             "derived": {"from": "email", "digest": "md5", "encoding": "hex", "normalize": "email"}}
+        ]
+    }))
+    .expect("schema");
+
+    let mut input = Map::new();
+    input.insert(
+        "email".to_string(),
+        Value::String(" Alice@Example.COM ".to_string()),
+    );
+    // A client-supplied value for the derived field must be ignored.
+    input.insert(
+        "avatar_hash".to_string(),
+        Value::String("forged".to_string()),
+    );
+    let sanitized = validate_and_sanitize_payload(&schema, &input).expect("valid");
+    assert!(!sanitized.contains_key("avatar_hash"));
+    let hash = derived_value(&schema.fields[1], &sanitized).expect("derived");
+    assert_eq!(hash.as_str(), Some("c160f8cc69a4f0bf2b0362752353d060"));
+}
+
+#[test]
+fn derived_field_requires_valid_source_and_encoding() {
+    let missing = json!({"fields": [
+        {"name": "avatar", "type": "text", "public": true,
+         "derived": {"from": "nope", "digest": "md5", "encoding": "hex"}}
+    ]});
+    assert!(parse_schema(&missing).is_err());
+
+    let bad_encoding = json!({"fields": [
+        {"name": "email", "type": "email"},
+        {"name": "avatar", "type": "text", "public": true,
+         "derived": {"from": "email", "digest": "md5", "encoding": "none"}}
+    ]});
+    assert!(parse_schema(&bad_encoding).is_err());
 }

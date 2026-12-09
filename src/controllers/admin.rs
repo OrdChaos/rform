@@ -144,18 +144,18 @@ async fn spa_favicon() -> Response {
     serve_file(static_dir().join("favicon.svg"), "public, max-age=86400").await
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     let mut resp = (status, Json(body)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
-fn api_ok(body: Value) -> Response {
+pub(crate) fn api_ok(body: Value) -> Response {
     json_response(StatusCode::OK, body)
 }
 
-fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
     json_response(status, json!({ "error": message.into() }))
 }
 
@@ -260,7 +260,7 @@ fn csrf_header_ok(headers: &HeaderMap, session: &sessions::Model) -> bool {
         .unwrap_or(false)
 }
 
-async fn current_admin(
+pub(crate) async fn current_admin(
     ctx: &AppContext,
     jar: &CookieJar,
 ) -> Option<(admins::Model, sessions::Model)> {
@@ -279,7 +279,7 @@ async fn current_admin(
     Some((admin?, session))
 }
 
-async fn require_mutation_auth(
+pub(crate) async fn require_mutation_auth(
     ctx: &AppContext,
     jar: &CookieJar,
     headers: &HeaderMap,
@@ -296,7 +296,7 @@ async fn require_mutation_auth(
     Ok((admin, session))
 }
 
-async fn audit(
+pub(crate) async fn audit(
     ctx: &AppContext,
     admin_id: &str,
     action: &str,
@@ -363,6 +363,8 @@ struct FieldDto {
     /// Include this field in the anonymous public-results API.
     #[serde(default)]
     public: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derived: Option<crate::services::schema::DerivedField>,
 }
 
 fn default_field_kind() -> String {
@@ -384,6 +386,7 @@ impl From<&Field> for FieldDto {
             options: field.options.clone(),
             admin_only: field.admin_only,
             public: field.public,
+            derived: field.derived.clone(),
         }
     }
 }
@@ -448,6 +451,7 @@ fn validate_fields_dto(
             options,
             admin_only: row.admin_only,
             public: row.public && !row.admin_only,
+            derived: row.derived.clone(),
         });
     }
 
@@ -656,14 +660,14 @@ fn friendly_db_save_error(err: &DbErr) -> &'static str {
     }
 }
 
-fn pagination_meta(total_count: u64, page: u64) -> (u64, u64, u64) {
+pub(crate) fn pagination_meta(total_count: u64, page: u64) -> (u64, u64, u64) {
     let total_pages = std::cmp::max(total_count.div_ceil(PAGE_SIZE), 1);
     let page = page.clamp(1, total_pages);
     let offset = (page - 1) * PAGE_SIZE;
     (page, total_pages, offset)
 }
 
-fn pagination_json(page: u64, total_pages: u64, total_count: u64) -> Value {
+pub(crate) fn pagination_json(page: u64, total_pages: u64, total_count: u64) -> Value {
     json!({
         "page": page,
         "total_pages": total_pages,
@@ -1170,6 +1174,10 @@ fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {
             "slug": form.slug,
             "description": form.description.clone().unwrap_or_default(),
             "is_active": form.is_active,
+            "group_id": form.group_id,
+            "form_key": form.form_key,
+            "template_version": form.template_version,
+            "archived_at": form.archived_at,
             "created_at": form.created_at,
             "updated_at": form.updated_at,
             "fields": fields,
@@ -1313,6 +1321,10 @@ async fn api_form_create(
         created_by: admin.id.clone(),
         created_at: now,
         updated_at: now,
+        group_id: None,
+        form_key: None,
+        template_version: None,
+        archived_at: None,
     };
     let active: forms::ActiveModel = model.clone().into();
     if let Err(e) = forms::Entity::insert(active).exec(&ctx.db).await {
@@ -1348,6 +1360,12 @@ async fn api_form_update(
     let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
+    if existing.group_id.is_some() {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "组内表单的字段与设置由表单组模板管理；请编辑表单组模板",
+        ));
+    }
     let (name, slug, description, is_active, schema_value, settings) =
         match prepare_form_upsert(body) {
             Ok(v) => v,
@@ -1392,6 +1410,12 @@ async fn api_form_delete(
     let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
+    if existing.group_id.is_some() {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "组内表单请使用归档，不直接删除（保留审核与提交记录）",
+        ));
+    }
 
     email_outbox::Entity::delete_many()
         .filter(email_outbox::Column::FormId.eq(&id))
@@ -1975,6 +1999,10 @@ async fn api_submissions_bulk(
             submissions::Entity::update_many()
                 .col_expr(submissions::Column::Status, Expr::value(action.to_string()))
                 .col_expr(submissions::Column::UpdatedAt, Expr::value(Utc::now()))
+                .col_expr(
+                    submissions::Column::StatusUpdatedAt,
+                    Expr::value(Some(Utc::now())),
+                )
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
                 .exec(&ctx.db)
@@ -2154,27 +2182,33 @@ fn submission_rows(form: &forms::Model, payload: &Map<String, Value>) -> Vec<Val
         for field in schema.fields {
             used.insert(field.name.clone());
             let raw = payload.get(&field.name);
-            let value = match field.kind.as_str() {
-                "checkbox" => {
-                    let checked = match raw {
-                        Some(Value::Bool(v)) => *v,
-                        Some(Value::String(v)) => matches!(
-                            v.trim().to_ascii_lowercase().as_str(),
-                            "1" | "on" | "true" | "yes" | "agree"
-                        ),
-                        _ => false,
-                    };
-                    if checked {
-                        "已勾选".to_string()
-                    } else {
-                        "未勾选".to_string()
+            let value = if field.derived.is_some() {
+                crate::services::schema::derived_value(&field, payload)
+                    .and_then(|value| value.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "—".to_string())
+            } else {
+                match field.kind.as_str() {
+                    "checkbox" => {
+                        let checked = match raw {
+                            Some(Value::Bool(v)) => *v,
+                            Some(Value::String(v)) => matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "1" | "on" | "true" | "yes" | "agree"
+                            ),
+                            _ => false,
+                        };
+                        if checked {
+                            "已勾选".to_string()
+                        } else {
+                            "未勾选".to_string()
+                        }
                     }
+                    _ => match raw {
+                        Some(Value::String(v)) => v.clone(),
+                        Some(Value::Null) | None => "—".to_string(),
+                        Some(other) => other.to_string(),
+                    },
                 }
-                _ => match raw {
-                    Some(Value::String(v)) => v.clone(),
-                    Some(Value::Null) | None => "—".to_string(),
-                    Some(other) => other.to_string(),
-                },
             };
             rows.push(json!({
                 "name": field.name,
@@ -2393,8 +2427,12 @@ async fn api_submission_update(
     }
 
     let old_status = existing.status.clone();
+    let status_changed = old_status != status;
     let mut active: submissions::ActiveModel = existing.into();
     active.status = Set(status.clone());
+    if status_changed {
+        active.status_updated_at = Set(Some(Utc::now()));
+    }
     active.notes = Set(Some(notes).filter(|v| !v.trim().is_empty()));
     active.payload = Set(payload_value);
     active.updated_at = Set(Utc::now());
@@ -2789,6 +2827,7 @@ mod tests {
             options,
             admin_only: false,
             public: false,
+            derived: None,
         }
     }
 

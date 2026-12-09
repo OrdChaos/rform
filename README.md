@@ -38,6 +38,9 @@ Client ─▶ [CDN / ESA (optional)] ─▶ nginx (required) ─▶ rform contai
 ## Features
 
 - **Multi-form & strict schema validation**: Visual field builder (`text`, `textarea`, `email`, `url`, `select`, `checkbox`) with server-side whitelist sanitization, type-confusion checks, and `admin_only` / `public` per-field visibility controls.
+- **Form Groups & Templates**: A form group owns exactly one template and any number of template-derived forms. Template fields are explicitly `follow` (updates apply to existing forms) or `seedonce` (copied at creation, then frozen); group settings always follow. Forms are created from the template by an idempotent API using a caller-chosen group-unique `form_key`, and a group-wide inbox moderates submissions across all of its forms.
+- **Submitter Tracking**: Forms accept an optional `X-Submitter-Token` header (client-generated bearer, stored only as SHA-256) and expose `GET /api/forms/{slug}/submissions/mine` so anonymous submitters can see their own pending/approved submissions.
+- **Derived Fields**: Template fields can be computed server-side from another field (e.g. Gravatar `avatar_hash` = MD5 of the lowercased email), with fixed `digest` (`md5`/`sha256`) and `encoding` (`hex`/`base32`/`base64`) enums instead of client-supplied values.
 - **Per-form custom statuses**: Built-in `new` (unread) and `archived` statuses plus up to 20 custom statuses per form with explicit `public` opt-in.
 - **Opt-in Public Results API & Scoped Tokens**: `GET /api/forms/{slug}/results` stays disabled unless explicitly enabled per form. Anonymous callers see only `public` statuses and `public` fields; read-only Personal Access Tokens (`rform_pat_*`) with `results:read` / `results:admin_fields` unlock restricted statuses and admin fields.
 - **Async Submission Hooks**: Non-blocking background queue for HTTPS JSON webhooks (`http_json`) and OpenAI-compatible LLM moderation (`openai_compatible`, with prompt-injection guards, SSRF + DNS-pinning protection, `RFORM_HOOK_*` secret isolation, and opt-in `auto_approve`). See [HOOKS.md](HOOKS.md).
@@ -171,6 +174,71 @@ curl -s -H "Authorization: Bearer rform_pat_..." \
 - Always sends `Cache-Control: no-store` and `Vary: Authorization`.
 - Token scopes: `results:read` (all statuses) and `results:admin_fields` (includes non-public & `admin_only` fields; requires `results:read`).
 
+## Form Groups & Templates
+
+A **form group** is a collection of forms plus exactly one template. It is useful when many forms share one schema/policy (for example, one form per blog post for comments).
+
+```text
+form group (slug, name, template_version)
+├── template
+│   ├── fields[]  (each field: sync = follow | seedonce)
+│   └── settings  (moderation/LLM/Cap/notify/statuses; always follow)
+├── form A (form_key = caller-chosen, group-unique)
+├── form B
+└── group inbox (submissions across all forms)
+```
+
+### `follow` vs `seedonce`
+
+| Template change | `follow` field | `seedonce` field |
+| --- | --- | --- |
+| label / required / max_length / options / public | applied to existing forms | existing forms unchanged |
+| add field | added to existing forms | seeded once into existing forms, then frozen |
+| remove field | removed from form schema | kept on existing forms |
+| rename / type change | applied (warn: old submissions keep old keys) | only affects future forms |
+
+Group settings (statuses, hooks/LLM, Cap, notifications, public results) are group-level and always follow. Per-form policy overrides are intentionally not supported; use `is_active=false` to close a form's comments.
+
+### Admin API
+
+```http
+POST /api/admin/form-groups                    { name, slug, template }
+GET  /api/admin/form-groups
+GET  /api/admin/form-groups/{id}
+PUT  /api/admin/form-groups/{id}               { name?, slug? }
+PUT  /api/admin/form-groups/{id}/template      { template, dry_run? }
+GET  /api/admin/form-groups/{id}/forms         ?page=&q=&include_archived=
+POST /api/admin/form-groups/{id}/forms         { id, name?, slug? }   // id = form_key
+POST /api/admin/form-groups/{id}/forms/batch   { forms: [{ id, name? }] } // max 100
+GET  /api/admin/form-groups/{id}/submissions   ?status=&hook_status=&q=&page=
+```
+
+- `PUT .../template` with `dry_run: true` returns the diff/count without writing; without it, the template version is bumped and `follow` fields/settings are applied to every form in the group (transactionally).
+- `POST .../forms` is idempotent on `(group_id, form_key)`; repeat calls return the existing form with `created: false`.
+- Public lookup: `GET /api/form-groups/{group_slug}/forms/{form_key}` returns the form's slug/meta.
+
+### Submitter tracking
+
+- Clients may send `X-Submitter-Token: <32-byte random, hex>` on submit and on `GET /api/forms/{slug}/submissions/mine`.
+- Only the SHA-256 hash is stored (`submissions.submitter_hash`); the token is never logged or returned.
+- `submissions/mine` returns only the caller's submissions (status, timestamp, non-admin fields), including `pending`/`rejected`. It returns an empty list without a token.
+- Losing the token loses tracking; server-side email receipts are a possible future addition.
+
+### Derived fields
+
+```json
+{
+  "name": "avatar_hash", "type": "text", "public": true,
+  "derived": { "from": "email", "digest": "md5", "encoding": "hex", "normalize": "email" }
+}
+```
+
+`digest`: `none|md5|sha256`; `encoding`: `none|hex|base32|base64`; `normalize`: `none|email` (trim + lowercase). Derived fields are never accepted from clients, are stripped from the public form schema, and are computed in results. Gravatar uses `md5` + `hex` + `email`.
+
+### Pinning
+
+Pinning is a normal custom status (`pinned`, `public: true`) rather than a payload flag. Public clients fetch `GET /api/forms/{slug}/results?status=pinned` separately from `status=approved`, render pinned comments first, and unpinning means changing the status back to `approved`.
+
 ## Configuration Reference
 
 ### Core & Proxy
@@ -179,7 +247,7 @@ curl -s -H "Authorization: Bearer rform_pat_..." \
 | --- | --- | --- |
 | `DATABASE_URL` / `DATABASE_URL_FILE` | *(required in prod)* | PostgreSQL URL in prod; SQLite in local dev |
 | `APP_URL` | `https://forms.example.com` | Canonical origin (pins production `same_origin_ok` & email links) |
-| `CORS_ALLOW_ORIGINS` | *(empty / fail-closed in prod)* | Comma-separated origins allowed on `/api/forms/*` |
+| `CORS_ALLOW_ORIGINS` | *(empty / fail-closed in prod)* | Comma-separated origins allowed on `/api/forms/*` and `/api/form-groups/*` |
 | `TRUST_PROXY` | `false` (`true` in Compose) | Read `X-Real-IP` / `X-Forwarded-For` **only** behind trusted Nginx |
 | `COOKIE_SECURE` | `true` in prod | Mark session cookies `Secure` |
 | `ADMIN_STATIC_DIR` | `web/dist` | Directory containing built Vite SPA assets |
