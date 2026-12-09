@@ -14,6 +14,7 @@ mod m20261209_000008_form_groups;
 mod m20261209_000009_form_group_apply_jobs;
 mod m20261209_000010_apply_job_retry;
 mod m20261209_000011_group_inbox_indexes;
+mod m20261209_000012_form_counters;
 
 pub struct Migrator;
 
@@ -32,6 +33,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261209_000009_form_group_apply_jobs::Migration),
             Box::new(m20261209_000010_apply_job_retry::Migration),
             Box::new(m20261209_000011_group_inbox_indexes::Migration),
+            Box::new(m20261209_000012_form_counters::Migration),
         ]
     }
 }

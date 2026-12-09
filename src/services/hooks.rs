@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::models::{email_outbox, forms, hook_jobs, submissions};
 use crate::services::email;
+use crate::services::form_counters;
 use crate::services::schema;
 use crate::services::settings::{self, FormSettings, HookSettings};
 
@@ -249,13 +250,20 @@ pub async fn manual_decision(
         ""
     };
 
+    let old_status = submission.status.clone();
+    let mut new_status = old_status.clone();
     let mut active: submissions::ActiveModel = submission.clone().into();
     active.hook_status = Set(decision.to_string());
     if !mapped.is_empty() && crate::services::statuses::allowed(&settings, mapped) {
+        new_status = mapped.to_string();
         active.status = Set(mapped.to_string());
     }
     active.updated_at = Set(now);
     active.update(db).await.map_err(|e| e.to_string())?;
+    if new_status != old_status {
+        let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
+        form_counters::adjust_pending(db, &submission.form_id, delta).await;
+    }
     if decision == "approved" {
         notify_approved(db, form, submission, default_app_url).await?;
     }
@@ -588,6 +596,8 @@ async fn aggregate_submission(
         .await
         .map_err(|e| e.to_string())?;
     if prev_status != status {
+        let old_status = submission.status.clone();
+        let mut new_status = old_status.clone();
         let mut active: submissions::ActiveModel = submission.clone().into();
         active.hook_status = Set(status.to_string());
         if let Some(form) = form.as_ref() {
@@ -600,13 +610,17 @@ async fn aggregate_submission(
                 ""
             };
             if !mapped.is_empty() && crate::services::statuses::allowed(&settings, mapped) {
+                new_status = mapped.to_string();
                 active.status = Set(mapped.to_string());
             }
         }
         active.updated_at = Set(Utc::now());
         active.update(db).await.map_err(|e| e.to_string())?;
+        if new_status != old_status {
+            let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
+            form_counters::adjust_pending(db, &submission.form_id, delta).await;
+        }
     }
-
     if status == "approved" && prev_status != "approved" {
         if let Some(form) = form.as_ref() {
             if let Err(e) = notify_approved(db, form, &submission, default_app_url).await {

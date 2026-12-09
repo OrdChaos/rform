@@ -198,7 +198,7 @@ LOGIN_GLOBAL_PER_MIN=300
 
 ### 12. 表单组、模板与提交追溯（新增）
 
-- **数据库迁移**：新增迁移 `m20261209_000008_form_groups`（`form_groups`、`form_group_template_versions` 表；为 `forms` 增加 `group_id/form_key/template_version/archived_at`；为 `submissions` 增加 `group_id/submitter_hash/status_updated_at` 及索引）以及 `m20261209_000009_form_group_apply_jobs`（后台模板应用任务表）、`m20261209_000010_apply_job_retry`（任务重试字段）与 `m20261209_000011_group_inbox_indexes`（组收件箱/表单提交索引）。应用启动时自动执行，现有表单 `group_id` 为空、行为不变。
+- **数据库迁移**：新增迁移 `m20261209_000008_form_groups`（`form_groups`、`form_group_template_versions` 表；为 `forms` 增加 `group_id/form_key/template_version/archived_at`；为 `submissions` 增加 `group_id/submitter_hash/status_updated_at` 及索引）以及 `m20261209_000009_form_group_apply_jobs`（后台模板应用任务表）、`m20261209_000010_apply_job_retry`（任务重试字段）、`m20261209_000011_group_inbox_indexes`（组收件箱/表单提交索引）与 `m20261209_000012_form_counters`（表单提交/待审计数及回填）。应用启动时自动执行，现有表单 `group_id` 为空、行为不变。
 - **表单组模型**：一个表单组固定一个模板；模板字段必须显式标记 `sync: "follow"`（模板更新同步到已有表单）或 `sync: "seedonce"`（创建时复制后冻结）；组级 settings（状态/Hook/Cap/通知/公开结果）恒随模板更新。
 - **按模板创建表单**：`POST /api/admin/form-groups/{id}/forms`，请求体 `{ "id": "<form_key>", "name": "...", "slug": "..." }`；`(group_id, form_key)` 幂等，重复调用返回已有表单。批量接口最多 100/次。
 - **大组模板应用**：超过 100 个表单时，`PUT .../template` 返回 202 与后台 job（`mode: "async"`），由 worker 分批应用并更新 `forms_done`；进度查询 `GET .../template/jobs/{job_id}`，失败任务最多自动重试 3 次（30s/60s 退避），也可在管理端手动重试（`POST .../template/jobs/{job_id}/retry`）；完成/失败任务保留 30 天。
@@ -206,6 +206,8 @@ LOGIN_GLOBAL_PER_MIN=300
 - **提交追溯**：客户端可生成 32 字节随机 token，提交时带 `X-Submitter-Token`；服务端只存 SHA-256（`submissions.submitter_hash`）。`GET /api/forms/{slug}/submissions/mine` 用同一 header 返回本人提交（含 pending/rejected），无 token 返回空列表。token 丢失即失去追溯。
 - **派生字段**：模板字段可配置 `"derived": {"from":"email","digest":"md5","encoding":"hex","normalize":"email"}`；服务端在结果中计算，客户端不能提交派生字段，公开 schema 会隐藏派生字段。支持 `digest: none|md5|sha256`、`encoding: none|hex|base32|base64`。
 - **组收件箱分页**：支持 `?cursor=<next_cursor>` 的 keyset 分页（按 `created_at,id` 倒序），避免深页 `OFFSET`；响应同时返回 `next_cursor` 与总条数。
+- **表单计数**：`forms.submission_count/pending_count/last_submission_at` 为冗余计数，提交、状态变更、删除、Hook 审核和保留期清理都会维护；`FORM_COUNTER_RECONCILE_HOURS`（默认 24，0 关闭）定期全量对账，`POST /api/admin/forms/{id}/reconcile-counters` 可手动修复单个表单。
+- **表单列表分页**：组内表单列表同样支持 `?cursor=<next_cursor>` keyset 分页；模板任务历史可通过 `GET .../template/jobs?page=` 查看。/
 - **置顶**：使用自定义公开状态 `pinned`（与 `approved` 分开查询），不是 payload 字段；取消置顶需把状态改回 `approved`。
 - 管理端新增“表单组”页面（模板编辑、预览/应用、表单创建/批量创建、组收件箱）。
 

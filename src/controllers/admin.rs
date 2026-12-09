@@ -26,6 +26,7 @@ use crate::services::auth::{
     constant_time_eq, hash_password_async, hash_token, random_hex, verify_password_timing_safe,
 };
 use crate::services::email;
+use crate::services::form_counters;
 use crate::services::hooks;
 use crate::services::html::escape_html;
 use crate::services::ratelimit;
@@ -698,6 +699,10 @@ pub fn routes() -> Routes {
         .get("/api/admin/forms/{id}", api_form_show)
         .put("/api/admin/forms/{id}", api_form_update)
         .delete("/api/admin/forms/{id}", api_form_delete)
+        .post(
+            "/api/admin/forms/{id}/reconcile-counters",
+            api_form_reconcile_counters,
+        )
         .get("/api/admin/forms/{id}/submissions", api_submissions_index)
         .get(
             "/api/admin/forms/{id}/submissions/export",
@@ -1178,6 +1183,9 @@ fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {
             "form_key": form.form_key,
             "template_version": form.template_version,
             "archived_at": form.archived_at,
+            "submission_count": form.submission_count,
+            "pending_count": form.pending_count,
+            "last_submission_at": form.last_submission_at,
             "created_at": form.created_at,
             "updated_at": form.updated_at,
             "fields": fields,
@@ -1325,6 +1333,9 @@ async fn api_form_create(
         form_key: None,
         template_version: None,
         archived_at: None,
+        submission_count: 0,
+        pending_count: 0,
+        last_submission_at: None,
     };
     let active: forms::ActiveModel = model.clone().into();
     if let Err(e) = forms::Entity::insert(active).exec(&ctx.db).await {
@@ -1395,6 +1406,50 @@ async fn api_form_update(
     };
     audit(&ctx, &admin.id, "update", "form", Some(&id), Some(&detail)).await;
     Ok(api_ok(form_detail_json(&ctx, &updated)))
+}
+
+async fn api_form_reconcile_counters(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(form) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
+    };
+    if let Err(err) = form_counters::recompute(&ctx.db, &id).await {
+        return Ok(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("重算计数器失败: {err}"),
+        ));
+    }
+    let updated = forms::Entity::find_by_id(id.clone())
+        .one(&ctx.db)
+        .await?
+        .unwrap_or(form);
+    audit(
+        &ctx,
+        &admin.id,
+        "reconcile_counters",
+        "form",
+        Some(&id),
+        Some(&format!(
+            "submissions={}, pending={}",
+            updated.submission_count, updated.pending_count
+        )),
+    )
+    .await;
+    Ok(api_ok(json!({
+        "ok": true,
+        "form_id": id,
+        "submission_count": updated.submission_count,
+        "pending_count": updated.pending_count,
+        "last_submission_at": updated.last_submission_at,
+    })))
 }
 
 async fn api_form_delete(
@@ -1996,7 +2051,13 @@ async fn api_submissions_bulk(
     let action = body.action.trim();
     match action {
         _ if crate::services::statuses::allowed(&settings, action) => {
-            submissions::Entity::update_many()
+            let pending_before = submissions::Entity::find()
+                .filter(submissions::Column::FormId.eq(&form_id))
+                .filter(submissions::Column::Id.is_in(ids.clone()))
+                .filter(submissions::Column::Status.eq("new"))
+                .count(&ctx.db)
+                .await? as i64;
+            let result = submissions::Entity::update_many()
                 .col_expr(submissions::Column::Status, Expr::value(action.to_string()))
                 .col_expr(submissions::Column::UpdatedAt, Expr::value(Utc::now()))
                 .col_expr(
@@ -2007,6 +2068,12 @@ async fn api_submissions_bulk(
                 .filter(submissions::Column::Id.is_in(ids.clone()))
                 .exec(&ctx.db)
                 .await?;
+            let pending_after = if action == "new" {
+                result.rows_affected as i64
+            } else {
+                0
+            };
+            form_counters::adjust_pending(&ctx.db, &form_id, pending_after - pending_before).await;
             audit(
                 &ctx,
                 &admin.id,
@@ -2068,6 +2135,17 @@ async fn api_submissions_bulk(
             .await;
         }
         "delete" => {
+            let total_before = submissions::Entity::find()
+                .filter(submissions::Column::FormId.eq(&form_id))
+                .filter(submissions::Column::Id.is_in(ids.clone()))
+                .count(&ctx.db)
+                .await? as i64;
+            let pending_before = submissions::Entity::find()
+                .filter(submissions::Column::FormId.eq(&form_id))
+                .filter(submissions::Column::Id.is_in(ids.clone()))
+                .filter(submissions::Column::Status.eq("new"))
+                .count(&ctx.db)
+                .await? as i64;
             email_outbox::Entity::delete_many()
                 .filter(email_outbox::Column::FormId.eq(&form_id))
                 .filter(email_outbox::Column::SubmissionId.is_in(ids.clone()))
@@ -2083,6 +2161,7 @@ async fn api_submissions_bulk(
                 .filter(submissions::Column::Id.is_in(ids.clone()))
                 .exec(&ctx.db)
                 .await?;
+            form_counters::adjust_counts(&ctx.db, &form_id, -total_before, -pending_before).await;
             audit(
                 &ctx,
                 &admin.id,
@@ -2437,6 +2516,10 @@ async fn api_submission_update(
     active.payload = Set(payload_value);
     active.updated_at = Set(Utc::now());
     let updated = active.update(&ctx.db).await?;
+    if status_changed {
+        let delta = i64::from(status.as_str() == "new") - i64::from(old_status.as_str() == "new");
+        form_counters::adjust_pending(&ctx.db, &updated.form_id, delta).await;
+    }
 
     let audit_detail = if admin_fields_updated {
         format!("status: {old_status} -> {status}, admin_fields_updated=true")
@@ -2558,6 +2641,7 @@ async fn api_submission_delete(
     submissions::Entity::delete_by_id(id.clone())
         .exec(&ctx.db)
         .await?;
+    form_counters::on_submission_deleted(&ctx.db, &form_id, existing.status == "new").await;
     audit(&ctx, &admin.id, "delete", "submission", Some(&id), None).await;
     Ok(api_ok(json!({ "ok": true, "form_id": form_id })))
 }

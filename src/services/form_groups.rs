@@ -315,6 +315,9 @@ pub async fn create_form(
         form_key: Some(form_key.to_string()),
         template_version: Some(group.template_version),
         archived_at: None,
+        submission_count: 0,
+        pending_count: 0,
+        last_submission_at: None,
     };
     let active: forms::ActiveModel = model.clone().into();
     match forms::Entity::insert(active).exec(db).await {

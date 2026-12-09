@@ -376,22 +376,39 @@ async fn run_job(
         .await
         .map_err(|e| e.to_string())?;
 
+    let settings_value = template.settings.to_value();
     let mut done = 0i64;
     for chunk in form_ids.chunks(PROGRESS_BATCH as usize) {
         let tx = db.begin().await.map_err(|e| e.to_string())?;
+        let mut unchanged_ids = Vec::new();
         for form in chunk {
             if form.template_version == Some(job.target_version) {
                 done += 1;
                 continue;
             }
             let (schema_value, _) = resolve_schema(&template, Some(&form.schema))?;
-            let mut active: forms::ActiveModel = form.clone().into();
-            active.schema = Set(schema_value);
-            active.settings = Set(template.settings.to_value());
-            active.template_version = Set(Some(job.target_version));
-            active.updated_at = Set(Utc::now());
-            active.update(&tx).await.map_err(|e| e.to_string())?;
+            if form.schema == schema_value && form.settings == settings_value {
+                unchanged_ids.push(form.id.clone());
+            } else {
+                let mut active: forms::ActiveModel = form.clone().into();
+                active.schema = Set(schema_value);
+                active.settings = Set(settings_value.clone());
+                active.template_version = Set(Some(job.target_version));
+                active.updated_at = Set(Utc::now());
+                active.update(&tx).await.map_err(|e| e.to_string())?;
+            }
             done += 1;
+        }
+        if !unchanged_ids.is_empty() {
+            forms::Entity::update_many()
+                .col_expr(
+                    forms::Column::TemplateVersion,
+                    sea_orm::sea_query::Expr::value(Some(job.target_version)),
+                )
+                .filter(forms::Column::Id.is_in(unchanged_ids))
+                .exec(&tx)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         update_progress(db, &job.id, done).await?;

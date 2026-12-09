@@ -1,7 +1,6 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { FolderTree, Pencil, Plus, RefreshCw, Save, Search, X } from 'lucide-react';
-import { Pagination, PaginationFallback } from '../components/Pagination';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, invalidateCache } from '../lib/api';
 import {
@@ -177,11 +176,13 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [applyJob, setApplyJob] = useState<TemplateApplyJob | null>(null);
   const handledJobRef = useRef<string | null>(null);
 
-  const [formsData, setFormsData] = useState<GroupFormListResponse | null>(null);
+  const [formsItems, setFormsItems] = useState<GroupForm[]>([]);
+  const [formsTotal, setFormsTotal] = useState(0);
+  const [formsNextCursor, setFormsNextCursor] = useState<string | null>(null);
+  const [formsLoadingMore, setFormsLoadingMore] = useState(false);
   const [formsLoading, setFormsLoading] = useState(false);
   const [formsRefreshing, setFormsRefreshing] = useState(false);
   const [formsError, setFormsError] = useState('');
-  const [formsPage, setFormsPage] = useState(1);
   const [formsQuery, setFormsQuery] = useState('');
   const [formsInput, setFormsInput] = useState('');
   const [includeArchived, setIncludeArchived] = useState(false);
@@ -447,29 +448,40 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
   const formsQueryString = useMemo(() => {
     const params = new URLSearchParams();
-    params.set('page', String(formsPage));
     if (formsQuery) params.set('q', formsQuery);
     if (includeArchived) params.set('include_archived', 'true');
     return params.toString();
-  }, [formsPage, formsQuery, includeArchived]);
-
+  }, [formsQuery, includeArchived]);
   const loadForms = useCallback(
-    async (background = false, signal?: AbortSignal) => {
+    async (background = false, signal?: AbortSignal, cursor?: string) => {
       if (!id) return;
       const reqId = ++formsReqRef.current;
-      if (background) setFormsRefreshing(true);
-      else {
-        setFormsLoading(true);
-        setFormsData(null);
+      const firstPage = !cursor;
+      if (firstPage) {
+        if (background) setFormsRefreshing(true);
+        else {
+          setFormsLoading(true);
+          setFormsItems([]);
+          setFormsTotal(0);
+          setFormsNextCursor(null);
+        }
+      } else {
+        setFormsLoadingMore(true);
       }
       setFormsError('');
       try {
+        const params = new URLSearchParams(formsQueryString);
+        if (cursor) params.set('cursor', cursor);
         const res = await apiFetch<GroupFormListResponse>(
-          `/api/admin/form-groups/${encodeURIComponent(id)}/forms?${formsQueryString}`,
+          `/api/admin/form-groups/${encodeURIComponent(id)}/forms?${params.toString()}`,
           { signal }
         );
         if (signal?.aborted || reqId !== formsReqRef.current) return;
-        setFormsData(res);
+        setFormsTotal(res.pagination.total_count);
+        setFormsNextCursor(res.next_cursor ?? null);
+        setFormsItems((prev) =>
+          firstPage ? res.forms : [...prev, ...res.forms]
+        );
       } catch (err) {
         if (signal?.aborted || reqId !== formsReqRef.current) return;
         setFormsError(err instanceof Error ? err.message : '加载组内表单失败');
@@ -477,6 +489,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         if (reqId === formsReqRef.current && !signal?.aborted) {
           setFormsLoading(false);
           setFormsRefreshing(false);
+          setFormsLoadingMore(false);
         }
       }
     },
@@ -490,11 +503,18 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     return () => controller.abort();
   }, [tab, loadForms]);
 
+  const handleLoadMoreForms = () => {
+    if (!formsNextCursor || formsLoadingMore) return;
+    void loadForms(false, undefined, formsNextCursor);
+  };
+
   useEffect(() => {
-    if (!formsData) return;
-    const totalPages = Math.max(1, Math.trunc(formsData.pagination.total_pages) || 1);
-    if (formsPage > totalPages) setFormsPage(totalPages);
-  }, [formsData, formsPage]);
+    if (tab !== 'forms') return;
+    const controller = new AbortController();
+    void loadForms(false, controller.signal);
+    return () => controller.abort();
+  }, [tab, loadForms]);
+
   useEffect(() => {
     if (!applyJob) return;
     const key = `${applyJob.id}:${applyJob.status}`;
@@ -520,7 +540,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
   const handleFormsSearch = (e: FormEvent) => {
     e.preventDefault();
-    setFormsPage(1);
+
     setFormsQuery(formsInput.trim());
   };
 
@@ -550,7 +570,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       setNewFormKey('');
       setNewFormName('');
       setNewFormSlug('');
-      setFormsPage(1);
+
       setFormsQuery('');
       setFormsInput('');
       void loadForms(true);
@@ -768,7 +788,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     );
   }
 
-  const forms = formsData?.forms ?? [];
+  const forms = formsItems;
   const inboxRows = inboxItems;
   const inboxBusyAny = inboxBusy !== '';
 
@@ -1042,15 +1062,13 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                       checked={includeArchived}
                       onChange={(e) => {
                         setIncludeArchived(e.target.checked);
-                        setFormsPage(1);
+
                       }}
                     />
                     <span>包含已归档</span>
                   </label>
                 </form>
-                {formsData && (
-                  <span className="text-muted">共 {formsData.pagination.total_count} 个</span>
-                )}
+                <span className="text-muted">共 {formsTotal} 个</span>
               </div>
             </div>
 
@@ -1078,6 +1096,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                       <th>slug</th>
                       <th>模板版本</th>
                       <th>提交数</th>
+                      <th>待审</th>
                       <th>状态</th>
                       <th>创建时间</th>
                       <th className="col-actions">操作</th>
@@ -1096,6 +1115,13 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                           {form.template_version === null ? '—' : `v${form.template_version}`}
                         </td>
                         <td>{form.submission_count}</td>
+                        <td>
+                          {form.pending_count > 0 ? (
+                            <span className="badge badge-warn">{form.pending_count}</span>
+                          ) : (
+                            <span className="text-muted">0</span>
+                          )}
+                        </td>
                         <td>
                           {form.archived_at ? (
                             <span className="badge badge-warn">已归档</span>
@@ -1156,10 +1182,21 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
               </div>
             )}
 
-            {formsData ? (
-              <Pagination pagination={formsData.pagination} onPageChange={setFormsPage} />
-            ) : formsError ? (
-              <PaginationFallback page={formsPage} onPageChange={setFormsPage} />
+            {formsNextCursor ? (
+              <div className="page-actions" style={{ justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={formsLoadingMore}
+                  onClick={handleLoadMoreForms}
+                >
+                  {formsLoadingMore ? '加载中...' : '加载更多'}
+                </button>
+              </div>
+            ) : forms.length > 0 ? (
+              <p className="text-muted" style={{ textAlign: 'center' }}>
+                已加载全部 {formsTotal} 个表单
+              </p>
             ) : null}
           </section>
 

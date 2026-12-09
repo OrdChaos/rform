@@ -78,6 +78,9 @@ pub mod forms {
         pub form_key: Option<String>,
         pub template_version: Option<i32>,
         pub archived_at: Option<DateTimeUtc>,
+        pub submission_count: i64,
+        pub pending_count: i64,
+        pub last_submission_at: Option<DateTimeUtc>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

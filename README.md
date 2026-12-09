@@ -214,9 +214,9 @@ GET  /api/admin/form-groups/{id}/submissions   ?status=&hook_status=&q=&page=
 ```
 
 - `PUT .../template` with `dry_run: true` returns the diff/count without writing. Without it, the template version is bumped and `follow` fields/settings are applied to every form in the group. Groups with up to 100 forms are applied synchronously (`mode: "sync"`); larger groups enqueue a background job (`mode: "async"`, HTTP 202) and return `job` with `forms_total/forms_done`; poll `GET /api/admin/form-groups/{id}/template/jobs/{job_id}`. Failed jobs retry up to 3 times with exponential backoff; admins can also retry a failed job from the UI (`POST .../template/jobs/{job_id}/retry`). Completed/failed records are purged after 30 days.
-- Group/form lists use aggregate count queries (no per-row count N+1); the group inbox filters on the denormalized `submissions.group_id` and uses `(group_id, created_at)` / `(form_id, created_at)` indexes.
-- The group inbox supports keyset pagination: pass `?cursor=<next_cursor>` to fetch the next page without deep `OFFSET`; the admin UI uses a “加载更多” button and keeps the total count stable across pages.
-- `POST .../forms` is idempotent on `(group_id, form_key)`; repeat calls return the existing form with `created: false`.
+- Group/form lists use denormalized `forms.submission_count/pending_count/last_submission_at` (backfilled by migration), so list/inbox screens do not issue per-row counts. A 24h reconciliation worker repairs drift; `FORM_COUNTER_RECONCILE_HOURS=0` disables it, and `POST /api/admin/forms/{id}/reconcile-counters` forces one form.
+- The group inbox and group forms list support keyset pagination: pass `?cursor=<next_cursor>` to fetch the next page without deep `OFFSET`; the admin UI uses “加载更多”.
+- Recent template jobs can be listed with `GET /api/admin/form-groups/{id}/template/jobs?page=`.
 - Public lookup: `GET /api/form-groups/{group_slug}/forms/{form_key}` returns the form's slug/meta.
 
 ### Submitter tracking
@@ -262,6 +262,7 @@ Pinning is a normal custom status (`pinned`, `public: true`) rather than a paylo
 | `HOOK_JOB_RETENTION_DAYS` | `30` | Keep completed hook jobs (`0` disables cleanup) |
 | `AUDIT_RETENTION_DAYS` | `180` | Keep audit logs (`0` disables cleanup) |
 | `SUBMISSION_RETENTION_DAYS` | `0` | Keep submissions (`0` keeps forever) |
+| `FORM_COUNTER_RECONCILE_HOURS` | `24` | Recompute per-form submission/pending counters (`0` disables); manual repair via `POST /api/admin/forms/{id}/reconcile-counters`. |
 | `LOGIN_GLOBAL_PER_MIN` | `300` | Global login attempt cap across all IPs |
 
 ### Optional Integrations

@@ -13,6 +13,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySe
 use crate::models::{
     audit_logs, email_outbox, form_group_template_applies, hook_jobs, sessions, submissions,
 };
+use crate::services::form_counters;
 
 const TICK: Duration = Duration::from_secs(600);
 const FIRST_RUN_DELAY: Duration = Duration::from_secs(45);
@@ -72,6 +73,15 @@ pub async fn run_cleanup(db: &DatabaseConnection) {
     let submission_days = retention_days("SUBMISSION_RETENTION_DAYS", 0);
     if submission_days > 0 {
         let cutoff = now - ChronoDuration::days(submission_days);
+        let affected_forms: Vec<String> = submissions::Entity::find()
+            .select_only()
+            .column(submissions::Column::FormId)
+            .filter(submissions::Column::CreatedAt.lt(cutoff))
+            .distinct()
+            .into_tuple::<String>()
+            .all(db)
+            .await
+            .unwrap_or_default();
         let expired_ids = submissions::Entity::find()
             .select_only()
             .column(submissions::Column::Id)
@@ -106,6 +116,7 @@ pub async fn run_cleanup(db: &DatabaseConnection) {
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "could not purge expired submissions"),
         }
+        form_counters::recompute_forms(db, &affected_forms).await;
     }
 
     // Completed/failed template-apply jobs are diagnostic records; keep 30 days.

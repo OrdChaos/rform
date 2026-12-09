@@ -56,6 +56,10 @@ pub fn routes() -> Routes {
             api_group_form_update,
         )
         .get(
+            "/api/admin/form-groups/{id}/template/jobs",
+            api_group_template_jobs,
+        )
+        .get(
             "/api/admin/form-groups/{id}/template/jobs/{job_id}",
             api_group_template_job,
         )
@@ -80,6 +84,7 @@ struct FormsQuery {
     page: Option<u64>,
     q: Option<String>,
     include_archived: Option<bool>,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -172,7 +177,7 @@ fn group_json(group: &form_groups::Model, form_count: u64) -> Value {
     })
 }
 
-fn form_json(form: &forms::Model, submission_count: u64) -> Value {
+fn form_json(form: &forms::Model) -> Value {
     json!({
         "id": form.id,
         "form_key": form.form_key,
@@ -185,10 +190,11 @@ fn form_json(form: &forms::Model, submission_count: u64) -> Value {
         "archived_at": form.archived_at,
         "created_at": form.created_at,
         "updated_at": form.updated_at,
-        "submission_count": submission_count,
+        "submission_count": form.submission_count,
+        "pending_count": form.pending_count,
+        "last_submission_at": form.last_submission_at,
     })
 }
-
 async fn find_group(
     ctx: &AppContext,
     id: &str,
@@ -209,23 +215,9 @@ async fn form_count(ctx: &AppContext, group_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-async fn submission_count(ctx: &AppContext, form_id: &str) -> u64 {
-    submissions::Entity::find()
-        .filter(submissions::Column::FormId.eq(form_id.to_string()))
-        .count(&ctx.db)
-        .await
-        .unwrap_or(0)
-}
-
 #[derive(FromQueryResult)]
 struct GroupFormCountRow {
     group_id: Option<String>,
-    count: i64,
-}
-
-#[derive(FromQueryResult)]
-struct FormSubmissionCountRow {
-    form_id: String,
     count: i64,
 }
 
@@ -250,29 +242,6 @@ async fn form_counts_by_group(
         if let Some(group_id) = row.group_id {
             counts.insert(group_id, std::cmp::max(row.count, 0) as u64);
         }
-    }
-    Ok(counts)
-}
-
-async fn submission_counts_by_form(
-    ctx: &AppContext,
-    form_ids: &[String],
-) -> Result<HashMap<String, u64>> {
-    let mut counts = HashMap::new();
-    if form_ids.is_empty() {
-        return Ok(counts);
-    }
-    let rows = submissions::Entity::find()
-        .select_only()
-        .column(submissions::Column::FormId)
-        .column_as(Expr::col(submissions::Column::Id).count(), "count")
-        .filter(submissions::Column::FormId.is_in(form_ids.to_vec()))
-        .group_by(submissions::Column::FormId)
-        .into_model::<FormSubmissionCountRow>()
-        .all(&ctx.db)
-        .await?;
-    for row in rows {
-        counts.insert(row.form_id, std::cmp::max(row.count, 0) as u64);
     }
     Ok(counts)
 }
@@ -572,6 +541,36 @@ async fn api_group_template_update(
     }
 }
 
+async fn api_group_template_jobs(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let group = match find_group(&ctx, &id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
+    let base = form_group_template_applies::Entity::find()
+        .filter(form_group_template_applies::Column::GroupId.eq(group.id));
+    let total_count = base.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let rows = base
+        .order_by_desc(form_group_template_applies::Column::CreatedAt)
+        .offset(offset)
+        .limit(20)
+        .all(&ctx.db)
+        .await?;
+    let jobs: Vec<Value> = rows.iter().map(form_group_apply::job_json).collect();
+    Ok(api_ok(json!({
+        "jobs": jobs,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
+}
+
 async fn api_group_template_job(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -655,28 +654,47 @@ async fn api_group_forms_index(
                 .add(forms::Column::FormKey.contains(q)),
         );
     }
-    let total_count = base.clone().count(&ctx.db).await?;
+    let total_base = base.clone();
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = decode_cursor(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        base = base.filter(
+            Condition::any()
+                .add(forms::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(forms::Column::CreatedAt.eq(created_at))
+                        .add(forms::Column::Id.lt(id)),
+                ),
+        );
+    }
+    let total_count = total_base.count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let rows = base
+    let mut query_rows = base
         .order_by_desc(forms::Column::CreatedAt)
-        .offset(offset)
-        .limit(50)
-        .all(&ctx.db)
-        .await?;
-
-    let form_ids: Vec<String> = rows.iter().map(|form| form.id.clone()).collect();
-    let submission_counts = submission_counts_by_form(&ctx, &form_ids).await?;
-    let forms_json: Vec<Value> = rows
-        .into_iter()
-        .map(|form| {
-            let count = submission_counts.get(&form.id).copied().unwrap_or(0);
-            form_json(&form, count)
-        })
-        .collect();
-
+        .order_by_desc(forms::Column::Id);
+    if !cursor_mode {
+        query_rows = query_rows.offset(offset);
+    }
+    let rows = query_rows.limit(50).all(&ctx.db).await?;
+    let next_cursor = if rows.len() == 50 {
+        rows.last()
+            .map(|row| encode_cursor(row.created_at, &row.id))
+    } else {
+        None
+    };
+    let forms_json: Vec<Value> = rows.into_iter().map(|form| form_json(&form)).collect();
     Ok(api_ok(json!({
         "forms": forms_json,
         "pagination": pagination_json(page, total_pages, total_count),
+        "next_cursor": next_cursor,
     })))
 }
 
@@ -721,14 +739,14 @@ async fn api_group_form_create(
                 )
                 .await;
             }
-            let count = submission_count(&ctx, &form.id).await;
+
             Ok(json_response(
                 if created {
                     StatusCode::CREATED
                 } else {
                     StatusCode::OK
                 },
-                json!({ "ok": true, "created": created, "form": form_json(&form, count) }),
+                json!({ "ok": true, "created": created, "form": form_json(&form) }),
             ))
         }
         Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
@@ -802,10 +820,8 @@ async fn api_group_form_update(
         )),
     )
     .await;
-    let count = submission_count(&ctx, &updated.id).await;
-    Ok(api_ok(
-        json!({ "ok": true, "form": form_json(&updated, count) }),
-    ))
+
+    Ok(api_ok(json!({ "ok": true, "form": form_json(&updated) })))
 }
 
 async fn api_group_form_batch(

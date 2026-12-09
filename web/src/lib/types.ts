@@ -88,6 +88,9 @@ export interface FormDetail {
   form_key: string | null;
   template_version: number | null;
   archived_at: string | null;
+  submission_count: number;
+  pending_count: number;
+  last_submission_at: string | null;
   created_at: string;
   updated_at: string;
   fields: FieldItem[];
@@ -322,14 +325,17 @@ export interface GroupForm {
   group_id: string;
   template_version: number | null;
   archived_at: string | null;
+  submission_count: number;
+  pending_count: number;
+  last_submission_at: string | null;
   created_at: string;
   updated_at: string;
-  submission_count: number;
 }
 
 export interface GroupFormListResponse {
   forms: GroupForm[];
   pagination: Pagination;
+  next_cursor?: string | null;
 }
 
 export interface GroupSubmission {
@@ -424,6 +430,10 @@ export interface TemplateApplyJobResponse {
   job: TemplateApplyJob;
 }
 
+export interface TemplateApplyJobListResponse {
+  jobs: TemplateApplyJob[];
+  pagination: Pagination;
+}
 export interface CreateGroupFormResponse {
   ok: true;
   created: boolean;

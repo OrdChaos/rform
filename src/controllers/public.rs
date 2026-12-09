@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use crate::models::{form_groups, forms, submissions};
 use crate::services::{
-    api_tokens, challenge, email, hooks, ratelimit, schema, settings::FormSettings, statuses,
+    api_tokens, challenge, email, form_counters, hooks, ratelimit, schema, settings::FormSettings,
+    statuses,
 };
 
 const MAX_BODY: usize = 16 * 1024;
@@ -733,6 +734,7 @@ async fn submit_inner(
         status_updated_at: Set(Some(now)),
     };
     submissions::Entity::insert(model).exec(&ctx.db).await?;
+    form_counters::on_submission_created(&ctx.db, &form.id, true, now).await;
 
     if has_hooks {
         if let Err(e) = hooks::enqueue_for_submission(&ctx.db, &form, &id).await {
