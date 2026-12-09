@@ -30,6 +30,7 @@ import type {
   GroupSubmissionListResponse,
   GroupTemplate,
   TemplateApplyJob,
+  TemplateApplyJobListResponse,
   TemplateApplyJobResponse,
   TemplateApplyResponse,
   TemplateDiff,
@@ -174,6 +175,8 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [templateDiff, setTemplateDiff] = useState<TemplateDiff | null>(null);
   const [diffMeta, setDiffMeta] = useState<DiffMeta | null>(null);
   const [applyJob, setApplyJob] = useState<TemplateApplyJob | null>(null);
+  const [jobs, setJobs] = useState<TemplateApplyJob[]>([]);
+  const [jobsError, setJobsError] = useState('');
   const handledJobRef = useRef<string | null>(null);
 
   const [formsItems, setFormsItems] = useState<GroupForm[]>([]);
@@ -309,6 +312,19 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     }
   };
 
+  const loadJobs = useCallback(async () => {
+    if (!id) return;
+    try {
+      const res = await apiFetch<TemplateApplyJobListResponse>(
+        `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs`
+      );
+      setJobs(res.jobs);
+      setJobsError('');
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : '加载模板任务失败');
+    }
+  }, [id]);
+
   const pollApplyJob = useCallback(
     async (jobId: string) => {
       for (let attempt = 0; attempt < 240; attempt += 1) {
@@ -327,20 +343,25 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     [id]
   );
 
-  const handleRetryApplyJob = async () => {
-    if (!id || !applyJob || templateBusy) return;
+  const retryJob = async (job: TemplateApplyJob) => {
+    if (!id || templateBusy) return;
     try {
       setTemplateError('');
       const res = await apiFetch<TemplateApplyJobResponse>(
-        `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs/${encodeURIComponent(applyJob.id)}/retry`,
+        `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs/${encodeURIComponent(job.id)}/retry`,
         { method: 'POST' }
       );
       setApplyJob(res.job);
       notify('任务已重新排队', 'info');
+      void loadJobs();
       void pollApplyJob(res.job.id);
     } catch (err) {
       setTemplateError(err instanceof Error ? err.message : '重试任务失败');
     }
+  };
+
+  const handleRetryApplyJob = () => {
+    if (applyJob) void retryJob(applyJob);
   };
 
   const handleApplyTemplate = async () => {
@@ -375,6 +396,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         setApplyJob(res.job);
         notify('已提交后台应用任务，正在更新表单…', 'info');
         void pollApplyJob(res.job.id);
+        void loadJobs();
         return;
       }
       const result = res.result;
@@ -394,6 +416,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       );
       notify(`模板已应用：v${result.version}，更新 ${result.forms_updated} 个表单`);
       void loadGroup({ silent: true });
+      void loadJobs();
     } catch (err) {
       setTemplateError(err instanceof Error ? err.message : '应用模板失败');
     } finally {
@@ -503,6 +526,10 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     return () => controller.abort();
   }, [tab, loadForms]);
 
+  useEffect(() => {
+    if (tab === 'template') void loadJobs();
+  }, [tab, loadJobs]);
+
   const handleLoadMoreForms = () => {
     if (!formsNextCursor || formsLoadingMore) return;
     void loadForms(false, undefined, formsNextCursor);
@@ -532,11 +559,13 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       notify(`模板应用完成：v${applyJob.target_version}，更新 ${applyJob.forms_done} 个表单`);
       void loadGroup({ silent: true });
       void loadForms(true);
+      void loadJobs();
     } else if (applyJob.status === 'failed') {
       handledJobRef.current = key;
       setTemplateError(applyJob.error || '模板应用任务失败');
+      void loadJobs();
     }
-  }, [applyJob, loadGroup, loadForms, notify]);
+  }, [applyJob, loadGroup, loadForms, loadJobs, notify]);
 
   const handleFormsSearch = (e: FormEvent) => {
     e.preventDefault();
@@ -1014,6 +1043,74 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
             {templateDiff && diffMeta && (
               <TemplateDiffPanel diff={templateDiff} meta={diffMeta} />
+            )}
+          </div>
+        </section>
+      )}
+
+      {tab === 'template' && (jobs.length > 0 || jobsError) && (
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">最近模板任务</h2>
+              <p className="card-desc">失败任务可手动重试；完成/失败记录保留 30 天</p>
+            </div>
+          </div>
+          <div className="card-body">
+            {jobsError && <div className="alert alert-danger">{jobsError}</div>}
+            {jobs.length > 0 && (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>版本</th>
+                      <th>状态</th>
+                      <th>进度</th>
+                      <th>错误</th>
+                      <th>创建时间</th>
+                      <th className="col-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {jobs.map((job) => (
+                      <tr key={job.id}>
+                        <td className="mono">
+                          v{job.from_version} → v{job.target_version}
+                        </td>
+                        <td>
+                          <span
+                            className={`badge ${
+                              job.status === 'completed'
+                                ? 'badge-success'
+                                : job.status === 'failed'
+                                  ? 'badge-warn'
+                                  : ''
+                            }`}
+                          >
+                            {job.status}
+                          </span>
+                        </td>
+                        <td>
+                          {job.forms_done} / {job.forms_total}
+                        </td>
+                        <td className="text-muted">{job.error ?? '—'}</td>
+                        <td className="mono text-muted">{formatTime(job.created_at)}</td>
+                        <td className="col-actions">
+                          {job.status === 'failed' && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void retryJob(job)}
+                            >
+                              重试
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </section>
