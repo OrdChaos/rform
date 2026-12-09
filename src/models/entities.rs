@@ -290,6 +290,8 @@ pub mod form_group_template_applies {
         pub status: String,
         pub forms_total: i64,
         pub forms_done: i64,
+        pub attempts: i32,
+        pub next_attempt_at: Option<DateTimeUtc>,
         pub error: Option<String>,
         pub created_by: String,
         pub created_at: DateTimeUtc,

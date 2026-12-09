@@ -12,6 +12,8 @@ mod m20261208_000006_admin_api_tokens;
 mod m20261209_000007_retention;
 mod m20261209_000008_form_groups;
 mod m20261209_000009_form_group_apply_jobs;
+mod m20261209_000010_apply_job_retry;
+mod m20261209_000011_group_inbox_indexes;
 
 pub struct Migrator;
 
@@ -28,6 +30,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261209_000007_retention::Migration),
             Box::new(m20261209_000008_form_groups::Migration),
             Box::new(m20261209_000009_form_group_apply_jobs::Migration),
+            Box::new(m20261209_000010_apply_job_retry::Migration),
+            Box::new(m20261209_000011_group_inbox_indexes::Migration),
         ]
     }
 }

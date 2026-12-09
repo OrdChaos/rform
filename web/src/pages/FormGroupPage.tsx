@@ -324,6 +324,22 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     [id]
   );
 
+  const handleRetryApplyJob = async () => {
+    if (!id || !applyJob || templateBusy) return;
+    try {
+      setTemplateError('');
+      const res = await apiFetch<TemplateApplyJobResponse>(
+        `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs/${encodeURIComponent(applyJob.id)}/retry`,
+        { method: 'POST' }
+      );
+      setApplyJob(res.job);
+      notify('任务已重新排队', 'info');
+      void pollApplyJob(res.job.id);
+    } catch (err) {
+      setTemplateError(err instanceof Error ? err.message : '重试任务失败');
+    }
+  };
+
   const handleApplyTemplate = async () => {
     if (!id || templateBusy) return;
     let template: GroupTemplate;
@@ -938,12 +954,27 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
             {applyJob && (
               <div className="alert alert-warn">
-                后台应用任务（v{applyJob.from_version} → v{applyJob.target_version}）：{' '}
-                {applyJob.status === 'completed'
-                  ? `完成，共更新 ${applyJob.forms_done} 个表单`
-                  : applyJob.status === 'failed'
-                    ? `失败：${applyJob.error ?? '未知错误'}`
-                    : `${applyJob.forms_done} / ${applyJob.forms_total} 个表单`}
+                <span>
+                  后台应用任务（v{applyJob.from_version} → v{applyJob.target_version}）：{' '}
+                  {applyJob.status === 'completed'
+                    ? `完成，共更新 ${applyJob.forms_done} 个表单`
+                    : applyJob.status === 'failed'
+                      ? `失败：${applyJob.error ?? '未知错误'}`
+                      : `${applyJob.forms_done} / ${applyJob.forms_total} 个表单`}
+                  {applyJob.attempts > 0 && applyJob.status !== 'completed'
+                    ? `（已尝试 ${applyJob.attempts} 次）`
+                    : ''}
+                </span>
+                {applyJob.status === 'failed' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={templateBusy !== ''}
+                    onClick={() => void handleRetryApplyJob()}
+                  >
+                    重试任务
+                  </button>
+                )}
               </div>
             )}
 

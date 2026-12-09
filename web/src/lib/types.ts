@@ -402,6 +402,8 @@ export interface TemplateApplyJob {
   status: 'pending' | 'running' | 'completed' | 'failed';
   forms_total: number;
   forms_done: number;
+  attempts: number;
+  next_attempt_at: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;

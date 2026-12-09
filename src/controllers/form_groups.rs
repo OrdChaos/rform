@@ -14,7 +14,7 @@ use loco_rs::prelude::*;
 use sea_orm::{
     sea_query::{Expr, ExprTrait},
     ColumnTrait, Condition, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, Set, TransactionTrait,
+    Set, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -57,6 +57,10 @@ pub fn routes() -> Routes {
         .get(
             "/api/admin/form-groups/{id}/template/jobs/{job_id}",
             api_group_template_job,
+        )
+        .post(
+            "/api/admin/form-groups/{id}/template/jobs/{job_id}/retry",
+            api_group_template_job_retry,
         )
         .get(
             "/api/admin/form-groups/{id}/submissions",
@@ -567,6 +571,40 @@ async fn api_group_template_job(
     Ok(api_ok(json!({ "job": form_group_apply::job_json(&job) })))
 }
 
+async fn api_group_template_job_retry(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path((group_id, job_id)): Path<(String, String)>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let exists = form_group_template_applies::Entity::find_by_id(job_id.clone())
+        .filter(form_group_template_applies::Column::GroupId.eq(group_id.clone()))
+        .count(&ctx.db)
+        .await?;
+    if exists == 0 {
+        return Ok(api_error(StatusCode::NOT_FOUND, "任务不存在"));
+    }
+    match form_group_apply::retry_job(&ctx.db, &job_id).await {
+        Ok(job) => {
+            audit(
+                &ctx,
+                &admin.id,
+                "retry_template_apply",
+                "form_group",
+                Some(&group_id),
+                Some(&format!("job={job_id}")),
+            )
+            .await;
+            Ok(api_ok(json!({ "job": form_group_apply::job_json(&job) })))
+        }
+        Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
+    }
+}
+
 async fn api_group_forms_index(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -867,13 +905,8 @@ async fn api_group_submissions_index(
         Err(resp) => return Ok(resp),
     };
 
-    let form_ids = forms::Entity::find()
-        .select_only()
-        .column(forms::Column::Id)
-        .filter(forms::Column::GroupId.eq(group.id.clone()))
-        .into_query();
     let mut base =
-        submissions::Entity::find().filter(submissions::Column::FormId.in_subquery(form_ids));
+        submissions::Entity::find().filter(submissions::Column::GroupId.eq(group.id.clone()));
     if let Some(status) = query
         .status
         .as_deref()

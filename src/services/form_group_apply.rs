@@ -2,15 +2,15 @@
 //!
 //! Small groups are applied synchronously by the controller. Larger groups
 //! enqueue a job here; the worker publishes the new template version, then
-//! updates forms one at a time and reports progress. Jobs are retryable: forms
+//! updates forms in small transactions and reports progress. Jobs are retryable: forms
 //! already on the target version are skipped.
 
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -34,6 +34,8 @@ pub fn job_json(job: &form_group_template_applies::Model) -> Value {
         "status": job.status,
         "forms_total": job.forms_total,
         "forms_done": job.forms_done,
+        "attempts": job.attempts,
+        "next_attempt_at": job.next_attempt_at,
         "error": job.error,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
@@ -85,6 +87,8 @@ pub async fn create_job(
         status: "pending".to_string(),
         forms_total,
         forms_done: 0,
+        attempts: 0,
+        next_attempt_at: None,
         error: None,
         created_by: admin_id.to_string(),
         created_at: now,
@@ -101,6 +105,8 @@ pub async fn create_job(
         status: Set(job.status.clone()),
         forms_total: Set(job.forms_total),
         forms_done: Set(job.forms_done),
+        attempts: Set(0),
+        next_attempt_at: Set(None),
         error: Set(None),
         created_by: Set(job.created_by.clone()),
         created_at: Set(job.created_at),
@@ -140,6 +146,11 @@ pub fn spawn_worker(db: DatabaseConnection) {
 async fn process_next(db: &DatabaseConnection) -> Result<(), String> {
     let Some(job) = form_group_template_applies::Entity::find()
         .filter(form_group_template_applies::Column::Status.eq("pending"))
+        .filter(
+            Condition::any()
+                .add(form_group_template_applies::Column::NextAttemptAt.is_null())
+                .add(form_group_template_applies::Column::NextAttemptAt.lte(Utc::now())),
+        )
         .order_by_asc(form_group_template_applies::Column::CreatedAt)
         .one(db)
         .await
@@ -222,10 +233,26 @@ async fn mark_failed(
 ) -> Result<(), String> {
     let now = Utc::now();
     let error: String = error.chars().take(1000).collect();
+    let attempts = job.attempts + 1;
+    let retry = attempts < 3;
+    let next_attempt = if retry {
+        let delay = 30i64 * 2i64.pow((attempts - 1).max(0) as u32);
+        Some(now + ChronoDuration::seconds(delay))
+    } else {
+        None
+    };
     form_group_template_applies::Entity::update_many()
         .col_expr(
             form_group_template_applies::Column::Status,
-            sea_orm::sea_query::Expr::value("failed"),
+            sea_orm::sea_query::Expr::value(if retry { "pending" } else { "failed" }),
+        )
+        .col_expr(
+            form_group_template_applies::Column::Attempts,
+            sea_orm::sea_query::Expr::value(attempts),
+        )
+        .col_expr(
+            form_group_template_applies::Column::NextAttemptAt,
+            sea_orm::sea_query::Expr::value(next_attempt),
         )
         .col_expr(
             form_group_template_applies::Column::Error,
@@ -233,7 +260,7 @@ async fn mark_failed(
         )
         .col_expr(
             form_group_template_applies::Column::FinishedAt,
-            sea_orm::sea_query::Expr::value(Some(now)),
+            sea_orm::sea_query::Expr::value(if retry { None } else { Some(now) }),
         )
         .col_expr(
             form_group_template_applies::Column::UpdatedAt,
@@ -243,8 +270,73 @@ async fn mark_failed(
         .exec(db)
         .await
         .map_err(|e| e.to_string())?;
-    tracing::warn!(job = %job.id, error = %error, "template apply job failed");
+    if retry {
+        tracing::warn!(
+            job = %job.id,
+            attempts,
+            error = %error,
+            "template apply job failed; retry scheduled"
+        );
+    } else {
+        tracing::warn!(job = %job.id, attempts, error = %error, "template apply job failed permanently");
+    }
     Ok(())
+}
+
+/// Manual retry for a failed job. Resets the backoff and attempts counter.
+pub async fn retry_job(
+    db: &DatabaseConnection,
+    job_id: &str,
+) -> Result<form_group_template_applies::Model, String> {
+    let Some(job) = form_group_template_applies::Entity::find_by_id(job_id.to_string())
+        .one(db)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("任务不存在".to_string());
+    };
+    if job.status != "failed" {
+        return Err("只有失败的任务可以重试".to_string());
+    }
+    let now = Utc::now();
+    form_group_template_applies::Entity::update_many()
+        .col_expr(
+            form_group_template_applies::Column::Status,
+            sea_orm::sea_query::Expr::value("pending"),
+        )
+        .col_expr(
+            form_group_template_applies::Column::Attempts,
+            sea_orm::sea_query::Expr::value(0),
+        )
+        .col_expr(
+            form_group_template_applies::Column::NextAttemptAt,
+            sea_orm::sea_query::Expr::value(None::<DateTime<Utc>>),
+        )
+        .col_expr(
+            form_group_template_applies::Column::FormsDone,
+            sea_orm::sea_query::Expr::value(0),
+        )
+        .col_expr(
+            form_group_template_applies::Column::Error,
+            sea_orm::sea_query::Expr::value(None::<String>),
+        )
+        .col_expr(
+            form_group_template_applies::Column::FinishedAt,
+            sea_orm::sea_query::Expr::value(None::<DateTime<Utc>>),
+        )
+        .col_expr(
+            form_group_template_applies::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(now),
+        )
+        .filter(form_group_template_applies::Column::Id.eq(job_id.to_string()))
+        .exec(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    form_group_template_applies::Entity::find_by_id(job_id.to_string())
+        .one(db)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "任务不存在".to_string())
 }
 
 async fn run_job(
@@ -285,24 +377,25 @@ async fn run_job(
         .map_err(|e| e.to_string())?;
 
     let mut done = 0i64;
-    for form in form_ids {
-        if form.template_version == Some(job.target_version) {
+    for chunk in form_ids.chunks(PROGRESS_BATCH as usize) {
+        let tx = db.begin().await.map_err(|e| e.to_string())?;
+        for form in chunk {
+            if form.template_version == Some(job.target_version) {
+                done += 1;
+                continue;
+            }
+            let (schema_value, _) = resolve_schema(&template, Some(&form.schema))?;
+            let mut active: forms::ActiveModel = form.clone().into();
+            active.schema = Set(schema_value);
+            active.settings = Set(template.settings.to_value());
+            active.template_version = Set(Some(job.target_version));
+            active.updated_at = Set(Utc::now());
+            active.update(&tx).await.map_err(|e| e.to_string())?;
             done += 1;
-            continue;
         }
-        let (schema_value, _) = resolve_schema(&template, Some(&form.schema))?;
-        let mut active: forms::ActiveModel = form.into();
-        active.schema = Set(schema_value);
-        active.settings = Set(template.settings.to_value());
-        active.template_version = Set(Some(job.target_version));
-        active.updated_at = Set(Utc::now());
-        active.update(db).await.map_err(|e| e.to_string())?;
-        done += 1;
-        if done % PROGRESS_BATCH == 0 {
-            update_progress(db, &job.id, done).await?;
-        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        update_progress(db, &job.id, done).await?;
     }
-    update_progress(db, &job.id, done).await?;
     Ok(())
 }
 
