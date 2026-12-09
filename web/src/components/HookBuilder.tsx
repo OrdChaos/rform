@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
 import type { HookConfig } from '../lib/types';
 
@@ -118,9 +118,17 @@ function sendFieldsStr(obj: Record<string, unknown>): string {
   return '';
 }
 
+function clampInt(raw: string, min: number, max: number, fallback: number): number {
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n) || raw.trim() === '') return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }: Props) {
+  const idPrefix = useId();
   const [rawJson, setRawJson] = useState(() => JSON.stringify(hooks, null, 2));
   const [jsonError, setJsonError] = useState('');
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const textareaFocused = useRef(false);
 
   // Sync from props only on external changes; never while the user is editing,
@@ -130,6 +138,19 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
     setRawJson(JSON.stringify(hooks, null, 2));
     setJsonError('');
   }, [hooks]);
+
+  const setDraft = (key: string, value: string) => {
+    setDrafts((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const clearDraft = (key: string) => {
+    setDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
 
   const hasEnabledLlm = hooks.some((h) => h.enabled && h.type === 'openai_compatible');
 
@@ -155,6 +176,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
   const switchHookType = (index: number, newType: HookConfig['type']) => {
     const current = hooks[index];
     const template = newType === 'openai_compatible' ? defaultLlmHook(index) : defaultHttpHook(index);
+    setDrafts({});
     updateHook(index, {
       type: newType,
       timeout_ms: template.timeout_ms,
@@ -167,6 +189,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
   };
 
   const removeHook = (index: number) => {
+    setDrafts({});
     onChange(hooks.filter((_, i) => i !== index));
   };
 
@@ -181,12 +204,14 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
     const trimmed = value.trim();
     if (!trimmed) {
       setJsonError('');
+      setDrafts({});
       onChange([]);
       return;
     }
     try {
       const next = parseHooksJson(trimmed);
       setJsonError('');
+      setDrafts({});
       onChange(next);
     } catch (e) {
       // Reject the whole input and keep the previous hooks untouched.
@@ -253,6 +278,11 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
           {hooks.map((hook, index) => {
             const cfg = hook.config ?? {};
             const isLlm = hook.type === 'openai_compatible';
+            const fid = (name: string) => `${idPrefix}-${index}-${name}`;
+            const timeoutKey = `${index}:timeout_ms`;
+            const attemptsKey = `${index}:max_attempts`;
+            const maxTokensKey = `${index}:max_tokens`;
+            const sendFieldsKey = `${index}:send_fields`;
             return (
               <div key={`${index}-${hook.type}`} className="hook-card">
                 <div className="hook-card-head">
@@ -287,8 +317,9 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
 
                 <div className="form-grid">
                   <div className="field">
-                    <label>Hook ID</label>
+                    <label htmlFor={fid('id')}>Hook ID</label>
                     <input
+                      id={fid('id')}
                       className="input input-sm mono"
                       value={hook.id}
                       placeholder="llm-review-1"
@@ -296,8 +327,9 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                     />
                   </div>
                   <div className="field">
-                    <label>类型</label>
+                    <label htmlFor={fid('type')}>类型</label>
                     <select
+                      id={fid('type')}
                       className="select select-sm"
                       value={hook.type}
                       onChange={(e) => switchHookType(index, e.target.value as HookConfig['type'])}
@@ -307,44 +339,65 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                     </select>
                   </div>
                   <div className="field">
-                    <label>超时（毫秒，500 - 30000）</label>
+                    <label htmlFor={fid('timeout')}>超时（毫秒，500 - 30000）</label>
                     <input
+                      id={fid('timeout')}
                       type="number"
                       inputMode="numeric"
                       min={500}
                       max={30000}
                       step={500}
                       className="input input-sm"
-                      value={hook.timeout_ms ?? 5000}
-                      onChange={(e) =>
+                      value={drafts[timeoutKey] ?? String(hook.timeout_ms ?? 5000)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setDraft(timeoutKey, raw);
+                        const n = Math.trunc(Number(raw));
+                        if (raw.trim() !== '' && Number.isFinite(n) && n >= 500 && n <= 30000) {
+                          updateHook(index, { timeout_ms: n });
+                        }
+                      }}
+                      onBlur={(e) => {
                         updateHook(index, {
-                          timeout_ms: Math.max(500, Math.min(30000, Number(e.target.value) || 5000)),
-                        })
-                      }
+                          timeout_ms: clampInt(e.target.value, 500, 30000, hook.timeout_ms ?? 5000),
+                        });
+                        clearDraft(timeoutKey);
+                      }}
                     />
                   </div>
                   <div className="field">
-                    <label>最大重试次数（1 - 10）</label>
+                    <label htmlFor={fid('attempts')}>最大重试次数（1 - 10）</label>
                     <input
+                      id={fid('attempts')}
                       type="number"
                       inputMode="numeric"
                       min={1}
                       max={10}
                       className="input input-sm"
-                      value={hook.max_attempts ?? 5}
-                      onChange={(e) =>
+                      value={drafts[attemptsKey] ?? String(hook.max_attempts ?? 5)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setDraft(attemptsKey, raw);
+                        const n = Math.trunc(Number(raw));
+                        if (raw.trim() !== '' && Number.isFinite(n) && n >= 1 && n <= 10) {
+                          updateHook(index, { max_attempts: n });
+                        }
+                      }}
+                      onBlur={(e) => {
                         updateHook(index, {
-                          max_attempts: Math.max(1, Math.min(10, Number(e.target.value) || 5)),
-                        })
-                      }
+                          max_attempts: clampInt(e.target.value, 1, 10, hook.max_attempts ?? 5),
+                        });
+                        clearDraft(attemptsKey);
+                      }}
                     />
                   </div>
 
                   {isLlm ? (
                     <>
                       <div className="field">
-                        <label>Chat Completions Endpoint（HTTPS）</label>
+                        <label htmlFor={fid('endpoint')}>Chat Completions Endpoint（HTTPS）</label>
                         <input
+                          id={fid('endpoint')}
                           className="input input-sm mono"
                           value={strVal(cfg, 'endpoint')}
                           placeholder="https://api.openai.com/v1/chat/completions"
@@ -352,8 +405,9 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                         />
                       </div>
                       <div className="field">
-                        <label>模型名称</label>
+                        <label htmlFor={fid('model')}>模型名称</label>
                         <input
+                          id={fid('model')}
                           className="input input-sm mono"
                           value={strVal(cfg, 'model')}
                           placeholder="gpt-4o-mini"
@@ -361,8 +415,9 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                         />
                       </div>
                       <div className="field">
-                        <label>API Key 环境变量名</label>
+                        <label htmlFor={fid('api-key')}>API Key 环境变量名</label>
                         <input
+                          id={fid('api-key')}
                           className="input input-sm mono"
                           value={strVal(cfg, 'api_key_ref')}
                           placeholder="RFORM_HOOK_LLM_API_KEY"
@@ -370,26 +425,37 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                         />
                       </div>
                       <div className="field">
-                        <label>Max Tokens（64 - 1024）</label>
+                        <label htmlFor={fid('max-tokens')}>Max Tokens（64 - 1024）</label>
                         <input
+                          id={fid('max-tokens')}
                           type="number"
                           inputMode="numeric"
                           min={64}
                           max={1024}
                           className="input input-sm"
-                          value={numVal(cfg, 'max_tokens', 256)}
-                          onChange={(e) =>
+                          value={drafts[maxTokensKey] ?? String(numVal(cfg, 'max_tokens', 256))}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setDraft(maxTokensKey, raw);
+                            const n = Math.trunc(Number(raw));
+                            if (raw.trim() !== '' && Number.isFinite(n) && n >= 64 && n <= 1024) {
+                              updateHookConfig(index, 'max_tokens', n);
+                            }
+                          }}
+                          onBlur={(e) => {
                             updateHookConfig(
                               index,
                               'max_tokens',
-                              Math.max(64, Math.min(1024, Number(e.target.value) || 256))
-                            )
-                          }
+                              clampInt(e.target.value, 64, 1024, numVal(cfg, 'max_tokens', 256))
+                            );
+                            clearDraft(maxTokensKey);
+                          }}
                         />
                       </div>
                       <div className="field field-full">
-                        <label>审核 System Prompt</label>
+                        <label htmlFor={fid('prompt')}>审核 System Prompt</label>
                         <textarea
+                          id={fid('prompt')}
                           className="textarea"
                           value={strVal(cfg, 'system_prompt')}
                           onChange={(e) => updateHookConfig(index, 'system_prompt', e.target.value)}
@@ -414,8 +480,9 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                   ) : (
                     <>
                       <div className="field">
-                        <label>Webhook URL（HTTPS）</label>
+                        <label htmlFor={fid('url')}>Webhook URL（HTTPS）</label>
                         <input
+                          id={fid('url')}
                           className="input input-sm mono"
                           value={strVal(cfg, 'url')}
                           placeholder="https://hooks.example.com/rform"
@@ -423,8 +490,9 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                         />
                       </div>
                       <div className="field">
-                        <label>Bearer 密钥环境变量名（可选）</label>
+                        <label htmlFor={fid('secret')}>Bearer 密钥环境变量名（可选）</label>
                         <input
+                          id={fid('secret')}
                           className="input input-sm mono"
                           value={strVal(cfg, 'secret_ref')}
                           placeholder="RFORM_HOOK_WEBHOOK_SECRET"
@@ -435,18 +503,22 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                   )}
 
                   <div className="field field-full">
-                    <label>仅发送指定字段（逗号分隔，留空发送全部公开字段）</label>
+                    <label htmlFor={fid('send-fields')}>仅发送指定字段（逗号分隔，留空发送全部公开字段）</label>
                     <input
+                      id={fid('send-fields')}
                       className="input input-sm mono"
-                      value={sendFieldsStr(cfg)}
+                      value={drafts[sendFieldsKey] ?? sendFieldsStr(cfg)}
                       placeholder="name, message"
                       onChange={(e) => {
-                        const list = e.target.value
+                        const raw = e.target.value;
+                        setDraft(sendFieldsKey, raw);
+                        const list = raw
                           .split(',')
                           .map((s) => s.trim())
                           .filter(Boolean);
                         updateHookConfig(index, 'send_fields', list);
                       }}
+                      onBlur={() => clearDraft(sendFieldsKey)}
                     />
                   </div>
                 </div>

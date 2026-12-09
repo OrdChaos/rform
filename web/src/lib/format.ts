@@ -17,6 +17,7 @@ export const HOOK_STATUS_OPTIONS = [
   { value: 'needs_review', label: '待人工' },
   { value: 'error', label: '审核异常' },
   { value: 'pending', label: '审核中' },
+  { value: 'running', label: '执行中' },
   { value: 'approved', label: '已通过' },
   { value: 'rejected', label: '已拒绝' },
   { value: 'skipped', label: '人工跳过' },
@@ -54,6 +55,8 @@ export function hookStatusLabel(status: string): string {
       return '未配置';
     case 'pending':
       return '审核中';
+    case 'running':
+      return '执行中';
     case 'approved':
       return '已通过';
     case 'rejected':
@@ -73,6 +76,8 @@ export function hookStatusBadgeClass(status: string): string {
   switch (status) {
     case 'approved':
       return 'badge badge-success';
+    case 'running':
+      return 'badge badge-accent';
     case 'rejected':
     case 'error':
       return 'badge badge-danger';
@@ -88,6 +93,8 @@ export function outboxStatusLabel(status: string): string {
   switch (status) {
     case 'pending':
       return '待发送';
+    case 'sending':
+      return '发送中';
     case 'sent':
       return '已发送';
     case 'failed':
@@ -101,6 +108,8 @@ export function outboxBadgeClass(status: string): string {
   switch (status) {
     case 'sent':
       return 'badge badge-success';
+    case 'sending':
+      return 'badge badge-accent';
     case 'failed':
       return 'badge badge-danger';
     case 'pending':

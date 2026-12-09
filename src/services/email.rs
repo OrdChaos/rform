@@ -1,15 +1,15 @@
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use lettre::{
     message::{Mailbox, MultiPart},
     transport::smtp::{authentication::Credentials, AsyncSmtpTransport},
     AsyncTransport, Message, Tokio1Executor,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    sea_query::Expr, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -23,6 +23,7 @@ use super::cap::env_bool;
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RECIPIENTS: usize = 20;
+const EMAIL_LEASE_SECS: i64 = 60;
 
 pub fn validate_recipients(recipients: &str) -> Result<Vec<String>, String> {
     let mut parsed = Vec::new();
@@ -62,7 +63,7 @@ pub struct EnqueueEmail<'a> {
     pub app_url: &'a str,
 }
 
-pub async fn enqueue(db: &DatabaseConnection, req: EnqueueEmail<'_>) -> Result<(), String> {
+pub async fn enqueue<C: ConnectionTrait>(db: &C, req: EnqueueEmail<'_>) -> Result<(), String> {
     if !env_bool("EMAIL_ENABLED", false) {
         return Ok(());
     }
@@ -130,16 +131,48 @@ pub async fn retry_outbox_row(db: &DatabaseConnection, id: &str) -> Result<bool,
     else {
         return Ok(false);
     };
-    if existing.status == "sent" {
+    if matches!(existing.status.as_str(), "sent" | "sending") {
         return Ok(false);
     }
-    let mut active: email_outbox::ActiveModel = existing.into();
-    active.status = Set("pending".to_string());
-    active.attempts = Set(0);
-    active.last_error = Set(None);
-    active.next_attempt_at = Set(Utc::now());
-    active.update(db).await.map_err(|e| e.to_string())?;
-    Ok(true)
+    let res = email_outbox::Entity::update_many()
+        .col_expr(email_outbox::Column::Status, Expr::value("pending"))
+        .col_expr(email_outbox::Column::Attempts, Expr::value(0i32))
+        .col_expr(
+            email_outbox::Column::LastError,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(email_outbox::Column::NextAttemptAt, Expr::value(Utc::now()))
+        .filter(email_outbox::Column::Id.eq(id.to_string()))
+        .filter(email_outbox::Column::Status.is_not_in(["sent", "sending"]))
+        .exec(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(res.rows_affected > 0)
+}
+
+fn trunc_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(ts.timestamp_micros()).unwrap_or(ts)
+}
+
+async fn recover_stale_sending(db: &DatabaseConnection) {
+    let now = Utc::now();
+    match email_outbox::Entity::update_many()
+        .col_expr(email_outbox::Column::Status, Expr::value("pending"))
+        .col_expr(email_outbox::Column::NextAttemptAt, Expr::value(now))
+        .filter(email_outbox::Column::Status.eq("sending"))
+        .filter(email_outbox::Column::NextAttemptAt.lt(now))
+        .exec(db)
+        .await
+    {
+        Ok(res) if res.rows_affected > 0 => {
+            tracing::warn!(
+                rows = res.rows_affected,
+                "recovered stale sending email outbox rows"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "could not recover stale sending email rows"),
+    }
 }
 
 pub fn spawn_worker(db: DatabaseConnection) {
@@ -147,13 +180,19 @@ pub fn spawn_worker(db: DatabaseConnection) {
         return;
     }
     tokio::spawn(async move {
+        recover_stale_sending(&db).await;
         let mut last_purge = Instant::now() - Duration::from_secs(3600);
+        let mut last_recover = Instant::now();
         loop {
+            if last_recover.elapsed() >= Duration::from_secs(60) {
+                recover_stale_sending(&db).await;
+                last_recover = Instant::now();
+            }
             if let Err(e) = process_due(&db).await {
                 tracing::warn!(error = %e, "email outbox worker failed");
             }
             if last_purge.elapsed() >= Duration::from_secs(3600) {
-                if let Err(e) = purge_old_sent(&db).await {
+                if let Err(e) = purge_old_outbox(&db).await {
                     tracing::warn!(error = %e, "email outbox retention purge failed");
                 }
                 last_purge = Instant::now();
@@ -163,7 +202,7 @@ pub fn spawn_worker(db: DatabaseConnection) {
     });
 }
 
-async fn purge_old_sent(db: &DatabaseConnection) -> Result<(), String> {
+async fn purge_old_outbox(db: &DatabaseConnection) -> Result<(), String> {
     let days = std::env::var("OUTBOX_RETENTION_DAYS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -173,8 +212,19 @@ async fn purge_old_sent(db: &DatabaseConnection) -> Result<(), String> {
     }
     let cutoff = Utc::now() - ChronoDuration::days(days);
     email_outbox::Entity::delete_many()
-        .filter(email_outbox::Column::Status.eq("sent"))
-        .filter(email_outbox::Column::SentAt.lt(cutoff))
+        .filter(
+            Condition::any()
+                .add(
+                    Condition::all()
+                        .add(email_outbox::Column::Status.eq("sent"))
+                        .add(email_outbox::Column::SentAt.lt(cutoff)),
+                )
+                .add(
+                    Condition::all()
+                        .add(email_outbox::Column::Status.eq("failed"))
+                        .add(email_outbox::Column::CreatedAt.lt(cutoff)),
+                ),
+        )
         .exec(db)
         .await
         .map_err(|e| e.to_string())?;
@@ -182,42 +232,106 @@ async fn purge_old_sent(db: &DatabaseConnection) -> Result<(), String> {
 }
 
 async fn process_due(db: &DatabaseConnection) -> Result<(), String> {
+    let now = Utc::now();
     let due = email_outbox::Entity::find()
         .filter(email_outbox::Column::Status.eq("pending"))
-        .filter(email_outbox::Column::NextAttemptAt.lte(Utc::now()))
+        .filter(email_outbox::Column::NextAttemptAt.lte(now))
         .order_by_asc(email_outbox::Column::NextAttemptAt)
         .limit(10)
         .all(db)
         .await
         .map_err(|e| e.to_string())?;
 
+    let mut claimed: Vec<(email_outbox::Model, DateTime<Utc>)> = Vec::new();
     for row in due {
+        let lease_until = trunc_micros(Utc::now() + ChronoDuration::seconds(EMAIL_LEASE_SECS));
+        let res = email_outbox::Entity::update_many()
+            .col_expr(email_outbox::Column::Status, Expr::value("sending"))
+            .col_expr(
+                email_outbox::Column::NextAttemptAt,
+                Expr::value(lease_until),
+            )
+            .filter(email_outbox::Column::Id.eq(row.id.clone()))
+            .filter(email_outbox::Column::Status.eq("pending"))
+            .filter(email_outbox::Column::NextAttemptAt.lte(now))
+            .exec(db)
+            .await
+            .map_err(|e| e.to_string())?;
+        if res.rows_affected == 1 {
+            claimed.push((row, lease_until));
+        }
+    }
+    if claimed.is_empty() {
+        return Ok(());
+    }
+
+    // Build the SMTP transport once for the entire batch so pooled TLS
+    // connections are reused across consecutive emails.
+    let smtp_cfg = build_smtp_transport();
+    for (row, lease_until) in claimed {
         let html = row
             .html_body
             .clone()
             .unwrap_or_else(|| fallback_html(&row.body));
-        let result = send_mail(&row.recipients, &row.subject, &row.body, &html).await;
+        let result = match &smtp_cfg {
+            Ok((from_addr, transport)) => {
+                send_mail_with_transport(
+                    from_addr,
+                    transport,
+                    &row.recipients,
+                    &row.subject,
+                    &row.body,
+                    &html,
+                )
+                .await
+            }
+            Err(e) => Err(e.clone()),
+        };
         let attempts = row.attempts + 1;
-        let mut active: email_outbox::ActiveModel = row.into();
-        match result {
+        let writeback = match result {
             Ok(()) => {
-                active.status = Set("sent".to_string());
-                active.sent_at = Set(Some(Utc::now()));
-                active.last_error = Set(None);
+                email_outbox::Entity::update_many()
+                    .col_expr(email_outbox::Column::Status, Expr::value("sent"))
+                    .col_expr(email_outbox::Column::SentAt, Expr::value(Some(Utc::now())))
+                    .col_expr(
+                        email_outbox::Column::LastError,
+                        Expr::value(Option::<String>::None),
+                    )
+                    .filter(email_outbox::Column::Id.eq(row.id.clone()))
+                    .filter(email_outbox::Column::Status.eq("sending"))
+                    .filter(email_outbox::Column::NextAttemptAt.eq(lease_until))
+                    .exec(db)
+                    .await
             }
             Err(e) => {
                 let truncated: String = e.chars().take(500).collect();
-                active.attempts = Set(attempts);
-                active.last_error = Set(Some(truncated));
-                if attempts >= 5 {
-                    active.status = Set("failed".to_string());
+                let (next_status, next_attempt_at) = if attempts >= 5 {
+                    ("failed", Utc::now())
                 } else {
-                    active.next_attempt_at =
-                        Set(Utc::now() + ChronoDuration::minutes(i64::from(attempts) * 2));
-                }
+                    (
+                        "pending",
+                        Utc::now() + ChronoDuration::minutes(i64::from(attempts) * 2),
+                    )
+                };
+                email_outbox::Entity::update_many()
+                    .col_expr(email_outbox::Column::Status, Expr::value(next_status))
+                    .col_expr(email_outbox::Column::Attempts, Expr::value(attempts))
+                    .col_expr(
+                        email_outbox::Column::LastError,
+                        Expr::value(Some(truncated)),
+                    )
+                    .col_expr(
+                        email_outbox::Column::NextAttemptAt,
+                        Expr::value(next_attempt_at),
+                    )
+                    .filter(email_outbox::Column::Id.eq(row.id.clone()))
+                    .filter(email_outbox::Column::Status.eq("sending"))
+                    .filter(email_outbox::Column::NextAttemptAt.eq(lease_until))
+                    .exec(db)
+                    .await
             }
-        }
-        if let Err(e) = active.update(db).await {
+        };
+        if let Err(e) = writeback {
             tracing::warn!(error = %e, "could not update email outbox row");
         }
     }
@@ -374,21 +488,46 @@ fn fallback_html(plain: &str) -> String {
     )
 }
 
-async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> Result<(), String> {
+fn build_smtp_transport() -> Result<(Mailbox, AsyncSmtpTransport<Tokio1Executor>), String> {
     let host = std::env::var("SMTP_HOST").map_err(|_| "SMTP_HOST missing".to_string())?;
     let port = std::env::var("SMTP_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(587);
     let from = std::env::var("SMTP_FROM").map_err(|_| "SMTP_FROM missing".to_string())?;
+    let from_mailbox = from
+        .parse::<Mailbox>()
+        .map_err(|e| format!("invalid SMTP_FROM: {e}"))?;
     let username = std::env::var("SMTP_USERNAME").unwrap_or_default();
     let password = secret::read_secret("SMTP_PASSWORD").unwrap_or_default();
 
+    let mut transport = if port == 465 {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
+            .map_err(|e| format!("invalid SMTP host: {e}"))?
+            .port(port)
+            .timeout(Some(SMTP_TIMEOUT))
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)
+            .map_err(|e| format!("invalid SMTP host: {e}"))?
+            .port(port)
+            .timeout(Some(SMTP_TIMEOUT))
+    };
+    if !username.is_empty() {
+        transport = transport.credentials(Credentials::new(username, password));
+    }
+    Ok((from_mailbox, transport.build()))
+}
+
+async fn send_mail_with_transport(
+    from: &Mailbox,
+    transport: &AsyncSmtpTransport<Tokio1Executor>,
+    recipients: &str,
+    subject: &str,
+    plain: &str,
+    html: &str,
+) -> Result<(), String> {
     let mut builder = Message::builder()
-        .from(
-            from.parse::<Mailbox>()
-                .map_err(|e| format!("invalid SMTP_FROM: {e}"))?,
-        )
+        .from(from.clone())
         .subject(sanitize_header_text(subject));
 
     let mut count = 0;
@@ -413,22 +552,7 @@ async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> 
         ))
         .map_err(|e| format!("could not build email: {e}"))?;
 
-    let mut transport = if port == 465 {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
-            .map_err(|e| format!("invalid SMTP host: {e}"))?
-            .port(port)
-            .timeout(Some(SMTP_TIMEOUT))
-    } else {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)
-            .map_err(|e| format!("invalid SMTP host: {e}"))?
-            .port(port)
-            .timeout(Some(SMTP_TIMEOUT))
-    };
-    if !username.is_empty() {
-        transport = transport.credentials(Credentials::new(username, password));
-    }
     transport
-        .build()
         .send(email)
         .await
         .map_err(|e| format!("SMTP send failed: {e}"))?;

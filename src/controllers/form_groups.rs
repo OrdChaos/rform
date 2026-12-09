@@ -5,7 +5,8 @@
 
 use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
 use axum::http::StatusCode;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration as StdDuration;
 
 use axum::response::Response;
 use axum_extra::extract::cookie::CookieJar;
@@ -31,6 +32,7 @@ use crate::models::{
 };
 use crate::services::form_group_apply;
 use crate::services::form_groups::{self as groups, GroupTemplate};
+use crate::services::ratelimit;
 use crate::services::settings::FormSettings;
 
 const GROUP_MAX_BODY: usize = 128 * 1024;
@@ -261,12 +263,16 @@ async fn api_groups_index(
     let base = form_groups::Entity::find().filter(form_groups::Column::DeletedAt.is_null());
     let total_count = base.clone().count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let rows = base
-        .order_by_desc(form_groups::Column::CreatedAt)
-        .offset(offset)
-        .limit(50)
-        .all(&ctx.db)
-        .await?;
+    let rows = if total_count == 0 {
+        Vec::new()
+    } else {
+        base.order_by_desc(form_groups::Column::CreatedAt)
+            .order_by_desc(form_groups::Column::Id)
+            .offset(offset)
+            .limit(50)
+            .all(&ctx.db)
+            .await?
+    };
 
     let group_ids: Vec<String> = rows.iter().map(|group| group.id.clone()).collect();
     let form_counts = form_counts_by_group(&ctx, &group_ids).await?;
@@ -467,6 +473,16 @@ async fn api_group_template_update(
     }
 
     if body.dry_run {
+        if !ratelimit::allow(
+            &format!("admin:group_dry_run:{}", admin.id),
+            20,
+            StdDuration::from_secs(60),
+        ) {
+            return Ok(api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "模板预览过于频繁，请稍后再试",
+            ));
+        }
         let old_template = GroupTemplate::from_value(&group.template).unwrap_or_default();
         let diff = groups::diff_templates(&old_template, &new_template);
         let mut checked = 0u64;
@@ -584,13 +600,16 @@ async fn api_group_template_jobs(
     let total_count = base.clone().count(&ctx.db).await?;
     let (page, total_pages, offset) =
         pagination_meta_with_size(total_count, query.page.unwrap_or(1), JOBS_PAGE_SIZE);
-    let rows = base
-        .order_by_desc(form_group_template_applies::Column::CreatedAt)
-        .order_by_desc(form_group_template_applies::Column::Id)
-        .offset(offset)
-        .limit(JOBS_PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
+    let rows = if total_count == 0 {
+        Vec::new()
+    } else {
+        base.order_by_desc(form_group_template_applies::Column::CreatedAt)
+            .order_by_desc(form_group_template_applies::Column::Id)
+            .offset(offset)
+            .limit(JOBS_PAGE_SIZE)
+            .all(&ctx.db)
+            .await?
+    };
     let jobs: Vec<Value> = rows.iter().map(form_group_apply::job_json).collect();
     Ok(api_ok(json!({
         "jobs": jobs,
@@ -606,8 +625,12 @@ async fn api_group_template_job(
     if current_admin(&ctx, &jar).await.is_none() {
         return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     }
+    let group = match find_group(&ctx, &group_id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
     let Some(job) = form_group_template_applies::Entity::find_by_id(job_id)
-        .filter(form_group_template_applies::Column::GroupId.eq(group_id))
+        .filter(form_group_template_applies::Column::GroupId.eq(group.id))
         .one(&ctx.db)
         .await?
     else {
@@ -628,8 +651,12 @@ async fn api_group_template_job_retry(
         Ok(pair) => pair,
         Err(resp) => return Ok(resp),
     };
+    let group = match find_group(&ctx, &group_id).await {
+        Ok(group) => group,
+        Err(resp) => return Ok(resp),
+    };
     let exists = form_group_template_applies::Entity::find_by_id(job_id.clone())
-        .filter(form_group_template_applies::Column::GroupId.eq(group_id.clone()))
+        .filter(form_group_template_applies::Column::GroupId.eq(group.id))
         .count(&ctx.db)
         .await?;
     if exists == 0 {
@@ -715,20 +742,26 @@ async fn api_group_forms_index(
                 ),
         );
     }
-    let pagination = if cursor_mode {
-        Value::Null
+    let (pagination, empty) = if cursor_mode {
+        (Value::Null, false)
     } else {
         let total_count = total_base.count(&ctx.db).await?;
         let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
         base = base.offset(offset);
-        pagination_json(page, total_pages, total_count)
+        (
+            pagination_json(page, total_pages, total_count),
+            total_count == 0,
+        )
     };
-    let mut rows = base
-        .order_by_desc(forms::Column::CreatedAt)
-        .order_by_desc(forms::Column::Id)
-        .limit(LIST_PAGE_SIZE + 1)
-        .all(&ctx.db)
-        .await?;
+    let mut rows = if empty {
+        Vec::new()
+    } else {
+        base.order_by_desc(forms::Column::CreatedAt)
+            .order_by_desc(forms::Column::Id)
+            .limit(LIST_PAGE_SIZE + 1)
+            .all(&ctx.db)
+            .await?
+    };
     let has_more = (rows.len() as u64) > LIST_PAGE_SIZE;
     if has_more {
         rows.truncate(LIST_PAGE_SIZE as usize);
@@ -887,6 +920,16 @@ async fn api_group_form_batch(
         Ok(pair) => pair,
         Err(resp) => return Ok(resp),
     };
+    if !ratelimit::allow(
+        &format!("admin:group_batch:{}", admin.id),
+        20,
+        StdDuration::from_secs(60),
+    ) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "批量创建过于频繁，请稍后再试",
+        ));
+    }
     if body.forms.is_empty() {
         return Ok(api_error(StatusCode::BAD_REQUEST, "forms 不能为空"));
     }
@@ -901,38 +944,38 @@ async fn api_group_form_batch(
         Err(resp) => return Ok(resp),
     };
 
-    let mut created = Vec::new();
-    let mut existing = Vec::new();
-    let mut errors = Vec::new();
-    for item in &body.forms {
-        match groups::create_form(
-            &ctx.db,
-            &group,
-            &item.form_key,
-            item.name.as_deref(),
-            item.slug.as_deref(),
-            &admin.id,
-        )
-        .await
-        {
-            Ok((form, was_created)) => {
-                let value = json!({
-                    "form_key": form.form_key,
-                    "slug": form.slug,
-                    "id": form.id,
-                });
-                if was_created {
-                    created.push(value);
-                } else {
-                    existing.push(value);
-                }
-            }
-            Err(err) => errors.push(json!({
-                "form_key": item.form_key,
-                "error": err,
-            })),
+    let inputs: Vec<groups::BatchFormInput<'_>> = body
+        .forms
+        .iter()
+        .map(|item| groups::BatchFormInput {
+            form_key: &item.form_key,
+            name: item.name.as_deref(),
+            slug: item.slug.as_deref(),
+        })
+        .collect();
+    let outcome = match groups::create_forms_batch(&ctx.db, &group.id, &inputs, &admin.id).await {
+        Ok(outcome) => outcome,
+        Err(err) if err.contains("正在进行模板应用") => {
+            return Ok(api_error(StatusCode::CONFLICT, err));
         }
-    }
+        Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
+    };
+
+    let to_ref = |form: forms::Model| {
+        json!({
+            "form_key": form.form_key,
+            "slug": form.slug,
+            "id": form.id,
+        })
+    };
+    let created: Vec<Value> = outcome.created.into_iter().map(to_ref).collect();
+    let existing: Vec<Value> = outcome.existing.into_iter().map(to_ref).collect();
+    let errors: Vec<Value> = outcome
+        .errors
+        .into_iter()
+        .map(|(form_key, error)| json!({ "form_key": form_key, "error": error }))
+        .collect();
+
     audit(
         &ctx,
         &admin.id,
@@ -1042,20 +1085,26 @@ async fn api_group_submissions_index(
         );
     }
 
-    let pagination = if cursor_mode {
-        Value::Null
+    let (pagination, empty) = if cursor_mode {
+        (Value::Null, false)
     } else {
         let total_count = total_base.count(&ctx.db).await?;
         let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
         base = base.offset(offset);
-        pagination_json(page, total_pages, total_count)
+        (
+            pagination_json(page, total_pages, total_count),
+            total_count == 0,
+        )
     };
-    let mut rows = base
-        .order_by_desc(submissions::Column::CreatedAt)
-        .order_by_desc(submissions::Column::Id)
-        .limit(LIST_PAGE_SIZE + 1)
-        .all(&ctx.db)
-        .await?;
+    let mut rows = if empty {
+        Vec::new()
+    } else {
+        base.order_by_desc(submissions::Column::CreatedAt)
+            .order_by_desc(submissions::Column::Id)
+            .limit(LIST_PAGE_SIZE + 1)
+            .all(&ctx.db)
+            .await?
+    };
     let has_more = (rows.len() as u64) > LIST_PAGE_SIZE;
     if has_more {
         rows.truncate(LIST_PAGE_SIZE as usize);
@@ -1067,26 +1116,36 @@ async fn api_group_submissions_index(
         None
     };
 
-    let form_map: std::collections::HashMap<String, forms::Model> = if rows.is_empty() {
+    let form_map: HashMap<String, (forms::Model, FormSettings)> = if rows.is_empty() {
         HashMap::new()
     } else {
-        let page_form_ids: Vec<String> = rows.iter().map(|row| row.form_id.clone()).collect();
+        let page_form_ids: Vec<String> = rows
+            .iter()
+            .map(|row| row.form_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
         forms::Entity::find()
             .filter(forms::Column::Id.is_in(page_form_ids))
             .all(&ctx.db)
             .await?
             .into_iter()
-            .map(|form| (form.id.clone(), form))
+            .map(|form| {
+                let settings = FormSettings::from_value(&form.settings);
+                (form.id.clone(), (form, settings))
+            })
             .collect()
     };
 
+    let default_settings = FormSettings::default();
     let items: Vec<Value> = rows
         .into_iter()
         .map(|row| {
-            let form = form_map.get(&row.form_id);
-            let settings = form
-                .map(|form| FormSettings::from_value(&form.settings))
-                .unwrap_or_default();
+            let entry = form_map.get(&row.form_id);
+            let form = entry.map(|(form, _)| form);
+            let settings = entry
+                .map(|(_, settings)| settings)
+                .unwrap_or(&default_settings);
             json!({
                 "id": row.id,
                 "form_id": row.form_id,
@@ -1094,7 +1153,7 @@ async fn api_group_submissions_index(
                 "form_slug": form.map(|form| form.slug.clone()),
                 "form_name": form.map(|form| form.name.clone()),
                 "status": row.status,
-                "status_label": crate::services::statuses::label(&settings, &row.status),
+                "status_label": crate::services::statuses::label(settings, &row.status),
                 "hook_status": row.hook_status,
                 "ip": row.ip,
                 "summary": summarize_payload(&row.payload),

@@ -182,12 +182,24 @@ pub fn is_non_global_v6(ip: Ipv6Addr) -> bool {
         || ip.is_unicast_link_local()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // ::/96 (deprecated IPv4-compatible addresses such as ::127.0.0.1)
+        || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+        // 100::/64 (RFC 6666 discard-only)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        // 2001::/32 (Teredo tunneling)
+        || (segs[0] == 0x2001 && segs[1] == 0)
         // 2001:db8::/32 (documentation)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        // 2002::/16 (6to4, can embed private IPv4)
+        || segs[0] == 0x2002
+        // fec0::/10 (deprecated site-local)
+        || (segs[0] & 0xffc0) == 0xfec0
         // ::ffff:0:0:0/96 (IPv4-translated)
         || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff)
         // 64:ff9b::/96 (NAT64 well-known prefix, can reach private v4)
         || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+        // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
 }
 
 pub fn is_non_global_ip(ip: IpAddr) -> bool {
@@ -239,6 +251,30 @@ pub fn is_host_explicitly_allowed(host: &str, port: Option<u16>) -> bool {
             }
         }
         false
+    })
+}
+
+/// Checks whether a hostname (without port, as seen by a DNS resolver) matches
+/// any entry in `HOOK_ALLOWED_HOSTS` (either `host` or `host:port`). Callers
+/// must still validate the exact `host:port` via `validate_hook_url`.
+pub fn is_host_name_explicitly_allowed(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    configured_hook_allowed_hosts().iter().any(|entry| {
+        let entry = entry.trim().trim_end_matches('.');
+        let entry_host = if let Some(rest) = entry.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else if entry.matches(':').count() == 1 {
+            entry.split(':').next().unwrap_or(entry)
+        } else {
+            entry
+        };
+        entry_host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(normalized)
     })
 }
 
@@ -485,8 +521,14 @@ mod tests {
         for bad in [
             "https://[::1]/hook",
             "https://[::ffff:127.0.0.1]/hook",
+            "https://[::127.0.0.1]/hook",
             "https://[fe80::1]/hook",
             "https://[fc00::1]/hook",
+            "https://[fec0::1]/hook",
+            "https://[100::1]/hook",
+            "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/hook",
+            "https://[2002:7f00:1::]/hook",
+            "https://[64:ff9b:1::127.0.0.1]/hook",
             "https://127.0.0.1/hook",
             "https://169.254.169.254/latest/meta-data",
             "https://100.64.0.1/hook",

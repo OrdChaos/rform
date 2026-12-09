@@ -33,6 +33,8 @@ enum JobError {
     Permanent(String),
     /// Transient database/runtime failure: eligible for backoff retry.
     Retryable(String),
+    /// Another worker recovered or took over this job: stop without mutating status.
+    LeaseLost,
 }
 
 fn is_unique_violation(err: &DbErr) -> bool {
@@ -235,7 +237,11 @@ async fn process_next(db: &DatabaseConnection) -> Result<(), String> {
         return Ok(());
     };
 
-    // Claim atomically against another worker.
+    // Claim atomically against another worker using a microsecond-truncated
+    // `started_at` timestamp as a fencing token (matches PostgreSQL timestamptz
+    // and SQLite text precision identically).
+    let now = Utc::now();
+    let claim_started_at = DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now);
     let claimed = form_group_template_applies::Entity::update_many()
         .col_expr(
             form_group_template_applies::Column::Status,
@@ -243,11 +249,11 @@ async fn process_next(db: &DatabaseConnection) -> Result<(), String> {
         )
         .col_expr(
             form_group_template_applies::Column::StartedAt,
-            Expr::value(Some(Utc::now())),
+            Expr::value(Some(claim_started_at)),
         )
         .col_expr(
             form_group_template_applies::Column::UpdatedAt,
-            Expr::value(Utc::now()),
+            Expr::value(claim_started_at),
         )
         .filter(form_group_template_applies::Column::Id.eq(job.id.clone()))
         .filter(form_group_template_applies::Column::Status.eq("pending"))
@@ -266,21 +272,27 @@ async fn process_next(db: &DatabaseConnection) -> Result<(), String> {
         Ok(None) => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
-    match run_job(db, &job).await {
-        Ok(processed) => mark_completed(db, &job, processed).await,
-        Err(JobError::Permanent(err)) => mark_failed(db, &job, &err, false).await,
-        Err(JobError::Retryable(err)) => mark_failed(db, &job, &err, true).await,
+    let lease_token = job.started_at.unwrap_or(claim_started_at);
+    match run_job(db, &job, lease_token).await {
+        Ok(processed) => mark_completed(db, &job, lease_token, processed).await,
+        Err(JobError::LeaseLost) => {
+            tracing::warn!(job = %job.id, "template apply job lease lost; aborting without updating status");
+            Ok(())
+        }
+        Err(JobError::Permanent(err)) => mark_failed(db, &job, lease_token, &err, false).await,
+        Err(JobError::Retryable(err)) => mark_failed(db, &job, lease_token, &err, true).await,
     }
 }
 
 async fn mark_completed(
     db: &DatabaseConnection,
     job: &form_group_template_applies::Model,
+    lease_token: DateTime<Utc>,
     processed: i64,
 ) -> Result<(), String> {
     let now = Utc::now();
     let final_total = processed.max(job.forms_total);
-    form_group_template_applies::Entity::update_many()
+    let res = form_group_template_applies::Entity::update_many()
         .col_expr(
             form_group_template_applies::Column::Status,
             Expr::value("completed"),
@@ -307,16 +319,20 @@ async fn mark_completed(
         )
         .filter(form_group_template_applies::Column::Id.eq(job.id.clone()))
         .filter(form_group_template_applies::Column::Status.eq("running"))
+        .filter(form_group_template_applies::Column::StartedAt.eq(Some(lease_token)))
         .exec(db)
         .await
         .map_err(|e| e.to_string())?;
-    tracing::info!(job = %job.id, forms = final_total, "template apply job completed");
+    if res.rows_affected > 0 {
+        tracing::info!(job = %job.id, forms = final_total, "template apply job completed");
+    }
     Ok(())
 }
 
 async fn mark_failed(
     db: &DatabaseConnection,
     job: &form_group_template_applies::Model,
+    lease_token: DateTime<Utc>,
     error: &str,
     allow_retry: bool,
 ) -> Result<(), String> {
@@ -330,7 +346,7 @@ async fn mark_failed(
     } else {
         None
     };
-    form_group_template_applies::Entity::update_many()
+    let res = form_group_template_applies::Entity::update_many()
         .col_expr(
             form_group_template_applies::Column::Status,
             Expr::value(if retry { "pending" } else { "failed" }),
@@ -357,9 +373,14 @@ async fn mark_failed(
         )
         .filter(form_group_template_applies::Column::Id.eq(job.id.clone()))
         .filter(form_group_template_applies::Column::Status.eq("running"))
+        .filter(form_group_template_applies::Column::StartedAt.eq(Some(lease_token)))
         .exec(db)
         .await
         .map_err(|e| e.to_string())?;
+    if res.rows_affected == 0 {
+        tracing::warn!(job = %job.id, "template apply job lease lost before marking failure");
+        return Ok(());
+    }
     if retry {
         tracing::warn!(
             job = %job.id,
@@ -525,7 +546,11 @@ async fn load_previous_template(
     Ok(None)
 }
 
-async fn touch_job_lease(db: &DatabaseConnection, job_id: &str) -> Result<(), JobError> {
+async fn touch_job_lease(
+    db: &DatabaseConnection,
+    job_id: &str,
+    lease_token: DateTime<Utc>,
+) -> Result<(), JobError> {
     let result = form_group_template_applies::Entity::update_many()
         .col_expr(
             form_group_template_applies::Column::UpdatedAt,
@@ -533,17 +558,20 @@ async fn touch_job_lease(db: &DatabaseConnection, job_id: &str) -> Result<(), Jo
         )
         .filter(form_group_template_applies::Column::Id.eq(job_id.to_string()))
         .filter(form_group_template_applies::Column::Status.eq("running"))
+        .filter(form_group_template_applies::Column::StartedAt.eq(Some(lease_token)))
         .exec(db)
         .await
         .map_err(worker_db_failure)?;
     if result.rows_affected == 0 {
-        return Err(JobError::Permanent("任务租约已失效，停止执行".to_string()));
+        return Err(JobError::LeaseLost);
     }
     Ok(())
 }
+
 async fn run_job(
     db: &DatabaseConnection,
     job: &form_group_template_applies::Model,
+    lease_token: DateTime<Utc>,
 ) -> Result<i64, JobError> {
     let group = form_groups::Entity::find_by_id(job.group_id.clone())
         .filter(form_groups::Column::DeletedAt.is_null())
@@ -613,7 +641,7 @@ async fn run_job(
                     )));
                 }
             }
-            touch_job_lease(db, &job.id).await?;
+            touch_job_lease(db, &job.id, lease_token).await?;
             if (batch.len() as u64) < VALIDATION_BATCH {
                 break;
             }
@@ -634,7 +662,7 @@ async fn run_job(
     let mut done = 0i64;
     let mut last_id: Option<String> = None;
     loop {
-        touch_job_lease(db, &job.id).await?;
+        touch_job_lease(db, &job.id, lease_token).await?;
         let mut q = forms::Entity::find()
             .filter(forms::Column::GroupId.eq(group.id.clone()))
             .order_by_asc(forms::Column::Id)
@@ -683,7 +711,7 @@ async fn run_job(
                 .map_err(worker_db_failure)?;
         }
         tx.commit().await.map_err(worker_db_failure)?;
-        update_progress(db, &job.id, done, job.forms_total).await?;
+        update_progress(db, &job.id, lease_token, done, job.forms_total).await?;
 
         if (chunk.len() as u64) < PROGRESS_BATCH {
             break;
@@ -754,6 +782,7 @@ async fn publish_version(
 async fn update_progress(
     db: &DatabaseConnection,
     job_id: &str,
+    lease_token: DateTime<Utc>,
     done: i64,
     initial_total: i64,
 ) -> Result<(), JobError> {
@@ -773,11 +802,12 @@ async fn update_progress(
         )
         .filter(form_group_template_applies::Column::Id.eq(job_id.to_string()))
         .filter(form_group_template_applies::Column::Status.eq("running"))
+        .filter(form_group_template_applies::Column::StartedAt.eq(Some(lease_token)))
         .exec(db)
         .await
         .map_err(worker_db_failure)?;
     if result.rows_affected == 0 {
-        return Err(JobError::Permanent("任务租约已失效，停止执行".to_string()));
+        return Err(JobError::LeaseLost);
     }
     Ok(())
 }

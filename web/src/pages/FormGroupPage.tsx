@@ -80,7 +80,7 @@ function groupStatusBadgeClass(status: string): string {
 }
 
 const INBOX_HOOK_STATUS_OPTIONS = HOOK_STATUS_OPTIONS.filter(
-  (option) => option.value !== 'skipped'
+  (option) => option.value !== 'skipped' && option.value !== 'running'
 );
 
 function jobStatusLabel(status: TemplateApplyJob['status']): string {
@@ -103,10 +103,46 @@ function jobStatusBadgeClass(status: TemplateApplyJob['status']): string {
     case 'failed':
       return 'badge badge-danger';
     case 'running':
-      return 'badge badge-info';
+      return 'badge badge-accent';
     default:
       return 'badge';
   }
+}
+
+function waitPollInterval(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    let timer: number | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      signal.removeEventListener('abort', onAbort);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+    const finish = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => finish();
+    const onVisibility = () => {
+      if (!document.hidden && timer === null) {
+        finish();
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    document.addEventListener('visibilitychange', onVisibility);
+    timer = window.setTimeout(() => {
+      timer = null;
+      if (!document.hidden) {
+        finish();
+      }
+    }, ms);
+  });
 }
 
 function DiffList({ title, items }: { title: string; items: string[] }) {
@@ -211,12 +247,15 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [diffMeta, setDiffMeta] = useState<DiffMeta | null>(null);
   const [applyJob, setApplyJob] = useState<TemplateApplyJob | null>(null);
   const [jobs, setJobs] = useState<TemplateApplyJob[]>([]);
+  const [jobsRefreshing, setJobsRefreshing] = useState(false);
   const [jobsError, setJobsError] = useState('');
   const jobsReqRef = useRef(0);
   const jobsAbortRef = useRef<AbortController | null>(null);
   const handledJobRef = useRef<string | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
   const pollGenRef = useRef(0);
+  const pollingJobIdRef = useRef<string | null>(null);
+  const pollApplyJobRef = useRef<(jobId: string) => Promise<void>>(async () => {});
 
   const [formsItems, setFormsItems] = useState<GroupForm[]>([]);
   const [formsTotal, setFormsTotal] = useState(0);
@@ -372,6 +411,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     jobsAbortRef.current?.abort();
     const controller = new AbortController();
     jobsAbortRef.current = controller;
+    setJobsRefreshing(true);
     try {
       const res = await apiFetch<TemplateApplyJobListResponse>(
         `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs`,
@@ -380,11 +420,21 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       if (controller.signal.aborted || reqId !== jobsReqRef.current) return;
       setJobs(res.jobs);
       setJobsError('');
+      const active = res.jobs.find((job) => job.status === 'pending' || job.status === 'running');
+      if (active && pollingJobIdRef.current !== active.id) {
+        setApplyJob(active);
+        void pollApplyJobRef.current(active.id);
+      }
     } catch (err) {
       if (controller.signal.aborted || reqId !== jobsReqRef.current) return;
       setJobsError(err instanceof Error ? err.message : '加载模板任务失败');
+    } finally {
+      if (!controller.signal.aborted && reqId === jobsReqRef.current) {
+        setJobsRefreshing(false);
+      }
     }
   }, [id]);
+
   const pollApplyJob = useCallback(
     async (jobId: string) => {
       if (!id) return;
@@ -392,44 +442,48 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       const controller = new AbortController();
       pollAbortRef.current = controller;
       const gen = ++pollGenRef.current;
+      pollingJobIdRef.current = jobId;
 
-      for (let attempt = 0; attempt < 240; attempt += 1) {
-        await new Promise<void>((resolve) => {
-          const onAbort = () => {
-            window.clearTimeout(timer);
-            resolve();
-          };
-          const timer = window.setTimeout(() => {
-            controller.signal.removeEventListener('abort', onAbort);
-            resolve();
-          }, 1500);
-          controller.signal.addEventListener('abort', onAbort, { once: true });
-        });
-        if (controller.signal.aborted || gen !== pollGenRef.current) return;
-        try {
-          const res = await apiFetch<TemplateApplyJobResponse>(
-            `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs/${encodeURIComponent(jobId)}`,
-            { signal: controller.signal }
-          );
+      try {
+        for (let attempt = 0; attempt < 240; attempt += 1) {
+          await waitPollInterval(1500, controller.signal);
           if (controller.signal.aborted || gen !== pollGenRef.current) return;
-          setApplyJob(res.job);
-          if (res.job.status === 'completed' || res.job.status === 'failed') return;
-        } catch (err) {
-          if (controller.signal.aborted || gen !== pollGenRef.current) return;
-          if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
-            setTemplateError(err.message || '轮询任务状态失败');
-            return;
+          try {
+            const res = await apiFetch<TemplateApplyJobResponse>(
+              `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs/${encodeURIComponent(jobId)}`,
+              { signal: controller.signal }
+            );
+            if (controller.signal.aborted || gen !== pollGenRef.current) return;
+            setApplyJob(res.job);
+            if (res.job.status === 'completed' || res.job.status === 'failed') return;
+          } catch (err) {
+            if (controller.signal.aborted || gen !== pollGenRef.current) return;
+            if (
+              err instanceof ApiError &&
+              (err.status === 401 || err.status === 403 || err.status === 404)
+            ) {
+              setTemplateError(err.message || '轮询任务状态失败');
+              return;
+            }
+            // Transient polling errors are retried; the job keeps running server-side.
           }
-          // Transient polling errors are retried; the job keeps running server-side.
         }
-      }
-      if (!controller.signal.aborted && gen === pollGenRef.current) {
-        setTemplateError('任务仍在后台执行，轮询已超时，请稍后刷新查看「最近模板任务」');
-        void loadJobs();
+        if (!controller.signal.aborted && gen === pollGenRef.current) {
+          setTemplateError('任务仍在后台执行，轮询已超时，请稍后刷新查看「最近模板任务」');
+          void loadJobs();
+        }
+      } finally {
+        if (gen === pollGenRef.current) {
+          pollingJobIdRef.current = null;
+        }
       }
     },
     [id, loadJobs]
   );
+
+  useEffect(() => {
+    pollApplyJobRef.current = pollApplyJob;
+  }, [pollApplyJob]);
 
   const retryJob = async (job: TemplateApplyJob) => {
     if (!id || templateBusy || retryingJobId) return;
@@ -1173,7 +1227,15 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
             {templateError && <div className="alert alert-danger">{templateError}</div>}
 
             {applyJob && (
-              <div className="alert alert-warn">
+              <div
+                className={
+                  applyJob.status === 'completed'
+                    ? 'alert alert-success'
+                    : applyJob.status === 'failed'
+                      ? 'alert alert-danger'
+                      : 'alert alert-warn'
+                }
+              >
                 <span>
                   后台应用任务（v{applyJob.from_version} → v{applyJob.target_version}）：{' '}
                   {applyJob.status === 'completed'
@@ -1212,6 +1274,15 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
               <h2 className="card-title">最近模板任务</h2>
               <p className="card-desc">失败任务可手动重试；完成/失败记录保留 30 天</p>
             </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={jobsRefreshing}
+              onClick={() => void loadJobs()}
+            >
+              <RefreshCw size={13} />
+              <span>{jobsRefreshing ? '刷新中' : '刷新'}</span>
+            </button>
           </div>
           <div className="card-body">
             {jobsError && <div className="alert alert-danger">{jobsError}</div>}
@@ -1304,6 +1375,19 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                       <Search size={13} />
                       <span>搜索</span>
                     </button>
+                    {(formsQuery || includeArchived || formsInput.trim() !== '') && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => {
+                          setFormsInput('');
+                          setFormsQuery('');
+                          setIncludeArchived(false);
+                        }}
+                      >
+                        清空
+                      </button>
+                    )}
                   </div>
                   <label className="checkbox-row">
                     <input
@@ -1311,7 +1395,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                       checked={includeArchived}
                       onChange={(e) => {
                         setIncludeArchived(e.target.checked);
-
                       }}
                     />
                     <span>包含已归档</span>
@@ -1333,7 +1416,24 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
               <div className="empty-state">
                 <FolderTree size={28} />
                 <p className="empty-title">暂无组内表单</p>
-                <p className="empty-desc">使用下方表单创建单个表单，或批量粘贴 form_key 生成。</p>
+                <p className="empty-desc">
+                  {formsQuery || includeArchived
+                    ? '当前筛选条件下没有匹配的表单。'
+                    : '使用下方表单创建单个表单，或批量粘贴 form_key 生成。'}
+                </p>
+                {(formsQuery || includeArchived) && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setFormsInput('');
+                      setFormsQuery('');
+                      setIncludeArchived(false);
+                    }}
+                  >
+                    清空筛选
+                  </button>
+                )}
               </div>
             ) : (
               <div className="table-wrap">
@@ -1446,7 +1546,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
               </div>
             ) : forms.length > 0 ? (
               <div className="load-more-footer">
-                <p className="text-muted">已加载全部 {formsTotal} 个表单</p>
+                <p className="text-muted">已加载全部 {forms.length} 个表单</p>
               </div>
             ) : null}
           </section>
@@ -1603,7 +1703,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   value={inboxStatus}
                   onChange={(e) => {
                     setInboxStatus(e.target.value);
-
                   }}
                 >
                   <option value="">全部状态</option>
@@ -1620,7 +1719,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   value={inboxHookStatus}
                   onChange={(e) => {
                     setInboxHookStatus(e.target.value);
-
                   }}
                 >
                   <option value="">全部审核状态</option>
@@ -1646,6 +1744,20 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                     <Search size={13} />
                     <span>筛选</span>
                   </button>
+                  {(inboxStatus || inboxHookStatus || inboxQuery || inboxInput.trim() !== '') && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => {
+                        setInboxStatus('');
+                        setInboxHookStatus('');
+                        setInboxInput('');
+                        setInboxQuery('');
+                      }}
+                    >
+                      清空
+                    </button>
+                  )}
                 </div>
               </form>
               <span className="text-muted">共 {inboxTotal} 条</span>
@@ -1664,6 +1776,20 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
             <div className="empty-state">
               <p className="empty-title">暂无匹配的提交记录</p>
               <p className="empty-desc">尝试切换筛选条件，或等待组内表单产生新提交。</p>
+              {(inboxStatus || inboxHookStatus || inboxQuery) && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setInboxStatus('');
+                    setInboxHookStatus('');
+                    setInboxInput('');
+                    setInboxQuery('');
+                  }}
+                >
+                  清空筛选
+                </button>
+              )}
             </div>
           ) : (
             <div className="table-wrap">
@@ -1775,7 +1901,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
             </div>
           ) : inboxRows.length > 0 ? (
             <div className="load-more-footer">
-              <p className="text-muted">已加载全部 {inboxTotal} 条</p>
+              <p className="text-muted">已加载全部 {inboxRows.length} 条</p>
             </div>
           ) : null}
         </section>

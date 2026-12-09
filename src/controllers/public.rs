@@ -10,6 +10,7 @@ use chrono::Utc;
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
+use sea_orm::TransactionTrait;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -359,21 +360,26 @@ async fn results_inner(
     let total_pages = total_count.div_ceil(limit).max(1);
     let page = page.min(total_pages.max(1));
     let offset = (page - 1) * limit;
-    let rows = match base
-        .order_by_desc(submissions::Column::CreatedAt)
-        .offset(offset)
-        .limit(limit)
-        .all(&ctx.db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, "public results query failed");
-            return results_json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "could not load results",
-            );
+    let rows = if total_count == 0 {
+        Vec::new()
+    } else {
+        match base
+            .order_by_desc(submissions::Column::CreatedAt)
+            .order_by_desc(submissions::Column::Id)
+            .offset(offset)
+            .limit(limit)
+            .all(&ctx.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "public results query failed");
+                return results_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "could not load results",
+                );
+            }
         }
     };
 
@@ -498,7 +504,7 @@ async fn form_meta_inner(
     }
 
     let challenge = provider.map(|p| p.public_config()).unwrap_or(Value::Null);
-    (
+    let mut response = (
         StatusCode::OK,
         Json(json!({
             "ok": true,
@@ -514,7 +520,12 @@ async fn form_meta_inner(
             "challenge": challenge,
         })),
     )
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=15"),
+    );
+    response
 }
 
 async fn submit(
@@ -753,11 +764,20 @@ async fn submit_inner(
         submitter_hash: Set(submitter_hash),
         status_updated_at: Set(Some(now)),
     };
-    submissions::Entity::insert(model).exec(&ctx.db).await?;
-    form_counters::on_submission_created(&ctx.db, &form.id, true, now).await;
+    let tx = ctx.db.begin().await?;
+    submissions::Entity::insert(model).exec(&tx).await?;
+    form_counters::on_submission_created(&tx, &form.id, true, now).await;
+    tx.commit().await?;
 
     if has_hooks {
-        if let Err(e) = hooks::enqueue_for_submission(&ctx.db, &form, &id).await {
+        let hook_res: std::result::Result<(), String> = async {
+            let hook_tx = ctx.db.begin().await.map_err(|e| e.to_string())?;
+            hooks::enqueue_for_submission(&hook_tx, &form, &id).await?;
+            hook_tx.commit().await.map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = hook_res {
             tracing::warn!(error = %e, submission = %id, "could not enqueue hook jobs");
             let mut active: submissions::ActiveModel = submissions::Entity::find_by_id(id.clone())
                 .one(&ctx.db)

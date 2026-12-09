@@ -41,6 +41,7 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
   const [adminFieldValues, setAdminFieldValues] = useState<Record<string, unknown>>(() =>
     toAdminFieldMap(cached?.admin_fields)
   );
+  const [adminFieldsDirty, setAdminFieldsDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [hookBusy, setHookBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -50,8 +51,14 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
     setStatus(res.submission.status);
     setNotes(res.submission.notes);
     setAdminFieldValues(toAdminFieldMap(res.admin_fields));
+    setAdminFieldsDirty(false);
     setCached(`sub:${res.submission.id}`, res);
   }, []);
+
+  const updateAdminField = (name: string, value: unknown) => {
+    setAdminFieldsDirty(true);
+    setAdminFieldValues((prev) => ({ ...prev, [name]: value }));
+  };
 
   const load = useCallback(
     async (submissionId: string, signal?: AbortSignal) => {
@@ -100,7 +107,7 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
     try {
       const hasAdminFields = (detail.admin_fields ?? []).length > 0;
       const body: Record<string, unknown> = { status, notes };
-      if (hasAdminFields) {
+      if (hasAdminFields && adminFieldsDirty) {
         body.payload = adminFieldValues;
       }
       const res = await apiFetch<SubmissionDetailResponse>(
@@ -288,12 +295,7 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
                             id={`admin-${field.name}`}
                             type="checkbox"
                             checked={Boolean(adminFieldValues[field.name])}
-                            onChange={(e) =>
-                              setAdminFieldValues((prev) => ({
-                                ...prev,
-                                [field.name]: e.target.checked,
-                              }))
-                            }
+                            onChange={(e) => updateAdminField(field.name, e.target.checked)}
                           />
                           <span>
                             {field.label}
@@ -311,12 +313,7 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
                               id={`admin-${field.name}`}
                               className="select"
                               value={String(adminFieldValues[field.name] ?? '')}
-                              onChange={(e) =>
-                                setAdminFieldValues((prev) => ({
-                                  ...prev,
-                                  [field.name]: e.target.value,
-                                }))
-                              }
+                              onChange={(e) => updateAdminField(field.name, e.target.value)}
                             >
                               <option value="">—</option>
                               {field.options.map((option) => (
@@ -332,12 +329,7 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
                               rows={3}
                               maxLength={field.max_length}
                               value={String(adminFieldValues[field.name] ?? '')}
-                              onChange={(e) =>
-                                setAdminFieldValues((prev) => ({
-                                  ...prev,
-                                  [field.name]: e.target.value,
-                                }))
-                              }
+                              onChange={(e) => updateAdminField(field.name, e.target.value)}
                             />
                           ) : (
                             <input
@@ -352,12 +344,7 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
                               }
                               maxLength={field.max_length}
                               value={String(adminFieldValues[field.name] ?? '')}
-                              onChange={(e) =>
-                                setAdminFieldValues((prev) => ({
-                                  ...prev,
-                                  [field.name]: e.target.value,
-                                }))
-                              }
+                              onChange={(e) => updateAdminField(field.name, e.target.value)}
                             />
                           )}
                         </>
@@ -387,6 +374,7 @@ function SubmissionDetail({ id }: { id: string | undefined }) {
                   id="sub-notes"
                   className="textarea"
                   rows={4}
+                  maxLength={10000}
                   value={notes}
                   placeholder="仅管理员可见的处理备注..."
                   onChange={(e) => setNotes(e.target.value)}
