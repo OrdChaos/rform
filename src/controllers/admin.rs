@@ -1148,25 +1148,18 @@ async fn api_forms_index(
         .all(&ctx.db)
         .await?;
 
-    let form_ids: Vec<String> = form_list.iter().map(|form| form.id.clone()).collect();
-    let review_map: HashMap<String, i64> = if form_ids.is_empty() {
-        HashMap::new()
-    } else {
-        submissions::Entity::find()
-            .select_only()
-            .column(submissions::Column::FormId)
-            .column_as(Expr::col(submissions::Column::Id).count(), "review_count")
-            .filter(submissions::Column::FormId.is_in(form_ids))
-            .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
-            .group_by(submissions::Column::FormId)
-            .into_model::<FormReviewCountRow>()
-            .all(&ctx.db)
-            .await?
-            .into_iter()
-            .map(|row| (row.form_id, std::cmp::max(row.review_count, 0)))
-            .collect()
-    };
-
+    let review_map: HashMap<String, i64> = submissions::Entity::find()
+        .select_only()
+        .column(submissions::Column::FormId)
+        .column_as(Expr::col(submissions::Column::Id).count(), "review_count")
+        .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
+        .group_by(submissions::Column::FormId)
+        .into_model::<FormReviewCountRow>()
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .map(|row| (row.form_id, std::cmp::max(row.review_count, 0)))
+        .collect();
     let display_forms: Vec<Value> = form_list
         .into_iter()
         .map(|form| {
@@ -1498,21 +1491,21 @@ async fn api_form_delete(
         ));
     }
 
+    let tx = ctx.db.begin().await?;
     email_outbox::Entity::delete_many()
         .filter(email_outbox::Column::FormId.eq(&id))
-        .exec(&ctx.db)
+        .exec(&tx)
         .await?;
     hook_jobs::Entity::delete_many()
         .filter(hook_jobs::Column::FormId.eq(&id))
-        .exec(&ctx.db)
+        .exec(&tx)
         .await?;
     submissions::Entity::delete_many()
         .filter(submissions::Column::FormId.eq(&id))
-        .exec(&ctx.db)
+        .exec(&tx)
         .await?;
-    forms::Entity::delete_by_id(id.clone())
-        .exec(&ctx.db)
-        .await?;
+    forms::Entity::delete_by_id(id.clone()).exec(&tx).await?;
+    tx.commit().await?;
 
     audit(
         &ctx,
@@ -2662,20 +2655,22 @@ async fn api_submission_delete(
         return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
     let form_id = existing.form_id.clone();
+    let tx = ctx.db.begin().await?;
     email_outbox::Entity::delete_many()
         .filter(email_outbox::Column::SubmissionId.eq(&id))
-        .exec(&ctx.db)
+        .exec(&tx)
         .await?;
     hook_jobs::Entity::delete_many()
         .filter(hook_jobs::Column::SubmissionId.eq(&id))
-        .exec(&ctx.db)
+        .exec(&tx)
         .await?;
     let deleted = submissions::Entity::delete_by_id(id.clone())
-        .exec(&ctx.db)
+        .exec(&tx)
         .await?;
     if deleted.rows_affected > 0 {
-        form_counters::on_submission_deleted(&ctx.db, &form_id, existing.status == "new").await;
+        form_counters::on_submission_deleted(&tx, &form_id, existing.status == "new").await;
     }
+    tx.commit().await?;
     audit(&ctx, &admin.id, "delete", "submission", Some(&id), None).await;
     Ok(api_ok(json!({ "ok": true, "form_id": form_id })))
 }

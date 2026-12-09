@@ -277,6 +277,13 @@ pub async fn create_form(
             "form_key 只能包含字母、数字、下划线、连字符、点和冒号，且不超过 128 字符".to_string(),
         );
     }
+    let group = form_groups::Entity::find_by_id(group.id.clone())
+        .filter(form_groups::Column::DeletedAt.is_null())
+        .one(db)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "表单组不存在".to_string())?;
+
     if let Some(existing) = forms::Entity::find()
         .filter(forms::Column::GroupId.eq(group.id.clone()))
         .filter(forms::Column::FormKey.eq(form_key))
@@ -285,6 +292,13 @@ pub async fn create_form(
         .map_err(|e| e.to_string())?
     {
         return Ok((existing, false));
+    }
+
+    if crate::services::form_group_apply::active_job(db, &group.id)
+        .await?
+        .is_some()
+    {
+        return Err("该表单组正在进行模板应用，请稍后再创建表单".to_string());
     }
 
     let mut template = GroupTemplate::from_value(&group.template)?;
@@ -349,7 +363,10 @@ pub async fn create_form(
                 Err("创建表单失败：唯一约束冲突".to_string())
             }
         }
-        Err(e) => Err(format!("创建表单失败: {e}")),
+        Err(e) => {
+            tracing::warn!(error = %e, "create form failed");
+            Err("创建表单失败，请稍后重试".to_string())
+        }
     }
 }
 
@@ -425,6 +442,12 @@ pub async fn apply_template(
     let diff = diff_templates(&old_template, &template);
 
     let tx = db.begin().await.map_err(|e| e.to_string())?;
+    if crate::services::form_group_apply::active_job(&tx, &group.id)
+        .await?
+        .is_some()
+    {
+        return Err("该表单组已有进行中的模板应用任务".to_string());
+    }
     let version = group.template_version + 1;
     let now = Utc::now();
     let template_json = template.to_value();

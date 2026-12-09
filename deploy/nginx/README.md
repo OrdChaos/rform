@@ -103,8 +103,9 @@ longer depends on a `map`. With the TLS and origin configs the scheme is
 | zone | applies to | rate | burst |
 | --- | --- | --- | --- |
 | `rform_login` | `POST /api/admin/login` | 5 r/m | 5 |
-| `rform_submit` | `/api/forms/`, `/api/form-groups/` | 30 r/m | 20 |
-| `rform_admin` | `/api/admin/` (all admin API, including export/bulk/form-groups; 128k body cap) | 120 r/m | 40 |
+| `rform_submit` | `/api/forms/` | 30 r/m | 20 |
+| `rform_group_lookup` | `/api/form-groups/` (public lookup) | 120 r/m | 20 |
+| `rform_admin` | `/api/admin/` (all admin API, including export/bulk; only form-group routes get a 128k body cap) | 120 r/m | 40 |
 
 Connection limits (`rform_conn`) apply to admin and asset locations. The app
 additionally enforces per-admin export/bulk limits, so the nginx layer is only

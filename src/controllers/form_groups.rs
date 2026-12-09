@@ -650,7 +650,11 @@ async fn api_group_template_job_retry(
                 json!({ "ok": true, "job": form_group_apply::job_json(&job) }),
             ))
         }
-        Err(err) if err.contains("进行中") || err.contains("已变为") => {
+        Err(err)
+            if err.contains("进行中")
+                || err.contains("已变为")
+                || err.contains("已由另一个模板发布") =>
+        {
             Ok(api_error(StatusCode::CONFLICT, err))
         }
         Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
@@ -793,6 +797,9 @@ async fn api_group_form_create(
                 },
                 json!({ "ok": true, "created": created, "form": form_json(&form) }),
             ))
+        }
+        Err(err) if err.contains("正在进行模板应用") => {
+            Ok(api_error(StatusCode::CONFLICT, err))
         }
         Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
     }

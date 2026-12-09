@@ -218,6 +218,20 @@ pub fn parse_schema(value: &Value) -> Result<FormSchema, String> {
         if derived_names.contains(derived.from.as_str()) {
             return Err(format!("派生字段 {} 不能引用另一个派生字段", field.name));
         }
+        if derived.digest == "none" && field.public {
+            if let Some(source) = schema
+                .fields
+                .iter()
+                .find(|candidate| candidate.name == derived.from)
+            {
+                if !source.public {
+                    return Err(format!(
+                        "公开派生字段 {} 在 digest=none 时不能引用非公开字段 {}",
+                        field.name, derived.from
+                    ));
+                }
+            }
+        }
         if admin_names.contains(derived.from.as_str()) {
             return Err(format!(
                 "派生字段 {} 不能引用管理员字段 {}",

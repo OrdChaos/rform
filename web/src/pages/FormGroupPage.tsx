@@ -212,6 +212,8 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [applyJob, setApplyJob] = useState<TemplateApplyJob | null>(null);
   const [jobs, setJobs] = useState<TemplateApplyJob[]>([]);
   const [jobsError, setJobsError] = useState('');
+  const jobsReqRef = useRef(0);
+  const jobsAbortRef = useRef<AbortController | null>(null);
   const handledJobRef = useRef<string | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
   const pollGenRef = useRef(0);
@@ -262,6 +264,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       pollAbortRef.current?.abort();
       formsMoreAbortRef.current?.abort();
       inboxMoreAbortRef.current?.abort();
+      jobsAbortRef.current?.abort();
     };
   }, []);
 
@@ -365,17 +368,23 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
   const loadJobs = useCallback(async () => {
     if (!id) return;
+    const reqId = ++jobsReqRef.current;
+    jobsAbortRef.current?.abort();
+    const controller = new AbortController();
+    jobsAbortRef.current = controller;
     try {
       const res = await apiFetch<TemplateApplyJobListResponse>(
-        `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs`
+        `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs`,
+        { signal: controller.signal }
       );
+      if (controller.signal.aborted || reqId !== jobsReqRef.current) return;
       setJobs(res.jobs);
       setJobsError('');
     } catch (err) {
+      if (controller.signal.aborted || reqId !== jobsReqRef.current) return;
       setJobsError(err instanceof Error ? err.message : '加载模板任务失败');
     }
   }, [id]);
-
   const pollApplyJob = useCallback(
     async (jobId: string) => {
       if (!id) return;
@@ -386,15 +395,15 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
       for (let attempt = 0; attempt < 240; attempt += 1) {
         await new Promise<void>((resolve) => {
-          const timer = window.setTimeout(resolve, 1500);
-          controller.signal.addEventListener(
-            'abort',
-            () => {
-              window.clearTimeout(timer);
-              resolve();
-            },
-            { once: true }
-          );
+          const onAbort = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, 1500);
+          controller.signal.addEventListener('abort', onAbort, { once: true });
         });
         if (controller.signal.aborted || gen !== pollGenRef.current) return;
         try {
@@ -841,6 +850,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   useEffect(() => {
     if (tab !== 'inbox') {
       inboxMoreAbortRef.current?.abort();
+      jobsAbortRef.current?.abort();
       return;
     }
     const controller = new AbortController();
@@ -848,6 +858,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     return () => {
       controller.abort();
       inboxMoreAbortRef.current?.abort();
+      jobsAbortRef.current?.abort();
     };
   }, [tab, loadInbox]);
 

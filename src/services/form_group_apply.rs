@@ -100,6 +100,7 @@ pub async fn create_job(
         .count(&tx)
         .await
         .map_err(|e| e.to_string())? as i64;
+
     let now = Utc::now();
     let job = form_group_template_applies::Model {
         id: Uuid::new_v4().to_string(),
@@ -145,7 +146,10 @@ pub async fn create_job(
         Err(e) if is_unique_violation(&e) => {
             return Err("该表单组已有进行中的模板应用任务".to_string());
         }
-        Err(e) => return Err(format!("创建模板应用任务失败: {e}")),
+        Err(e) => {
+            tracing::warn!(error = %e, "create template apply job failed");
+            return Err("创建模板应用任务失败，请稍后重试".to_string());
+        }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(job)
@@ -153,13 +157,16 @@ pub async fn create_job(
 
 pub fn spawn_worker(db: DatabaseConnection) {
     tokio::spawn(async move {
-        // A single instance owns the worker; recover jobs interrupted by a restart.
+        // Recover jobs that were abandoned by a crashed process. A short lease
+        // avoids stealing a job that another instance is still running.
+        let stale_before = Utc::now() - ChronoDuration::minutes(10);
         if let Err(e) = form_group_template_applies::Entity::update_many()
             .col_expr(
                 form_group_template_applies::Column::Status,
                 Expr::value("pending"),
             )
             .filter(form_group_template_applies::Column::Status.eq("running"))
+            .filter(form_group_template_applies::Column::UpdatedAt.lt(stale_before))
             .exec(&db)
             .await
         {
@@ -241,6 +248,10 @@ async fn mark_completed(
             Expr::value("completed"),
         )
         .col_expr(
+            form_group_template_applies::Column::Error,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
             form_group_template_applies::Column::FormsTotal,
             Expr::value(final_total),
         )
@@ -257,6 +268,7 @@ async fn mark_completed(
             Expr::value(now),
         )
         .filter(form_group_template_applies::Column::Id.eq(job.id.clone()))
+        .filter(form_group_template_applies::Column::Status.eq("running"))
         .exec(db)
         .await
         .map_err(|e| e.to_string())?;
@@ -306,6 +318,7 @@ async fn mark_failed(
             Expr::value(now),
         )
         .filter(form_group_template_applies::Column::Id.eq(job.id.clone()))
+        .filter(form_group_template_applies::Column::Status.eq("running"))
         .exec(db)
         .await
         .map_err(|e| e.to_string())?;
@@ -359,6 +372,14 @@ pub async fn retry_job(
         ));
     }
 
+    if group.template_version == job.target_version
+        && !target_template_matches(&tx, &group.id, job.target_version, &job.template).await?
+    {
+        return Err(
+            "目标版本已由另一个模板发布，无法重试该历史任务；请重新应用当前模板".to_string(),
+        );
+    }
+
     let now = Utc::now();
     let updated = form_group_template_applies::Entity::update_many()
         .col_expr(
@@ -401,7 +422,10 @@ pub async fn retry_job(
         Err(e) if is_unique_violation(&e) => {
             return Err("该表单组已有进行中的模板应用任务".to_string());
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => {
+            tracing::warn!(error = %e, "retry template apply job failed");
+            return Err("重试任务失败，请稍后重试".to_string());
+        }
     }
     let refreshed = form_group_template_applies::Entity::find_by_id(job_id.to_string())
         .one(&tx)
@@ -410,6 +434,24 @@ pub async fn retry_job(
         .ok_or_else(|| "任务不存在".to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(refreshed)
+}
+
+async fn target_template_matches<C: ConnectionTrait>(
+    db: &C,
+    group_id: &str,
+    version: i32,
+    expected: &Value,
+) -> Result<bool, String> {
+    let Some(record) = form_group_template_versions::Entity::find()
+        .filter(form_group_template_versions::Column::GroupId.eq(group_id.to_string()))
+        .filter(form_group_template_versions::Column::Version.eq(version))
+        .one(db)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    Ok(record.template == *expected)
 }
 
 async fn load_previous_template(
@@ -457,6 +499,18 @@ async fn run_job(
             "表单组模板版本已变为 {}，与任务起始版本 {} 不一致",
             group.template_version, job.from_version
         )));
+    }
+
+    if group.template_version == job.target_version {
+        match target_template_matches(db, &group.id, job.target_version, &job.template).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(JobError::Permanent(
+                    "目标版本已由另一个模板发布，中止本次任务".to_string(),
+                ))
+            }
+            Err(e) => return Err(JobError::Retryable(e)),
+        }
     }
 
     let previous_template = load_previous_template(db, &group, job.from_version).await?;
@@ -582,6 +636,22 @@ async fn run_job(
             break;
         }
     }
+    let remaining = forms::Entity::find()
+        .filter(forms::Column::GroupId.eq(group.id.clone()))
+        .filter(
+            Condition::any()
+                .add(forms::Column::TemplateVersion.is_null())
+                .add(forms::Column::TemplateVersion.ne(Some(job.target_version))),
+        )
+        .count(db)
+        .await
+        .map_err(|e| JobError::Retryable(e.to_string()))?;
+    if remaining > 0 {
+        return Err(JobError::Retryable(format!(
+            "仍有 {remaining} 个表单未应用目标版本，任务将重试"
+        )));
+    }
+
     Ok(done)
 }
 
@@ -654,6 +724,7 @@ async fn update_progress(
             Expr::value(Utc::now()),
         )
         .filter(form_group_template_applies::Column::Id.eq(job_id.to_string()))
+        .filter(form_group_template_applies::Column::Status.eq("running"))
         .exec(db)
         .await
         .map_err(|e| e.to_string())?;

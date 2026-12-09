@@ -598,11 +598,17 @@ async fn aggregate_submission(
         .one(db)
         .await
         .map_err(|e| e.to_string())?;
+    let mut applied = false;
     if prev_status != status {
         let old_status = submission.status.clone();
         let mut new_status = old_status.clone();
-        let mut active: submissions::ActiveModel = submission.clone().into();
-        active.hook_status = Set(status.to_string());
+        let mut update = submissions::Entity::update_many()
+            .col_expr(
+                submissions::Column::HookStatus,
+                Expr::value(status.to_string()),
+            )
+            .filter(submissions::Column::Id.eq(submission.id.clone()))
+            .filter(submissions::Column::HookStatus.eq(prev_status.clone()));
         if let Some(form) = form.as_ref() {
             let settings = FormSettings::from_value(&form.settings);
             let mapped = if status == "approved" {
@@ -614,21 +620,23 @@ async fn aggregate_submission(
             };
             if !mapped.is_empty() && crate::services::statuses::allowed(&settings, mapped) {
                 new_status = mapped.to_string();
-                active.status = Set(mapped.to_string());
+                update =
+                    update.col_expr(submissions::Column::Status, Expr::value(mapped.to_string()));
             }
         }
         let now = Utc::now();
         if new_status != old_status {
-            active.status_updated_at = Set(Some(now));
+            update = update.col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)));
         }
-        active.updated_at = Set(now);
-        active.update(db).await.map_err(|e| e.to_string())?;
-        if new_status != old_status {
+        update = update.col_expr(submissions::Column::UpdatedAt, Expr::value(now));
+        let result = update.exec(db).await.map_err(|e| e.to_string())?;
+        applied = result.rows_affected == 1;
+        if applied && new_status != old_status {
             let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
             form_counters::adjust_pending(db, &submission.form_id, delta).await;
         }
     }
-    if status == "approved" && prev_status != "approved" {
+    if applied && status == "approved" && prev_status != "approved" {
         if let Some(form) = form.as_ref() {
             if let Err(e) = notify_approved(db, form, &submission, default_app_url).await {
                 tracing::warn!(error = %e, submission = %submission.id, "could not enqueue approved notification");

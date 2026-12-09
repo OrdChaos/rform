@@ -212,6 +212,7 @@ pub async fn reconcile_all(db: &DatabaseConnection) -> Result<u64, String> {
         }
         last_id = batch_ids.last().cloned();
 
+        let tx = db.begin().await.map_err(|e| e.to_string())?;
         let pending_case = Expr::Case(Box::new(
             CaseStatement::new()
                 .case(Expr::col(submissions::Column::Status).eq("new"), 1i64)
@@ -222,7 +223,7 @@ pub async fn reconcile_all(db: &DatabaseConnection) -> Result<u64, String> {
                 .select_only()
                 .column(submissions::Column::FormId)
                 .column_as(Expr::col(submissions::Column::Id).count(), "total_count")
-                .column_as(pending_case.sum(), "pending_count")
+                .column_as(pending_case.sum().cast_as("bigint"), "pending_count")
                 .column_as(
                     Expr::col(submissions::Column::CreatedAt).max(),
                     "max_created_at",
@@ -230,7 +231,7 @@ pub async fn reconcile_all(db: &DatabaseConnection) -> Result<u64, String> {
                 .filter(submissions::Column::FormId.is_in(batch_ids.clone()))
                 .group_by(submissions::Column::FormId)
                 .into_model::<BatchAggregateRow>()
-                .all(db)
+                .all(&tx)
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
@@ -246,7 +247,6 @@ pub async fn reconcile_all(db: &DatabaseConnection) -> Result<u64, String> {
                 })
                 .collect();
 
-        let tx = db.begin().await.map_err(|e| e.to_string())?;
         for form_id in &batch_ids {
             let (total, pending, last) = aggregates.get(form_id).copied().unwrap_or((0, 0, None));
             forms::Entity::update_many()
@@ -342,5 +342,28 @@ mod tests {
         let (pg_sql, _) = stmt.build(PostgresQueryBuilder);
         assert!(!pg_sql.contains('?'), "{pg_sql}");
         assert!(pg_sql.contains("CASE WHEN"), "{pg_sql}");
+    }
+}
+
+#[cfg(test)]
+mod aggregate_tests {
+    use super::*;
+    use sea_orm::sea_query::{PostgresQueryBuilder, Query};
+
+    #[test]
+    fn pending_sum_is_cast_to_bigint_for_postgres_decoding() {
+        let pending_case = Expr::Case(Box::new(
+            CaseStatement::new()
+                .case(Expr::col(submissions::Column::Status).eq("new"), 1i64)
+                .finally(0i64),
+        ));
+        let mut stmt = Query::select();
+        stmt.expr_as(pending_case.sum().cast_as("bigint"), "pending_count")
+            .from(submissions::Entity);
+        let (sql, _) = stmt.build(PostgresQueryBuilder);
+        assert!(
+            sql.to_ascii_uppercase().contains("CAST"),
+            "expected explicit bigint cast: {sql}"
+        );
     }
 }

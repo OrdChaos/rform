@@ -289,3 +289,24 @@ fn derived_field_requires_valid_source_and_encoding() {
     ]});
     assert!(parse_schema(&bad_encoding).is_err());
 }
+
+#[test]
+fn raw_public_derived_field_cannot_copy_a_non_public_source() {
+    let leak = json!({
+        "fields": [
+            {"name": "phone", "type": "text", "public": false},
+            {"name": "phone_copy", "type": "text", "public": true,
+             "derived": {"from": "phone", "digest": "none", "encoding": "none"}}
+        ]
+    });
+    assert!(parse_schema(&leak).is_err());
+
+    let hashed = json!({
+        "fields": [
+            {"name": "phone", "type": "text", "public": false},
+            {"name": "phone_hash", "type": "text", "public": true,
+             "derived": {"from": "phone", "digest": "sha256", "encoding": "hex"}}
+        ]
+    });
+    assert!(parse_schema(&hashed).is_ok());
+}

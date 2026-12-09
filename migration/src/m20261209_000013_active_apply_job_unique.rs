@@ -5,7 +5,35 @@ pub struct Migration;
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // Older releases did check-then-insert without a unique constraint, so a
+        // concurrent double-click could leave several active jobs for one group.
+        // Keep the newest active job (created_at, id) and fail the rest before
+        // creating the partial unique index.
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "UPDATE form_group_template_applies \
+                 SET status = 'failed', \
+                     error = 'superseded by migration 000013 (duplicate active job)', \
+                     finished_at = CURRENT_TIMESTAMP, \
+                     updated_at = CURRENT_TIMESTAMP \
+                 WHERE status IN ('pending', 'running') \
+                   AND EXISTS ( \
+                       SELECT 1 FROM form_group_template_applies AS newer \
+                       WHERE newer.group_id = form_group_template_applies.group_id \
+                         AND newer.status IN ('pending', 'running') \
+                         AND (newer.created_at > form_group_template_applies.created_at \
+                              OR (newer.created_at = form_group_template_applies.created_at \
+                                  AND newer.id > form_group_template_applies.id)) \
+                   )",
+            )
+            .await?;
+
         // Enforce at most one active (pending/running) template apply job per group
         // atomically at the database level (supported on both SQLite >= 3.8 and PostgreSQL).
         manager
