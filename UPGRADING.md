@@ -205,6 +205,7 @@ LOGIN_GLOBAL_PER_MIN=300
 - **组内表单不可单独改 schema/settings**：`PUT /api/admin/forms/{id}` 对 `group_id` 非空的表单返回 400；请通过表单组模板修改。
 - **提交追溯**：客户端可生成 32 字节随机 token，提交时带 `X-Submitter-Token`；服务端只存 SHA-256（`submissions.submitter_hash`）。`GET /api/forms/{slug}/submissions/mine` 用同一 header 返回本人提交（含 pending/rejected），无 token 返回空列表。token 丢失即失去追溯。
 - **派生字段**：模板字段可配置 `"derived": {"from":"email","digest":"md5","encoding":"hex","normalize":"email"}`；服务端在结果中计算，客户端不能提交派生字段，公开 schema 会隐藏派生字段。支持 `digest: none|md5|sha256`、`encoding: none|hex|base32|base64`。
+- **组收件箱分页**：支持 `?cursor=<next_cursor>` 的 keyset 分页（按 `created_at,id` 倒序），避免深页 `OFFSET`；响应同时返回 `next_cursor` 与总条数。
 - **置顶**：使用自定义公开状态 `pinned`（与 `approved` 分开查询），不是 payload 字段；取消置顶需把状态改回 `approved`。
 - 管理端新增“表单组”页面（模板编辑、预览/应用、表单创建/批量创建、组收件箱）。
 

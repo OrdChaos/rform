@@ -354,6 +354,7 @@ export interface GroupSubmissionListResponse {
   };
   submissions: GroupSubmission[];
   pagination: Pagination;
+  next_cursor?: string | null;
 }
 
 export interface TemplateSyncChange {

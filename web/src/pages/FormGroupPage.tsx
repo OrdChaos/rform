@@ -198,11 +198,13 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchResult, setBatchResult] = useState<GroupFormBatchResponse | null>(null);
 
-  const [inboxData, setInboxData] = useState<GroupSubmissionListResponse | null>(null);
+  const [inboxItems, setInboxItems] = useState<GroupSubmission[]>([]);
+  const [inboxTotal, setInboxTotal] = useState(0);
+  const [inboxNextCursor, setInboxNextCursor] = useState<string | null>(null);
+  const [inboxLoadingMore, setInboxLoadingMore] = useState(false);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [inboxRefreshing, setInboxRefreshing] = useState(false);
   const [inboxError, setInboxError] = useState('');
-  const [inboxPage, setInboxPage] = useState(1);
   const [inboxStatus, setInboxStatus] = useState('');
   const [inboxHookStatus, setInboxHookStatus] = useState('');
   const [inboxQuery, setInboxQuery] = useState('');
@@ -613,32 +615,44 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
   /* ---------------- Inbox tab ---------------- */
 
-  const inboxQueryString = useMemo(() => {
+  const inboxFilterString = useMemo(() => {
     const params = new URLSearchParams();
-    params.set('page', String(inboxPage));
     if (inboxStatus) params.set('status', inboxStatus);
     if (inboxHookStatus) params.set('hook_status', inboxHookStatus);
     if (inboxQuery) params.set('q', inboxQuery);
     return params.toString();
-  }, [inboxPage, inboxStatus, inboxHookStatus, inboxQuery]);
+  }, [inboxStatus, inboxHookStatus, inboxQuery]);
 
   const loadInbox = useCallback(
-    async (background = false, signal?: AbortSignal) => {
+    async (background = false, signal?: AbortSignal, cursor?: string) => {
       if (!id) return;
       const reqId = ++inboxReqRef.current;
-      if (background) setInboxRefreshing(true);
-      else {
-        setInboxLoading(true);
-        setInboxData(null);
+      const firstPage = !cursor;
+      if (firstPage) {
+        if (background) setInboxRefreshing(true);
+        else {
+          setInboxLoading(true);
+          setInboxItems([]);
+          setInboxTotal(0);
+          setInboxNextCursor(null);
+        }
+      } else {
+        setInboxLoadingMore(true);
       }
       setInboxError('');
       try {
+        const params = new URLSearchParams(inboxFilterString);
+        if (cursor) params.set('cursor', cursor);
         const res = await apiFetch<GroupSubmissionListResponse>(
-          `/api/admin/form-groups/${encodeURIComponent(id)}/submissions?${inboxQueryString}`,
+          `/api/admin/form-groups/${encodeURIComponent(id)}/submissions?${params.toString()}`,
           { signal }
         );
         if (signal?.aborted || reqId !== inboxReqRef.current) return;
-        setInboxData(res);
+        setInboxTotal(res.pagination.total_count);
+        setInboxNextCursor(res.next_cursor ?? null);
+        setInboxItems((prev) =>
+          firstPage ? res.submissions : [...prev, ...res.submissions]
+        );
       } catch (err) {
         if (signal?.aborted || reqId !== inboxReqRef.current) return;
         setInboxError(err instanceof Error ? err.message : '加载组内收件箱失败');
@@ -646,10 +660,11 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         if (reqId === inboxReqRef.current && !signal?.aborted) {
           setInboxLoading(false);
           setInboxRefreshing(false);
+          setInboxLoadingMore(false);
         }
       }
     },
-    [id, inboxQueryString]
+    [id, inboxFilterString]
   );
 
   useEffect(() => {
@@ -659,11 +674,10 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     return () => controller.abort();
   }, [tab, loadInbox]);
 
-  useEffect(() => {
-    if (!inboxData) return;
-    const totalPages = Math.max(1, Math.trunc(inboxData.pagination.total_pages) || 1);
-    if (inboxPage > totalPages) setInboxPage(totalPages);
-  }, [inboxData, inboxPage]);
+  const handleLoadMoreInbox = () => {
+    if (!inboxNextCursor || inboxLoadingMore) return;
+    void loadInbox(false, undefined, inboxNextCursor);
+  };
 
   const statusOptions = useMemo(() => groupStatusOptions(group?.template), [group]);
   const approveStatus = useMemo(() => firstApproveStatus(group?.template), [group]);
@@ -699,7 +713,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
   const handleInboxSearch = (e: FormEvent) => {
     e.preventDefault();
-    setInboxPage(1);
+
     setInboxQuery(inboxInput.trim());
   };
 
@@ -755,7 +769,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   }
 
   const forms = formsData?.forms ?? [];
-  const inboxRows = inboxData?.submissions ?? [];
+  const inboxRows = inboxItems;
   const inboxBusyAny = inboxBusy !== '';
 
   return (
@@ -1301,7 +1315,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   value={inboxStatus}
                   onChange={(e) => {
                     setInboxStatus(e.target.value);
-                    setInboxPage(1);
+
                   }}
                 >
                   <option value="">全部状态</option>
@@ -1318,7 +1332,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   value={inboxHookStatus}
                   onChange={(e) => {
                     setInboxHookStatus(e.target.value);
-                    setInboxPage(1);
+
                   }}
                 >
                   <option value="">全部审核状态</option>
@@ -1346,9 +1360,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   </button>
                 </div>
               </form>
-              {inboxData && (
-                <span className="text-muted">共 {inboxData.pagination.total_count} 条</span>
-              )}
+              <span className="text-muted">共 {inboxTotal} 条</span>
             </div>
           </div>
 
@@ -1458,10 +1470,21 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
             </div>
           )}
 
-          {inboxData ? (
-            <Pagination pagination={inboxData.pagination} onPageChange={setInboxPage} />
-          ) : inboxError ? (
-            <PaginationFallback page={inboxPage} onPageChange={setInboxPage} />
+          {inboxNextCursor ? (
+            <div className="page-actions" style={{ justifyContent: 'center' }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={inboxLoadingMore}
+                onClick={handleLoadMoreInbox}
+              >
+                {inboxLoadingMore ? '加载中...' : '加载更多'}
+              </button>
+            </div>
+          ) : inboxRows.length > 0 ? (
+            <p className="text-muted" style={{ textAlign: 'center' }}>
+              已加载全部 {inboxTotal} 条
+            </p>
           ) : null}
         </section>
       )}

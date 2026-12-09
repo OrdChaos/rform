@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use axum::response::Response;
 use axum_extra::extract::cookie::CookieJar;
-use chrono::Utc;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::{DateTime, Utc};
 use loco_rs::prelude::*;
 use sea_orm::{
     sea_query::{Expr, ExprTrait},
@@ -87,6 +88,7 @@ struct GroupSubmissionsQuery {
     status: Option<String>,
     hook_status: Option<String>,
     q: Option<String>,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +132,23 @@ struct FormPatchBody {
     slug: Option<String>,
     is_active: Option<bool>,
     archived: Option<bool>,
+}
+
+fn encode_cursor(created_at: DateTime<Utc>, id: &str) -> String {
+    URL_SAFE_NO_PAD.encode(format!("{}|{}", created_at.to_rfc3339(), id))
+}
+
+fn decode_cursor(raw: &str) -> Option<(DateTime<Utc>, String)> {
+    let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let (created_at, id) = text.split_once('|')?;
+    let created_at = DateTime::parse_from_rfc3339(created_at)
+        .ok()?
+        .with_timezone(&Utc);
+    if id.is_empty() {
+        return None;
+    }
+    Some((created_at, id.to_string()))
 }
 
 fn validate_group_name(name: &str) -> Result<String, String> {
@@ -938,14 +957,43 @@ async fn api_group_submissions_index(
         );
     }
 
-    let total_count = base.clone().count(&ctx.db).await?;
+    let total_base = base.clone();
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = decode_cursor(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        base = base.filter(
+            Condition::any()
+                .add(submissions::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(submissions::Column::CreatedAt.eq(created_at))
+                        .add(submissions::Column::Id.lt(id)),
+                ),
+        );
+    }
+
+    let total_count = total_base.count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let rows = base
+    let mut query_rows = base
         .order_by_desc(submissions::Column::CreatedAt)
-        .offset(offset)
-        .limit(50)
-        .all(&ctx.db)
-        .await?;
+        .order_by_desc(submissions::Column::Id);
+    if !cursor_mode {
+        query_rows = query_rows.offset(offset);
+    }
+    let rows = query_rows.limit(50).all(&ctx.db).await?;
+    let next_cursor = if rows.len() == 50 {
+        rows.last()
+            .map(|row| encode_cursor(row.created_at, &row.id))
+    } else {
+        None
+    };
 
     let page_form_ids: Vec<String> = rows.iter().map(|row| row.form_id.clone()).collect();
     let page_forms = forms::Entity::find()
@@ -988,5 +1036,6 @@ async fn api_group_submissions_index(
         },
         "submissions": items,
         "pagination": pagination_json(page, total_pages, total_count),
+        "next_cursor": next_cursor,
     })))
 }
