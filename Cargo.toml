@@ -19,7 +19,7 @@ loco-rs = { version = "1.4.0", default-features = false, features = [
   "cache_inmem",
 ] }
 axum = { version = "0.8", features = ["form"] }
-axum-extra = { version = "0.10", features = ["cookie"] }
+axum-extra = { version = "0.12", features = ["cookie"] }
 cookie = "0.18"
 sea-orm = { version = "2.0", features = [
   "sqlx-sqlite",
