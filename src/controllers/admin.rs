@@ -1510,7 +1510,8 @@ fn submission_filter(
         query = query.filter(submissions::Column::HookStatus.eq(hook_status));
     }
     if !q.is_empty() {
-        query = query.filter(search_condition(q));
+        let bounded: String = q.chars().take(200).collect();
+        query = query.filter(search_condition(&bounded));
     }
     query
 }
@@ -1724,6 +1725,7 @@ fn csv_export_stream(
                     .query
                     .clone()
                     .order_by_desc(submissions::Column::CreatedAt)
+                    .order_by_desc(submissions::Column::Id)
                     .offset(cursor.offset)
                     .limit(std::cmp::min(EXPORT_BATCH_ROWS, cursor.remaining))
                     .all(&cursor.db)
@@ -1784,6 +1786,7 @@ fn json_export_stream(
                     .query
                     .clone()
                     .order_by_desc(submissions::Column::CreatedAt)
+                    .order_by_desc(submissions::Column::Id)
                     .offset(cursor.offset)
                     .limit(std::cmp::min(EXPORT_BATCH_ROWS, cursor.remaining))
                     .all(&cursor.db)
