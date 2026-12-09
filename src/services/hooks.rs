@@ -596,16 +596,16 @@ async fn aggregate_submission(
     submission_id: &str,
     default_app_url: &str,
 ) -> Result<(), String> {
+    let tx = db.begin().await.map_err(|e| e.to_string())?;
     let jobs = hook_jobs::Entity::find()
         .filter(hook_jobs::Column::SubmissionId.eq(submission_id))
-        .all(db)
+        .all(&tx)
         .await
         .map_err(|e| e.to_string())?;
     let Some(status) = compute_aggregate_status(&jobs) else {
         return Ok(());
     };
 
-    let tx = db.begin().await.map_err(|e| e.to_string())?;
     let Some(submission) = submissions::Entity::find_by_id(submission_id.to_string())
         .one(&tx)
         .await
@@ -655,6 +655,18 @@ async fn aggregate_submission(
         if applied && new_status != old_status {
             let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
             form_counters::adjust_pending(&tx, &submission.form_id, delta).await;
+        }
+    }
+    if applied {
+        let latest_jobs = hook_jobs::Entity::find()
+            .filter(hook_jobs::Column::SubmissionId.eq(submission_id))
+            .all(&tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if compute_aggregate_status(&latest_jobs) != Some(status) {
+            // A hook result changed after we read the aggregate; roll back and
+            // let the newer aggregate pass decide.
+            return Ok(());
         }
     }
     tx.commit().await.map_err(|e| e.to_string())?;

@@ -114,17 +114,17 @@ export function FormsPage() {
       {summary.total_forms > 0 && (
         <div className="stat-strip">
           <div className="stat-card">
-            <div className="stat-label">表单总数</div>
+            <div className="stat-label">{query ? '筛选结果' : '表单总数'}</div>
             <div className="stat-value">{summary.total_forms}</div>
           </div>
           <div className="stat-card">
-            <div className="stat-label">累计提交 / 未读</div>
+            <div className="stat-label">{query ? '筛选提交 / 未读' : '累计提交 / 未读'}</div>
             <div className="stat-value">
               {summary.total_submissions} / {summary.total_unread}
             </div>
           </div>
           <div className="stat-card">
-            <div className="stat-label">待人工复核 / 异常</div>
+            <div className="stat-label">{query ? '筛选待复核 / 异常' : '待人工复核 / 异常'}</div>
             <div className="stat-value">{summary.total_review}</div>
           </div>
         </div>

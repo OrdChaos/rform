@@ -177,6 +177,10 @@ async fn recover_stale_running_jobs(db: &DatabaseConnection) {
             form_group_template_applies::Column::UpdatedAt,
             Expr::value(Utc::now()),
         )
+        .col_expr(
+            form_group_template_applies::Column::NextAttemptAt,
+            Expr::value(None::<DateTime<Utc>>),
+        )
         .filter(form_group_template_applies::Column::Status.eq("running"))
         .filter(form_group_template_applies::Column::UpdatedAt.lt(stale_before))
         .exec(db)
@@ -522,7 +526,7 @@ async fn load_previous_template(
 }
 
 async fn touch_job_lease(db: &DatabaseConnection, job_id: &str) -> Result<(), JobError> {
-    form_group_template_applies::Entity::update_many()
+    let result = form_group_template_applies::Entity::update_many()
         .col_expr(
             form_group_template_applies::Column::UpdatedAt,
             Expr::value(Utc::now()),
@@ -532,9 +536,11 @@ async fn touch_job_lease(db: &DatabaseConnection, job_id: &str) -> Result<(), Jo
         .exec(db)
         .await
         .map_err(worker_db_failure)?;
+    if result.rows_affected == 0 {
+        return Err(JobError::Permanent("任务租约已失效，停止执行".to_string()));
+    }
     Ok(())
 }
-
 async fn run_job(
     db: &DatabaseConnection,
     job: &form_group_template_applies::Model,
@@ -628,6 +634,7 @@ async fn run_job(
     let mut done = 0i64;
     let mut last_id: Option<String> = None;
     loop {
+        touch_job_lease(db, &job.id).await?;
         let mut q = forms::Entity::find()
             .filter(forms::Column::GroupId.eq(group.id.clone()))
             .order_by_asc(forms::Column::Id)
@@ -676,9 +683,7 @@ async fn run_job(
                 .map_err(worker_db_failure)?;
         }
         tx.commit().await.map_err(worker_db_failure)?;
-        update_progress(db, &job.id, done, job.forms_total)
-            .await
-            .map_err(worker_db_failure)?;
+        update_progress(db, &job.id, done, job.forms_total).await?;
 
         if (chunk.len() as u64) < PROGRESS_BATCH {
             break;
@@ -751,9 +756,9 @@ async fn update_progress(
     job_id: &str,
     done: i64,
     initial_total: i64,
-) -> Result<(), String> {
+) -> Result<(), JobError> {
     let total = done.max(initial_total);
-    form_group_template_applies::Entity::update_many()
+    let result = form_group_template_applies::Entity::update_many()
         .col_expr(
             form_group_template_applies::Column::FormsTotal,
             Expr::value(total),
@@ -770,6 +775,9 @@ async fn update_progress(
         .filter(form_group_template_applies::Column::Status.eq("running"))
         .exec(db)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(worker_db_failure)?;
+    if result.rows_affected == 0 {
+        return Err(JobError::Permanent("任务租约已失效，停止执行".to_string()));
+    }
     Ok(())
 }
