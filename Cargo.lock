@@ -2834,7 +2834,7 @@ dependencies = [
  "lettre",
  "loco-rs",
  "migration",
- "rand 0.8.8",
+ "rand 0.10.4",
  "reqwest",
  "sea-orm",
  "serde",
