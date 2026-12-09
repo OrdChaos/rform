@@ -289,6 +289,8 @@ function SubmissionsList({ id }: { id: string | undefined }) {
             <div className="filter-pills" role="tablist" aria-label="状态筛选">
               <button
                 type="button"
+                role="tab"
+                aria-selected={statusFilter === ''}
                 className={`pill${statusFilter === '' ? ' active' : ''}`}
                 onClick={() => updateParams({ status: null })}
               >
@@ -298,6 +300,8 @@ function SubmissionsList({ id }: { id: string | undefined }) {
                 <button
                   key={opt.key}
                   type="button"
+                  role="tab"
+                  aria-selected={statusFilter === opt.key}
                   className={`pill${statusFilter === opt.key ? ' active' : ''}`}
                   onClick={() => updateParams({ status: opt.key })}
                 >
@@ -315,11 +319,13 @@ function SubmissionsList({ id }: { id: string | undefined }) {
               >
                 <option value="">全部审核状态</option>
                 <option value="none">未配置 Hook</option>
-                {HOOK_STATUS_OPTIONS.filter((o) => o.value !== 'skipped').map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
+                {HOOK_STATUS_OPTIONS.filter((o) => o.value !== 'skipped' && o.value !== 'running').map(
+                  (opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  )
+                )}
               </select>
 
               <div className="input-action-row">
@@ -336,6 +342,18 @@ function SubmissionsList({ id }: { id: string | undefined }) {
                   <Search size={13} />
                   <span>筛选</span>
                 </button>
+                {(hasExportFilters || searchInput.trim() !== '') && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      setSearchInput('');
+                      updateParams({ status: null, hook_status: null, q: null });
+                    }}
+                  >
+                    清空
+                  </button>
+                )}
               </div>
             </form>
           </div>
@@ -379,6 +397,18 @@ function SubmissionsList({ id }: { id: string | undefined }) {
           <div className="empty-state">
             <p className="empty-title">暂无匹配的提交记录</p>
             <p className="empty-desc">尝试切换筛选条件，或等待前端站点提交新数据。</p>
+            {hasExportFilters && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSearchInput('');
+                  updateParams({ status: null, hook_status: null, q: null });
+                }}
+              >
+                清空筛选
+              </button>
+            )}
           </div>
         ) : (
           <div className="table-wrap">

@@ -16,7 +16,6 @@ loco-rs = { version = "1.4.0", default-features = false, features = [
   "with-db",
   "db-sqlite",
   "db-postgres",
-  "cache_inmem",
 ] }
 axum = { version = "0.8", features = ["form"] }
 axum-extra = { version = "0.12", features = ["cookie"] }
@@ -64,3 +63,9 @@ loco-rs = { version = "1.4.0", default-features = false, features = [
 [[bin]]
 name = "rform-cli"
 path = "src/bin/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

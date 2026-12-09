@@ -90,7 +90,7 @@ services:
       db:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5150/_health"]
+      test: ["CMD", "/usr/local/bin/rform-cli", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 5

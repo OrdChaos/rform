@@ -215,6 +215,13 @@ LOGIN_GLOBAL_PER_MIN=300
 - **置顶**：使用自定义公开状态 `pinned`（与 `approved` 分开查询），不是 payload 字段；取消置顶需把状态改回 `approved`。
 - 管理端新增“表单组”页面（模板编辑、预览/应用、表单创建/批量创建、组收件箱）。
 
+### 13. 性能优化、多副本队列租约与容器精简（新增）
+
+- **数据库迁移**：新增迁移 `m20261209_000015_audit_indexes`，为 `email_outbox`、`hook_jobs`、`forms` 与 `sessions` 补充 6 个高频查询/清理索引，启动时自动执行。
+- **内置健康检查（容器移除 `curl`）**：运行镜像不再安装 `curl`，`Dockerfile` 与 `docker-compose.yml` 均切换为内置子命令 `["/usr/local/bin/rform-cli", "healthcheck"]`（直接通过 TCP 探测 `127.0.0.1:${PORT:-5150}/_health`）。若你在自定义 Compose/K8s 清单中覆写了 `healthcheck`，请同步更新。
+- **多副本安全队列租约**：`hook_jobs`（`running` 状态，90s 租约）与 `email_outbox`（`sending` 状态，60s 租约）以及表单组模板任务现使用数据库原子认领与租约 fenced 更新，多副本共享同一 PostgreSQL 时不会重复触发 Webhook/LLM/邮件；单副本部署零额外配置。
+- **数据保留补齐**：后台每小时维护任务现在会按 `OUTBOX_RETENTION_DAYS` 同时清理已过期 `sent` 与 `failed` 邮件队列记录，并清理吊销或过期超过 90 天的历史 `admin_api_tokens` 记录。
+
 ## 三、Nginx 配置升级
 
 将仓库 `deploy/nginx/` 下的最新片段同步到服务器：
@@ -241,6 +248,7 @@ sudo cp deploy/nginx/rform-tls.conf /etc/nginx/sites-available/rform.conf   # �
 6. 新增 `default_server`：未知 Host / SNI 在 HTTP 返回 `444`，HTTPS 使用 `ssl_reject_handshake on;`；正式 server 内还有 `if ($host != <你的域名>) { return 444; }` 占位保护。**复制后必须替换 `forms.example.com`**。
 7. TLS 增加 `ssl_session_tickets off;`、ECDHE cipher 列表、`ssl_prefer_server_ciphers off;`、OCSP stapling（需要配置 resolver）。安全响应头改为由 **nginx 单一输出**：`rform-proxy-headers.conf` 隐藏上游同名头，`rform-security-headers.conf` 统一添加 HSTS / nosniff / frame-options / referrer-policy；若你把 `rform-locations.conf` 放进自定义 `server{}`，请自行 include `rform-security-headers.conf`。
 8. 若使用 ESA/CDN，`rform-origin.conf` **强制包含** `/etc/nginx/snippets/rform-esa-realip.conf`，并保留 `deny all;` 作为默认：必须先复制 `esa-realip.conf.example`、填入真实 ESA 网段并添加 `allow`，否则回源被拒绝（有意的 fail-closed）。请将回源升级为 **HTTPS**。
+9. `rform-tls.conf` 与 `rform-origin.conf` 为静态资源（`text/css`、`application/javascript`、`image/svg+xml`，不含 HTML/JSON 以避免 BREACH）启用 `gzip`；`rform-locations.conf` 为提交导出接口关闭 `proxy_buffering` 并设置 `proxy_read_timeout 60s`，为 `/api/admin/form-groups/` 设置 `proxy_read_timeout 30s`。
 
 校验并热重载 Nginx：
 

@@ -97,7 +97,51 @@ fn mime_for_path(path: &FsPath) -> &'static str {
     }
 }
 
-async fn serve_file(path: PathBuf, cache_control: &'static str) -> Response {
+fn etag_from_meta(meta: &std::fs::Metadata) -> Option<String> {
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "W/\"{:x}-{:x}-{:x}\"",
+        len,
+        mtime.as_secs(),
+        mtime.subsec_nanos()
+    ))
+}
+
+fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .any(|candidate| candidate == "*" || candidate == etag)
+        })
+        .unwrap_or(false)
+}
+
+async fn serve_file(path: PathBuf, cache_control: &'static str, headers: &HeaderMap) -> Response {
+    let etag = tokio::fs::metadata(&path)
+        .await
+        .ok()
+        .and_then(|meta| etag_from_meta(&meta));
+    if let Some(tag) = etag.as_deref() {
+        if if_none_match_hit(headers, tag) {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(cache_control),
+            );
+            if let Ok(val) = HeaderValue::from_str(tag) {
+                resp.headers_mut().insert(header::ETAG, val);
+            }
+            return resp;
+        }
+    }
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
@@ -109,14 +153,32 @@ async fn serve_file(path: PathBuf, cache_control: &'static str) -> Response {
                 header::CACHE_CONTROL,
                 HeaderValue::from_static(cache_control),
             );
+            if let Some(tag) = etag.as_deref().and_then(|t| HeaderValue::from_str(t).ok()) {
+                resp.headers_mut().insert(header::ETAG, tag);
+            }
             resp
         }
         Err(_) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
 }
 
-async fn spa_index() -> Response {
+async fn spa_index(headers: HeaderMap) -> Response {
     let index_path = static_dir().join("index.html");
+    let etag = tokio::fs::metadata(&index_path)
+        .await
+        .ok()
+        .and_then(|meta| etag_from_meta(&meta));
+    if let Some(tag) = etag.as_deref() {
+        if if_none_match_hit(&headers, tag) {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Ok(val) = HeaderValue::from_str(tag) {
+                resp.headers_mut().insert(header::ETAG, val);
+            }
+            return resp;
+        }
+    }
     match tokio::fs::read(&index_path).await {
         Ok(bytes) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
@@ -126,6 +188,9 @@ async fn spa_index() -> Response {
             );
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Some(tag) = etag.as_deref().and_then(|t| HeaderValue::from_str(t).ok()) {
+                resp.headers_mut().insert(header::ETAG, tag);
+            }
             resp
         }
         Err(_) => (
@@ -136,16 +201,21 @@ async fn spa_index() -> Response {
     }
 }
 
-async fn spa_asset(Path(rel): Path<String>) -> Response {
+async fn spa_asset(Path(rel): Path<String>, headers: HeaderMap) -> Response {
     let Some(clean) = sanitize_static_rel_path(&rel) else {
         return (StatusCode::BAD_REQUEST, "Invalid asset path").into_response();
     };
     let path = static_dir().join("assets").join(clean);
-    serve_file(path, "public, max-age=31536000, immutable").await
+    serve_file(path, "public, max-age=31536000, immutable", &headers).await
 }
 
-async fn spa_favicon() -> Response {
-    serve_file(static_dir().join("favicon.svg"), "public, max-age=86400").await
+async fn spa_favicon(headers: HeaderMap) -> Response {
+    serve_file(
+        static_dir().join("favicon.svg"),
+        "public, max-age=86400",
+        &headers,
+    )
+    .await
 }
 
 pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
@@ -206,19 +276,29 @@ fn attach_legacy_cookie_clears(ctx: &AppContext, mut response: Response) -> Resp
     response
 }
 
-/// Host the SPA is served from. In production this is pinned to `APP_URL` so a
-/// forged `Host`/`X-Forwarded-Host` cannot weaken the same-origin check.
-fn expected_host(ctx: &AppContext) -> Option<String> {
+/// Normalized origin (`scheme://host[:port]`) the SPA is served from. In
+/// production this is pinned to `APP_URL` so a forged `Host`/`X-Forwarded-Host`
+/// or HTTP downgrade cannot weaken the same-origin check.
+fn normalize_url_origin(parsed: &url::Url) -> Option<String> {
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let port = parsed.port();
+    Some(match port {
+        Some(p) => format!("{scheme}://{}:{p}", host.to_ascii_lowercase()),
+        None => format!("{scheme}://{}", host.to_ascii_lowercase()),
+    })
+}
+
+fn expected_origin(ctx: &AppContext) -> Option<String> {
     if !matches!(ctx.environment, Environment::Production) {
         return None;
     }
     let raw = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
     let parsed = url::Url::parse(raw.trim()).ok()?;
-    let host = parsed.host_str()?.to_string();
-    Some(match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    })
+    normalize_url_origin(&parsed)
 }
 
 fn same_origin_ok(ctx: &AppContext, headers: &HeaderMap) -> bool {
@@ -232,18 +312,25 @@ fn same_origin_ok(ctx: &AppContext, headers: &HeaderMap) -> bool {
         if origin == "null" {
             return fetch_site == Some("same-origin");
         }
-        let host_header = expected_host(ctx).or_else(|| {
-            headers
-                .get("x-forwarded-host")
-                .filter(|_| crate::services::cap::env_bool("TRUST_PROXY", false))
-                .or_else(|| headers.get(header::HOST))
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string)
-        });
-        if let Some(host) = host_header {
-            let Ok(parsed) = url::Url::parse(origin) else {
+        let Ok(parsed) = url::Url::parse(origin) else {
+            return false;
+        };
+        if let Some(expected) = expected_origin(ctx) {
+            let Some(actual) = normalize_url_origin(&parsed) else {
                 return false;
             };
+            if actual != expected {
+                return false;
+            }
+            return true;
+        }
+        let host_header = headers
+            .get("x-forwarded-host")
+            .filter(|_| crate::services::cap::env_bool("TRUST_PROXY", false))
+            .or_else(|| headers.get(header::HOST))
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        if let Some(host) = host_header {
             let origin_host = match parsed.port() {
                 Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or("")),
                 None => parsed.host_str().unwrap_or("").to_string(),
@@ -658,12 +745,12 @@ fn build_snippets(
     })
 }
 
-fn friendly_db_save_error(err: &DbErr) -> &'static str {
+fn friendly_db_save_error(err: &DbErr) -> (StatusCode, &'static str) {
     let text = err.to_string().to_ascii_lowercase();
     if text.contains("unique") || text.contains("duplicate") {
-        "Slug 已存在，请更换其他 Slug"
+        (StatusCode::CONFLICT, "Slug 已存在，请更换其他 Slug")
     } else {
-        "保存失败，请稍后重试"
+        (StatusCode::INTERNAL_SERVER_ERROR, "保存失败，请稍后重试")
     }
 }
 
@@ -807,7 +894,16 @@ async fn api_token_create(
     .await
     {
         Ok(v) => v,
-        Err(e) => return Ok(api_error(StatusCode::BAD_REQUEST, e)),
+        Err(api_tokens::CreateTokenError::Validation(msg)) => {
+            return Ok(api_error(StatusCode::BAD_REQUEST, msg));
+        }
+        Err(api_tokens::CreateTokenError::Internal(err)) => {
+            tracing::warn!(error = %err, "create api token failed");
+            return Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "创建 Token 失败，请稍后重试",
+            ));
+        }
     };
     audit(
         &ctx,
@@ -1064,6 +1160,16 @@ async fn api_password_update(
         Ok(pair) => pair,
         Err(resp) => return Ok(resp),
     };
+    if !ratelimit::allow(
+        &format!("pwchange:{}", admin.id),
+        5,
+        StdDuration::from_secs(900),
+    ) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "密码修改尝试过于频繁，请稍后再试",
+        ));
+    }
     if body.new_password.len() < MIN_PASSWORD_LEN || body.new_password.len() > 256 {
         return Ok(api_error(
             StatusCode::BAD_REQUEST,
@@ -1141,6 +1247,22 @@ struct FormSummaryTotals {
     total_unread: Option<i64>,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct FormIndexRow {
+    id: String,
+    name: String,
+    slug: String,
+    description: Option<String>,
+    is_active: bool,
+    group_id: Option<String>,
+    archived_at: Option<chrono::DateTime<Utc>>,
+    settings: Value,
+    created_at: chrono::DateTime<Utc>,
+    updated_at: chrono::DateTime<Utc>,
+    submission_count: i64,
+    pending_count: i64,
+}
+
 async fn api_forms_index(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -1178,10 +1300,24 @@ async fn api_forms_index(
     } else {
         form_query
             .clone()
+            .select_only()
+            .column(forms::Column::Id)
+            .column(forms::Column::Name)
+            .column(forms::Column::Slug)
+            .column(forms::Column::Description)
+            .column(forms::Column::IsActive)
+            .column(forms::Column::GroupId)
+            .column(forms::Column::ArchivedAt)
+            .column(forms::Column::Settings)
+            .column(forms::Column::CreatedAt)
+            .column(forms::Column::UpdatedAt)
+            .column(forms::Column::SubmissionCount)
+            .column(forms::Column::PendingCount)
             .order_by_desc(forms::Column::CreatedAt)
             .order_by_desc(forms::Column::Id)
             .offset(offset)
             .limit(PAGE_SIZE)
+            .into_model::<FormIndexRow>()
             .all(&ctx.db)
             .await?
     };
@@ -1457,7 +1593,8 @@ async fn api_form_create(
     let active: forms::ActiveModel = model.clone().into();
     if let Err(e) = forms::Entity::insert(active).exec(&ctx.db).await {
         tracing::warn!(error = %e, "form insert failed");
-        return Ok(api_error(StatusCode::CONFLICT, friendly_db_save_error(&e)));
+        let (status, msg) = friendly_db_save_error(&e);
+        return Ok(api_error(status, msg));
     }
     audit(
         &ctx,
@@ -1513,7 +1650,8 @@ async fn api_form_update(
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = %e, form_id = %id, "form update failed");
-            return Ok(api_error(StatusCode::CONFLICT, friendly_db_save_error(&e)));
+            let (status, msg) = friendly_db_save_error(&e);
+            return Ok(api_error(status, msg));
         }
     };
     let detail = if old_slug != slug {
@@ -1539,9 +1677,10 @@ async fn api_form_reconcile_counters(
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
     if let Err(err) = form_counters::recompute(&ctx.db, &id).await {
+        tracing::warn!(error = %err, form_id = %id, "reconcile form counters failed");
         return Ok(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("重算计数器失败: {err}"),
+            "重算计数器失败，请稍后重试",
         ));
     }
     let updated = forms::Entity::find_by_id(id.clone())
@@ -1725,13 +1864,12 @@ async fn api_submissions_index(
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
 
+    let settings = FormSettings::from_value(&form.settings);
     let status_filter = query
         .status
         .as_deref()
         .map(str::trim)
-        .filter(|s| {
-            crate::services::statuses::allowed(&FormSettings::from_value(&form.settings), s)
-        })
+        .filter(|s| crate::services::statuses::allowed(&settings, s))
         .unwrap_or("")
         .to_string();
     let hook_status_filter = query
@@ -1757,14 +1895,18 @@ async fn api_submissions_index(
 
     let total_count = base_query.clone().count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let rows = base_query
-        .order_by_desc(submissions::Column::CreatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
+    let rows = if total_count == 0 {
+        Vec::new()
+    } else {
+        base_query
+            .order_by_desc(submissions::Column::CreatedAt)
+            .order_by_desc(submissions::Column::Id)
+            .offset(offset)
+            .limit(PAGE_SIZE)
+            .all(&ctx.db)
+            .await?
+    };
 
-    let settings = FormSettings::from_value(&form.settings);
     let parsed_schema = parse_schema(&form.schema).ok();
     let display_rows: Vec<Value> = rows
         .into_iter()
@@ -1805,7 +1947,7 @@ struct ExportQuery {
 
 /// Neutralizes CSV formula injection (`=`, `+`, `-`, `@`, tab, CR) and quotes cell per RFC 4180.
 fn csv_escape_cell(raw: &str) -> String {
-    let trimmed_start = raw.trim_start_matches([' ', '\t']);
+    let trimmed_start = raw.trim_start_matches([' ', '\t', '\r', '\n', '\x0b', '\x0c']);
     let needs_formula_guard = trimmed_start
         .chars()
         .next()
@@ -1830,12 +1972,31 @@ fn export_io_error(err: sea_orm::DbErr) -> std::io::Error {
     std::io::Error::other(err.to_string())
 }
 
+fn apply_export_keyset(
+    query: Select<submissions::Entity>,
+    last_cursor: &Option<(chrono::DateTime<Utc>, String)>,
+) -> Select<submissions::Entity> {
+    if let Some((last_ts, last_id)) = last_cursor {
+        query.filter(
+            Condition::any()
+                .add(submissions::Column::CreatedAt.lt(*last_ts))
+                .add(
+                    Condition::all()
+                        .add(submissions::Column::CreatedAt.eq(*last_ts))
+                        .add(submissions::Column::Id.lt(last_id.clone())),
+                ),
+        )
+    } else {
+        query
+    }
+}
+
 struct CsvCursor {
     db: DatabaseConnection,
     query: Select<submissions::Entity>,
     fields: Vec<Field>,
     header: String,
-    offset: u64,
+    last_cursor: Option<(chrono::DateTime<Utc>, String)>,
     remaining: u64,
     first: bool,
 }
@@ -1913,7 +2074,7 @@ fn csv_export_stream(
             query,
             fields,
             header,
-            offset: 0,
+            last_cursor: None,
             remaining: rows,
             first: true,
         },
@@ -1924,12 +2085,9 @@ fn csv_export_stream(
             let batch = if cursor.remaining == 0 {
                 Vec::new()
             } else {
-                cursor
-                    .query
-                    .clone()
+                apply_export_keyset(cursor.query.clone(), &cursor.last_cursor)
                     .order_by_desc(submissions::Column::CreatedAt)
                     .order_by_desc(submissions::Column::Id)
-                    .offset(cursor.offset)
                     .limit(std::cmp::min(EXPORT_BATCH_ROWS, cursor.remaining))
                     .all(&cursor.db)
                     .await
@@ -1946,7 +2104,9 @@ fn csv_export_stream(
             for row in &batch {
                 chunk.push_str(&csv_row_line(row, &cursor.fields));
             }
-            cursor.offset += batch.len() as u64;
+            if let Some(last) = batch.last() {
+                cursor.last_cursor = Some((last.created_at, last.id.clone()));
+            }
             cursor.remaining = cursor.remaining.saturating_sub(batch.len() as u64);
             Ok(Some((Bytes::from(chunk.into_bytes()), cursor)))
         },
@@ -1956,7 +2116,7 @@ fn csv_export_stream(
 struct JsonCursor {
     db: DatabaseConnection,
     query: Select<submissions::Entity>,
-    offset: u64,
+    last_cursor: Option<(chrono::DateTime<Utc>, String)>,
     remaining: u64,
     started: bool,
     first_row: bool,
@@ -1972,7 +2132,7 @@ fn json_export_stream(
         JsonCursor {
             db,
             query,
-            offset: 0,
+            last_cursor: None,
             remaining: rows,
             started: false,
             first_row: true,
@@ -1985,12 +2145,9 @@ fn json_export_stream(
             let batch = if cursor.remaining == 0 {
                 Vec::new()
             } else {
-                cursor
-                    .query
-                    .clone()
+                apply_export_keyset(cursor.query.clone(), &cursor.last_cursor)
                     .order_by_desc(submissions::Column::CreatedAt)
                     .order_by_desc(submissions::Column::Id)
-                    .offset(cursor.offset)
                     .limit(std::cmp::min(EXPORT_BATCH_ROWS, cursor.remaining))
                     .all(&cursor.db)
                     .await
@@ -2014,7 +2171,9 @@ fn json_export_stream(
                     })?);
                     cursor.first_row = false;
                 }
-                cursor.offset += batch.len() as u64;
+                if let Some(last) = batch.last() {
+                    cursor.last_cursor = Some((last.created_at, last.id.clone()));
+                }
                 cursor.remaining = cursor.remaining.saturating_sub(batch.len() as u64);
             }
             Ok(Some((Bytes::from(chunk.into_bytes()), cursor)))
@@ -2209,12 +2368,6 @@ async fn api_submissions_bulk(
             .await;
         }
         "hook_approve" | "hook_reject" | "hook_retry" => {
-            let Some(form_model) = forms::Entity::find_by_id(form_id.clone())
-                .one(&ctx.db)
-                .await?
-            else {
-                return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
-            };
             let target_rows = submissions::Entity::find()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
@@ -2225,7 +2378,7 @@ async fn api_submissions_bulk(
                     "hook_approve" => {
                         hooks::manual_decision(
                             &ctx.db,
-                            &form_model,
+                            &form,
                             &row,
                             "approved",
                             &ctx.config.server.host,
@@ -2235,14 +2388,14 @@ async fn api_submissions_bulk(
                     "hook_reject" => {
                         hooks::manual_decision(
                             &ctx.db,
-                            &form_model,
+                            &form,
                             &row,
                             "rejected",
                             &ctx.config.server.host,
                         )
                         .await
                     }
-                    _ => hooks::retry_submission(&ctx.db, &form_model, &row).await,
+                    _ => hooks::retry_submission(&ctx.db, &form, &row).await,
                 };
                 if let Err(e) = res {
                     tracing::warn!(error = %e, submission = %row.id, action = %action, "bulk hook action failed");
@@ -2306,6 +2459,23 @@ struct LookupQuery {
     q: Option<String>,
 }
 
+/// Computes an exclusive upper bound for a lowercase UUID prefix (`[0-9a-f-]`)
+/// that is strictly greater than every UUID sharing `prefix` under both ASCII/C
+/// and UCA (`en_US.UTF-8`) collations, enabling a B-tree primary-key range scan.
+fn next_uuid_prefix_upper(prefix: &str) -> Option<String> {
+    let last = prefix.chars().last()?;
+    let next = match last {
+        '0'..='8' => (last as u8 + 1) as char,
+        '9' => 'a',
+        'a'..='f' => (last as u8 + 1) as char,
+        '-' => 'g',
+        _ => return None,
+    };
+    let mut out = prefix[..prefix.len() - last.len_utf8()].to_string();
+    out.push(next);
+    Some(out)
+}
+
 async fn api_submission_lookup(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -2347,8 +2517,13 @@ async fn api_submission_lookup(
         ));
     }
 
-    let matches = submissions::Entity::find()
-        .filter(submissions::Column::Id.starts_with(&q))
+    let mut lookup = submissions::Entity::find()
+        .filter(submissions::Column::Id.gte(q.clone()))
+        .filter(submissions::Column::Id.starts_with(&q));
+    if let Some(upper) = next_uuid_prefix_upper(&q) {
+        lookup = lookup.filter(submissions::Column::Id.lt(upper));
+    }
+    let matches = lookup
         .order_by_desc(submissions::Column::CreatedAt)
         .limit(20)
         .all(&ctx.db)
@@ -2630,19 +2805,37 @@ async fn api_submission_update(
 
     let old_status = existing.status.clone();
     let status_changed = old_status != status;
-    let mut active: submissions::ActiveModel = existing.into();
-    active.status = Set(status.clone());
+    let now = Utc::now();
+    let clean_notes = Some(notes).filter(|v| !v.trim().is_empty());
+    let tx = ctx.db.begin().await?;
+    let mut update = submissions::Entity::update_many()
+        .col_expr(submissions::Column::Status, Expr::value(status.clone()))
+        .col_expr(submissions::Column::Notes, Expr::value(clean_notes))
+        .col_expr(submissions::Column::Payload, Expr::value(payload_value))
+        .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+        .filter(submissions::Column::Id.eq(&id))
+        .filter(submissions::Column::Status.eq(&old_status));
     if status_changed {
-        active.status_updated_at = Set(Some(Utc::now()));
+        update = update.col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)));
     }
-    active.notes = Set(Some(notes).filter(|v| !v.trim().is_empty()));
-    active.payload = Set(payload_value);
-    active.updated_at = Set(Utc::now());
-    let updated = active.update(&ctx.db).await?;
+    let res = update.exec(&tx).await?;
+    if res.rows_affected == 0 {
+        return Ok(api_error(
+            StatusCode::CONFLICT,
+            "记录状态已被其他操作修改，请刷新后重试",
+        ));
+    }
     if status_changed {
         let delta = i64::from(status.as_str() == "new") - i64::from(old_status.as_str() == "new");
-        form_counters::adjust_pending(&ctx.db, &updated.form_id, delta).await;
+        form_counters::adjust_pending(&tx, &existing.form_id, delta).await;
     }
+    tx.commit().await?;
+    let Some(updated) = submissions::Entity::find_by_id(id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
+    };
 
     let audit_detail = if admin_fields_updated {
         format!("status: {old_status} -> {status}, admin_fields_updated=true")
@@ -2788,6 +2981,19 @@ struct HooksPageQuery {
     page: Option<u64>,
 }
 
+#[derive(FromQueryResult)]
+struct FormMetaRow {
+    id: String,
+    name: String,
+    slug: String,
+}
+
+#[derive(FromQueryResult)]
+struct AdminEmailRow {
+    id: String,
+    email: String,
+}
+
 async fn api_hooks_index(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -2803,6 +3009,7 @@ async fn api_hooks_index(
         .filter(|s| {
             [
                 "pending",
+                "running",
                 "approved",
                 "rejected",
                 "needs_review",
@@ -2821,19 +3028,37 @@ async fn api_hooks_index(
     let total_count = q.clone().count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
 
-    let rows = q
-        .order_by_desc(hook_jobs::Column::UpdatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
+    let rows = if total_count == 0 {
+        Vec::new()
+    } else {
+        q.order_by_desc(hook_jobs::Column::UpdatedAt)
+            .order_by_desc(hook_jobs::Column::Id)
+            .offset(offset)
+            .limit(PAGE_SIZE)
+            .all(&ctx.db)
+            .await?
+    };
 
-    let form_map: HashMap<String, (String, String)> = forms::Entity::find()
-        .all(&ctx.db)
-        .await?
+    let page_form_ids: Vec<String> = rows
+        .iter()
+        .map(|job| job.form_id.clone())
+        .collect::<HashSet<_>>()
         .into_iter()
-        .map(|f| (f.id, (f.name, f.slug)))
         .collect();
+    let form_map: HashMap<String, (String, String)> = if page_form_ids.is_empty() {
+        HashMap::new()
+    } else {
+        forms::Entity::find()
+            .select_only()
+            .columns([forms::Column::Id, forms::Column::Name, forms::Column::Slug])
+            .filter(forms::Column::Id.is_in(page_form_ids))
+            .into_model::<FormMetaRow>()
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|f| (f.id, (f.name, f.slug)))
+            .collect()
+    };
 
     let display_rows: Vec<Value> = rows
         .into_iter()
@@ -2844,6 +3069,7 @@ async fn api_hooks_index(
                 .unwrap_or_else(|| ("(已删除)".to_string(), String::new()));
             let result = job.result.clone().unwrap_or(Value::Null);
             let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
+            let can_retry = !matches!(job.status.as_str(), "approved" | "running");
             json!({
                 "id": job.id,
                 "form_id": job.form_id,
@@ -2858,7 +3084,7 @@ async fn api_hooks_index(
                 "reason": reason,
                 "next_attempt_at": job.next_attempt_at,
                 "updated_at": job.updated_at,
-                "can_retry": job.status != "approved",
+                "can_retry": can_retry,
             })
         })
         .collect();
@@ -2885,7 +3111,10 @@ async fn api_hook_job_retry(
             audit(&ctx, &admin.id, "retry", "hook_job", Some(&id), None).await;
             Ok(api_ok(json!({ "ok": true })))
         }
-        Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "Hook 任务不存在")),
+        Ok(false) => Ok(api_error(
+            StatusCode::NOT_FOUND,
+            "Hook 任务不存在或正在执行中",
+        )),
         Err(e) => {
             tracing::warn!(error = %e, job_id = %id, "failed to retry hook job");
             Ok(api_error(
@@ -2907,16 +3136,22 @@ async fn api_outbox_index(
     let total_count = email_outbox::Entity::find().count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
 
-    let rows = email_outbox::Entity::find()
-        .order_by_desc(email_outbox::Column::CreatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
+    let rows = if total_count == 0 {
+        Vec::new()
+    } else {
+        email_outbox::Entity::find()
+            .order_by_desc(email_outbox::Column::CreatedAt)
+            .order_by_desc(email_outbox::Column::Id)
+            .offset(offset)
+            .limit(PAGE_SIZE)
+            .all(&ctx.db)
+            .await?
+    };
 
     let display_rows: Vec<Value> = rows
         .into_iter()
         .map(|row| {
+            let can_retry = !matches!(row.status.as_str(), "sent" | "sending");
             json!({
                 "id": row.id,
                 "submission_id": row.submission_id,
@@ -2925,7 +3160,7 @@ async fn api_outbox_index(
                 "recipients": row.recipients,
                 "last_error": row.last_error,
                 "created_at": row.created_at,
-                "can_retry": row.status != "sent",
+                "can_retry": can_retry,
             })
         })
         .collect();
@@ -2951,7 +3186,10 @@ async fn api_outbox_retry(
             audit(&ctx, &admin.id, "retry", "email_outbox", Some(&id), None).await;
             Ok(api_ok(json!({ "ok": true })))
         }
-        Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "邮件记录不存在或已发送")),
+        Ok(false) => Ok(api_error(
+            StatusCode::NOT_FOUND,
+            "邮件记录不存在、已发送或正在发送中",
+        )),
         Err(e) => {
             tracing::warn!(error = %e, outbox_id = %id, "failed to retry outbox row");
             Ok(api_error(
@@ -2973,19 +3211,38 @@ async fn api_audit_index(
     let total_count = audit_logs::Entity::find().count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
 
-    let logs = audit_logs::Entity::find()
-        .order_by_desc(audit_logs::Column::CreatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
+    let logs = if total_count == 0 {
+        Vec::new()
+    } else {
+        audit_logs::Entity::find()
+            .order_by_desc(audit_logs::Column::CreatedAt)
+            .order_by_desc(audit_logs::Column::Id)
+            .offset(offset)
+            .limit(PAGE_SIZE)
+            .all(&ctx.db)
+            .await?
+    };
 
-    let admin_map: HashMap<String, String> = admins::Entity::find()
-        .all(&ctx.db)
-        .await?
+    let page_admin_ids: Vec<String> = logs
+        .iter()
+        .map(|log| log.admin_id.clone())
+        .collect::<HashSet<_>>()
         .into_iter()
-        .map(|a| (a.id, a.email))
         .collect();
+    let admin_map: HashMap<String, String> = if page_admin_ids.is_empty() {
+        HashMap::new()
+    } else {
+        admins::Entity::find()
+            .select_only()
+            .columns([admins::Column::Id, admins::Column::Email])
+            .filter(admins::Column::Id.is_in(page_admin_ids))
+            .into_model::<AdminEmailRow>()
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|a| (a.id, a.email))
+            .collect()
+    };
 
     let display_logs: Vec<Value> = logs
         .into_iter()
@@ -2997,6 +3254,9 @@ async fn api_audit_index(
             let target_url = match (log.target_type.as_str(), log.target_id.as_deref()) {
                 ("form", Some(tid)) if log.action != "delete" => {
                     Some(format!("/admin/forms/{tid}"))
+                }
+                ("form_group", Some(tid)) if log.action != "delete" => {
+                    Some(format!("/admin/form-groups/{tid}"))
                 }
                 ("submission", Some(tid)) if log.action != "delete" => {
                     Some(format!("/admin/submissions/{tid}"))
@@ -3024,7 +3284,9 @@ async fn api_audit_index(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_snippets, csv_escape_cell, sanitize_static_rel_path, FieldDto};
+    use super::{
+        build_snippets, csv_escape_cell, next_uuid_prefix_upper, sanitize_static_rel_path, FieldDto,
+    };
     use crate::services::settings::FormSettings;
     use serde_json::Value;
 
@@ -3072,11 +3334,34 @@ mod tests {
         assert_eq!(csv_escape_cell("+1+2"), "'+1+2");
         assert_eq!(csv_escape_cell("-1"), "'-1");
         assert_eq!(csv_escape_cell("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_escape_cell("\n=1+1"), "\"'\n=1+1\"");
+        assert_eq!(csv_escape_cell("\r\n+2"), "\"'\r\n+2\"");
         assert_eq!(
             csv_escape_cell("hello, \"world\""),
             "\"hello, \"\"world\"\"\""
         );
         assert_eq!(csv_escape_cell("plain text"), "plain text");
+    }
+
+    #[test]
+    fn uuid_prefix_upper_bounds_match_lexicographically() {
+        assert_eq!(
+            next_uuid_prefix_upper("deadbeef").as_deref(),
+            Some("deadbeeg")
+        );
+        assert_eq!(
+            next_uuid_prefix_upper("12345678").as_deref(),
+            Some("12345679")
+        );
+        assert_eq!(
+            next_uuid_prefix_upper("12345679").as_deref(),
+            Some("1234567a")
+        );
+        assert_eq!(
+            next_uuid_prefix_upper("12345678-").as_deref(),
+            Some("12345678g")
+        );
+        assert!(next_uuid_prefix_upper("").is_none());
     }
 
     #[test]

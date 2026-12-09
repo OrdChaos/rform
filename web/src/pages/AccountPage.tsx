@@ -31,21 +31,35 @@ export function AccountPage() {
   const [revokingId, setRevokingId] = useState('');
   const [tokenError, setTokenError] = useState('');
   const copyTimer = useRef<number | null>(null);
+  const tokenReqRef = useRef(0);
+  const tokensAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      tokensAbortRef.current?.abort();
     };
   }, []);
 
   const loadTokens = async () => {
+    const reqId = ++tokenReqRef.current;
+    tokensAbortRef.current?.abort();
+    const controller = new AbortController();
+    tokensAbortRef.current = controller;
     try {
-      const res = await apiFetch<ApiTokensResponse>('/api/admin/tokens');
+      const res = await apiFetch<ApiTokensResponse>('/api/admin/tokens', {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || reqId !== tokenReqRef.current) return;
       setTokens(res.tokens);
+      setTokenError('');
     } catch (err) {
+      if (controller.signal.aborted || reqId !== tokenReqRef.current) return;
       setTokenError(err instanceof ApiError ? err.message : '读取 Token 失败');
     } finally {
-      setTokensLoading(false);
+      if (!controller.signal.aborted && reqId === tokenReqRef.current) {
+        setTokensLoading(false);
+      }
     }
   };
 

@@ -373,6 +373,183 @@ pub async fn create_form(
     }
 }
 
+pub struct BatchFormInput<'a> {
+    pub form_key: &'a str,
+    pub name: Option<&'a str>,
+    pub slug: Option<&'a str>,
+}
+
+pub struct BatchCreateOutcome {
+    pub created: Vec<forms::Model>,
+    pub existing: Vec<forms::Model>,
+    pub errors: Vec<(String, String)>,
+}
+
+/// Batch form creation that loads and validates the group, active-job guard,
+/// template schema, and existing `form_key`s once instead of repeating them per
+/// row.
+pub async fn create_forms_batch(
+    db: &DatabaseConnection,
+    group_id: &str,
+    items: &[BatchFormInput<'_>],
+    admin_id: &str,
+) -> Result<BatchCreateOutcome, String> {
+    let group = form_groups::Entity::find_by_id(group_id.to_string())
+        .filter(form_groups::Column::DeletedAt.is_null())
+        .one(db)
+        .await
+        .map_err(create_db_failure)?
+        .ok_or_else(|| "表单组不存在".to_string())?;
+
+    if crate::services::form_group_apply::active_job(db, &group.id)
+        .await
+        .map_err(create_db_failure)?
+        .is_some()
+    {
+        return Err("该表单组正在进行模板应用，请稍后再创建表单".to_string());
+    }
+
+    let mut template = GroupTemplate::from_value(&group.template)?;
+    template.validate()?;
+    let (schema_value, _) = resolve_schema(&template, None, None)?;
+    let settings_value = template.settings.to_value();
+
+    let valid_keys: Vec<String> = items
+        .iter()
+        .map(|i| i.form_key.trim().to_string())
+        .filter(|k| is_valid_form_key(k))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut existing_by_key: HashMap<String, forms::Model> = if valid_keys.is_empty() {
+        HashMap::new()
+    } else {
+        forms::Entity::find()
+            .filter(forms::Column::GroupId.eq(group.id.clone()))
+            .filter(forms::Column::FormKey.is_in(valid_keys))
+            .all(db)
+            .await
+            .map_err(create_db_failure)?
+            .into_iter()
+            .filter_map(|f| f.form_key.clone().map(|k| (k, f)))
+            .collect()
+    };
+
+    let mut created = Vec::new();
+    let mut existing = Vec::new();
+    let mut errors = Vec::new();
+
+    for item in items {
+        let form_key = item.form_key.trim();
+        if !is_valid_form_key(form_key) {
+            errors.push((
+                item.form_key.to_string(),
+                "form_key 只能包含字母、数字、下划线、连字符、点和冒号，且不超过 128 字符"
+                    .to_string(),
+            ));
+            continue;
+        }
+        if let Some(found) = existing_by_key.get(form_key) {
+            existing.push(found.clone());
+            continue;
+        }
+
+        let name = match validate_form_name(item.name.unwrap_or(form_key)) {
+            Ok(name) => name,
+            Err(err) => {
+                errors.push((form_key.to_string(), err));
+                continue;
+            }
+        };
+
+        let slug = match item.slug.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(value) => {
+                if !valid_slug(value) {
+                    errors.push((
+                        form_key.to_string(),
+                        "slug 只能包含小写字母、数字和连字符，且必须以字母或数字开头".to_string(),
+                    ));
+                    continue;
+                }
+                match forms::Entity::find()
+                    .filter(forms::Column::Slug.eq(value.to_string()))
+                    .count(db)
+                    .await
+                {
+                    Ok(0) => value.to_string(),
+                    Ok(_) => {
+                        errors.push((form_key.to_string(), "slug 已存在".to_string()));
+                        continue;
+                    }
+                    Err(e) => {
+                        errors.push((form_key.to_string(), create_db_failure(e)));
+                        continue;
+                    }
+                }
+            }
+            None => match generate_unique_slug(db, &group.slug, form_key).await {
+                Ok(slug) => slug,
+                Err(err) => {
+                    errors.push((form_key.to_string(), err));
+                    continue;
+                }
+            },
+        };
+
+        let now = Utc::now();
+        let model = forms::Model {
+            id: Uuid::new_v4().to_string(),
+            slug,
+            name,
+            description: None,
+            schema: schema_value.clone(),
+            settings: settings_value.clone(),
+            is_active: true,
+            created_by: admin_id.to_string(),
+            created_at: now,
+            updated_at: now,
+            group_id: Some(group.id.clone()),
+            form_key: Some(form_key.to_string()),
+            template_version: Some(group.template_version),
+            archived_at: None,
+            submission_count: 0,
+            pending_count: 0,
+            last_submission_at: None,
+        };
+        let active: forms::ActiveModel = model.clone().into();
+        match forms::Entity::insert(active).exec(db).await {
+            Ok(_) => {
+                existing_by_key.insert(form_key.to_string(), model.clone());
+                created.push(model);
+            }
+            Err(e) if is_unique_violation(&e) => {
+                if let Ok(Some(found)) = forms::Entity::find()
+                    .filter(forms::Column::GroupId.eq(group.id.clone()))
+                    .filter(forms::Column::FormKey.eq(form_key))
+                    .one(db)
+                    .await
+                {
+                    existing_by_key.insert(form_key.to_string(), found.clone());
+                    existing.push(found);
+                } else {
+                    errors.push((
+                        form_key.to_string(),
+                        "创建表单失败：唯一约束冲突".to_string(),
+                    ));
+                }
+            }
+            Err(e) => errors.push((form_key.to_string(), create_db_failure(e))),
+        }
+    }
+
+    Ok(BatchCreateOutcome {
+        created,
+        existing,
+        errors,
+    })
+}
+
 pub fn diff_templates(old: &GroupTemplate, new: &GroupTemplate) -> Value {
     let old_map: HashMap<&str, &TemplateField> = old
         .fields

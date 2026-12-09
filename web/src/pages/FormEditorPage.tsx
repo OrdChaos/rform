@@ -7,7 +7,11 @@ import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../li
 import { copyToClipboard } from '../lib/format';
 import type { FieldItem, FormDetailResponse, FormSnippets, HookConfig, StatusDefinition } from '../lib/types';
 
-type EditableField = FieldItem & { uid: string };
+type EditableField = FieldItem & {
+  uid: string;
+  optionsText: string;
+  maxLengthText: string;
+};
 type EditableStatus = StatusDefinition & { uid: string };
 
 let editorUid = 0;
@@ -15,6 +19,19 @@ let editorUid = 0;
 function nextEditorUid(prefix: string): string {
   editorUid += 1;
   return `${prefix}-${editorUid}`;
+}
+
+function parseOptionsText(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function clampMaxLength(raw: string, fallback: number): number {
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n) || raw.trim() === '') return Math.max(1, Math.min(20000, fallback || 2000));
+  return Math.max(1, Math.min(20000, n));
 }
 
 const DEFAULT_FIELDS: FieldItem[] = [
@@ -38,6 +55,8 @@ function toEditableFields(fields: FieldItem[]): EditableField[] {
     ...field,
     public: Boolean(field.public),
     uid: nextEditorUid('field'),
+    optionsText: field.options.join(', '),
+    maxLengthText: String(field.max_length),
   }));
 }
 
@@ -160,6 +179,12 @@ function FormEditor({ id }: { id: string | undefined }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!publicResults && snippetTab === 'results') {
+      setSnippetTab('fetch');
+    }
+  }, [publicResults, snippetTab]);
+
   const retryLoad = () => {
     if (!id) return;
     setLoading(true);
@@ -168,7 +193,7 @@ function FormEditor({ id }: { id: string | undefined }) {
 
   const ready = isNew || (Boolean(id) && loadedId === id && !loadFailed);
 
-  const updateField = (index: number, patch: Partial<FieldItem>) => {
+  const updateField = (index: number, patch: Partial<EditableField>) => {
     setFields((prev) => prev.map((f, i) => (i === index ? { ...f, ...patch } : f)));
   };
 
@@ -196,6 +221,8 @@ function FormEditor({ id }: { id: string | undefined }) {
         admin_only: false,
         public: false,
         uid: nextEditorUid('field'),
+        optionsText: '',
+        maxLengthText: '500',
       },
     ]);
   };
@@ -226,8 +253,8 @@ function FormEditor({ id }: { id: string | undefined }) {
         label: field.label,
         type: field.type,
         required: field.required,
-        max_length: field.max_length,
-        options: field.options,
+        max_length: clampMaxLength(field.maxLengthText, field.max_length),
+        options: parseOptionsText(field.optionsText),
         admin_only: field.admin_only,
         public: field.admin_only ? false : field.public,
         ...(field.derived ? { derived: field.derived } : {}),
@@ -468,6 +495,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                       <td>
                         <input
                           className="input input-sm mono"
+                          aria-label={`第 ${index + 1} 行字段名`}
                           value={field.name}
                           placeholder="name"
                           onChange={(e) => updateField(index, { name: e.target.value })}
@@ -484,6 +512,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                       <td>
                         <input
                           className="input input-sm"
+                          aria-label={`字段 ${field.name || `#${index + 1}`} 显示标签`}
                           value={field.label}
                           placeholder="标签"
                           onChange={(e) => updateField(index, { label: e.target.value })}
@@ -492,6 +521,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                       <td>
                         <select
                           className="select select-sm"
+                          aria-label={`字段 ${field.name || `#${index + 1}`} 类型`}
                           value={field.type}
                           disabled={Boolean(field.derived)}
                           onChange={(e) =>
@@ -557,28 +587,47 @@ function FormEditor({ id }: { id: string | undefined }) {
                           max={20000}
                           className="input input-sm"
                           aria-label={`字段 ${field.name || '(未命名)'} 最大长度`}
-                          value={field.max_length}
-                          onChange={(e) =>
+                          value={field.maxLengthText}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            const n = Math.trunc(Number(raw));
                             updateField(index, {
-                              max_length: Math.max(1, Number(e.target.value) || 2000),
-                            })
-                          }
+                              maxLengthText: raw,
+                              ...(raw.trim() !== '' && Number.isFinite(n) && n >= 1 && n <= 20000
+                                ? { max_length: n }
+                                : {}),
+                            });
+                          }}
+                          onBlur={(e) => {
+                            const clamped = clampMaxLength(e.target.value, field.max_length);
+                            updateField(index, {
+                              max_length: clamped,
+                              maxLengthText: String(clamped),
+                            });
+                          }}
                         />
                       </td>
                       <td>
                         <input
                           className="input input-sm"
+                          aria-label={`字段 ${field.name || `#${index + 1}`} 下拉选项`}
                           disabled={field.type !== 'select'}
-                          value={field.options.join(', ')}
+                          value={field.optionsText}
                           placeholder={field.type === 'select' ? '选项A, 选项B' : '仅 select 需要'}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const raw = e.target.value;
                             updateField(index, {
-                              options: e.target.value
-                                .split(',')
-                                .map((s) => s.trim())
-                                .filter(Boolean),
-                            })
-                          }
+                              optionsText: raw,
+                              options: parseOptionsText(raw),
+                            });
+                          }}
+                          onBlur={(e) => {
+                            const parsed = parseOptionsText(e.target.value);
+                            updateField(index, {
+                              options: parsed,
+                              optionsText: parsed.join(', '),
+                            });
+                          }}
                         />
                       </td>
                       <td className="col-row-ops">
@@ -679,6 +728,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                       <td>
                         <input
                           className="input input-sm mono"
+                          aria-label={`第 ${index + 1} 行状态 key`}
                           value={status.key}
                           placeholder="published"
                           onChange={(e) =>
@@ -691,6 +741,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                       <td>
                         <input
                           className="input input-sm"
+                          aria-label={`状态 ${status.key || `#${index + 1}`} 显示名称`}
                           value={status.label}
                           placeholder="已公开"
                           onChange={(e) =>

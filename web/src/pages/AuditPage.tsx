@@ -13,7 +13,7 @@ interface AuditResponse {
 
 // Defense in depth: the server currently only emits these paths, but never
 // hand arbitrary server data to a router Link.
-const ADMIN_TARGET_RE = /^\/admin\/(forms|submissions)\/[A-Za-z0-9-]+$/;
+const ADMIN_TARGET_RE = /^\/admin\/(forms|form-groups|submissions)\/[A-Za-z0-9-]+$/;
 
 export function AuditPage() {
   const [searchParams, setSearchParams] = useSearchParams();

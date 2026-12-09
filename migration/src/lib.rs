@@ -17,6 +17,7 @@ mod m20261209_000011_group_inbox_indexes;
 mod m20261209_000012_form_counters;
 mod m20261209_000013_active_apply_job_unique;
 mod m20261209_000014_form_group_apply_index;
+mod m20261209_000015_audit_indexes;
 
 pub struct Migrator;
 
@@ -38,6 +39,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261209_000012_form_counters::Migration),
             Box::new(m20261209_000013_active_apply_job_unique::Migration),
             Box::new(m20261209_000014_form_group_apply_index::Migration),
+            Box::new(m20261209_000015_audit_indexes::Migration),
         ]
     }
 }

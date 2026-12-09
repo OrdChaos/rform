@@ -67,30 +67,41 @@ pub fn validate_expires_days(expires_days: Option<i64>) -> Result<Option<i64>, S
     }
 }
 
+use sea_orm::QuerySelect;
+
+#[derive(Debug)]
+pub enum CreateTokenError {
+    Validation(String),
+    Internal(String),
+}
+
 pub async fn create(
     db: &DatabaseConnection,
     admin_id: &str,
     name: &str,
     requested_scopes: &[String],
     expires_days: Option<i64>,
-) -> Result<(admin_api_tokens::Model, String), String> {
+) -> Result<(admin_api_tokens::Model, String), CreateTokenError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 || name.chars().any(|c| c.is_control()) {
-        return Err("Token 名称必填、不能超过 100 字符且不能包含控制字符".to_string());
+        return Err(CreateTokenError::Validation(
+            "Token 名称必填、不能超过 100 字符且不能包含控制字符".to_string(),
+        ));
     }
-    let validated_days = validate_expires_days(expires_days)?;
-    let scopes = validate_scopes(requested_scopes)?;
+    let validated_days =
+        validate_expires_days(expires_days).map_err(CreateTokenError::Validation)?;
+    let scopes = validate_scopes(requested_scopes).map_err(CreateTokenError::Validation)?;
 
     let active_count = admin_api_tokens::Entity::find()
         .filter(admin_api_tokens::Column::AdminId.eq(admin_id))
         .filter(admin_api_tokens::Column::RevokedAt.is_null())
         .count(db)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CreateTokenError::Internal(e.to_string()))?;
     if active_count >= MAX_ACTIVE_TOKENS_PER_ADMIN {
-        return Err(format!(
+        return Err(CreateTokenError::Validation(format!(
             "最多同时保留 {MAX_ACTIVE_TOKENS_PER_ADMIN} 个未吊销 Token，请先吊销不再使用的 Token"
-        ));
+        )));
     }
 
     let raw = format!("rform_pat_{}", random_hex(32));
@@ -110,7 +121,7 @@ pub async fn create(
     let created = admin_api_tokens::Entity::insert(model)
         .exec_with_returning(db)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CreateTokenError::Internal(e.to_string()))?;
     Ok((created, raw))
 }
 
@@ -121,6 +132,7 @@ pub async fn list(
     admin_api_tokens::Entity::find()
         .filter(admin_api_tokens::Column::AdminId.eq(admin_id))
         .order_by_desc(admin_api_tokens::Column::CreatedAt)
+        .limit(200)
         .all(db)
         .await
         .map_err(|e| e.to_string())
