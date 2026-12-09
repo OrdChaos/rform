@@ -5,12 +5,16 @@
 
 use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
 use axum::http::StatusCode;
+use std::collections::HashMap;
+
 use axum::response::Response;
 use axum_extra::extract::cookie::CookieJar;
 use chrono::Utc;
 use loco_rs::prelude::*;
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QueryTrait, Set, TransactionTrait,
+    sea_query::{Expr, ExprTrait},
+    ColumnTrait, Condition, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, Set, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,7 +24,10 @@ use crate::controllers::admin::{
     api_error, api_ok, audit, current_admin, json_response, pagination_json, pagination_meta,
     require_mutation_auth,
 };
-use crate::models::{form_group_template_versions, form_groups, forms, submissions};
+use crate::models::{
+    form_group_template_applies, form_group_template_versions, form_groups, forms, submissions,
+};
+use crate::services::form_group_apply;
 use crate::services::form_groups::{self as groups, GroupTemplate};
 use crate::services::settings::FormSettings;
 
@@ -46,6 +53,10 @@ pub fn routes() -> Routes {
         .patch(
             "/api/admin/form-groups/{id}/forms/{form_id}",
             api_group_form_update,
+        )
+        .get(
+            "/api/admin/form-groups/{id}/template/jobs/{job_id}",
+            api_group_template_job,
         )
         .get(
             "/api/admin/form-groups/{id}/submissions",
@@ -183,6 +194,66 @@ async fn submission_count(ctx: &AppContext, form_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(FromQueryResult)]
+struct GroupFormCountRow {
+    group_id: Option<String>,
+    count: i64,
+}
+
+#[derive(FromQueryResult)]
+struct FormSubmissionCountRow {
+    form_id: String,
+    count: i64,
+}
+
+async fn form_counts_by_group(
+    ctx: &AppContext,
+    group_ids: &[String],
+) -> Result<HashMap<String, u64>> {
+    let mut counts = HashMap::new();
+    if group_ids.is_empty() {
+        return Ok(counts);
+    }
+    let rows = forms::Entity::find()
+        .select_only()
+        .column(forms::Column::GroupId)
+        .column_as(Expr::col(forms::Column::Id).count(), "count")
+        .filter(forms::Column::GroupId.is_in(group_ids.to_vec()))
+        .group_by(forms::Column::GroupId)
+        .into_model::<GroupFormCountRow>()
+        .all(&ctx.db)
+        .await?;
+    for row in rows {
+        if let Some(group_id) = row.group_id {
+            counts.insert(group_id, std::cmp::max(row.count, 0) as u64);
+        }
+    }
+    Ok(counts)
+}
+
+async fn submission_counts_by_form(
+    ctx: &AppContext,
+    form_ids: &[String],
+) -> Result<HashMap<String, u64>> {
+    let mut counts = HashMap::new();
+    if form_ids.is_empty() {
+        return Ok(counts);
+    }
+    let rows = submissions::Entity::find()
+        .select_only()
+        .column(submissions::Column::FormId)
+        .column_as(Expr::col(submissions::Column::Id).count(), "count")
+        .filter(submissions::Column::FormId.is_in(form_ids.to_vec()))
+        .group_by(submissions::Column::FormId)
+        .into_model::<FormSubmissionCountRow>()
+        .all(&ctx.db)
+        .await?;
+    for row in rows {
+        counts.insert(row.form_id, std::cmp::max(row.count, 0) as u64);
+    }
+    Ok(counts)
+}
+
 async fn api_groups_index(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -201,11 +272,15 @@ async fn api_groups_index(
         .all(&ctx.db)
         .await?;
 
-    let mut groups = Vec::with_capacity(rows.len());
-    for group in rows {
-        let count = form_count(&ctx, &group.id).await;
-        groups.push(group_json(&group, count));
-    }
+    let group_ids: Vec<String> = rows.iter().map(|group| group.id.clone()).collect();
+    let form_counts = form_counts_by_group(&ctx, &group_ids).await?;
+    let groups: Vec<Value> = rows
+        .into_iter()
+        .map(|group| {
+            let count = form_counts.get(&group.id).copied().unwrap_or(0);
+            group_json(&group, count)
+        })
+        .collect();
 
     Ok(api_ok(json!({
         "groups": groups,
@@ -418,28 +493,78 @@ async fn api_group_template_update(
         })));
     }
 
-    match groups::apply_template(&ctx.db, &group, &body.template, &admin.id).await {
-        Ok(result) => {
+    let form_total = form_count(&ctx, &group.id).await;
+    if form_total <= form_group_apply::SYNC_APPLY_LIMIT {
+        return match groups::apply_template(&ctx.db, &group, &body.template, &admin.id).await {
+            Ok(result) => {
+                audit(
+                    &ctx,
+                    &admin.id,
+                    "update_template",
+                    "form_group",
+                    Some(&id),
+                    Some(&format!(
+                        "version={}, forms={}",
+                        result.get("version").and_then(Value::as_i64).unwrap_or(0),
+                        result
+                            .get("forms_updated")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    )),
+                )
+                .await;
+                Ok(api_ok(
+                    json!({ "ok": true, "mode": "sync", "result": result }),
+                ))
+            }
+            Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
+        };
+    }
+
+    match form_group_apply::create_job(&ctx.db, &group, &body.template, &admin.id).await {
+        Ok(job) => {
             audit(
                 &ctx,
                 &admin.id,
-                "update_template",
+                "enqueue_template_apply",
                 "form_group",
                 Some(&id),
                 Some(&format!(
-                    "version={}, forms={}",
-                    result.get("version").and_then(Value::as_i64).unwrap_or(0),
-                    result
-                        .get("forms_updated")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
+                    "job={}, version={}->{}, forms={}",
+                    job.id, job.from_version, job.target_version, job.forms_total
                 )),
             )
             .await;
-            Ok(api_ok(json!({ "ok": true, "result": result })))
+            Ok(json_response(
+                StatusCode::ACCEPTED,
+                json!({
+                    "ok": true,
+                    "mode": "async",
+                    "job": form_group_apply::job_json(&job),
+                }),
+            ))
         }
+        Err(err) if err.contains("进行中") => Ok(api_error(StatusCode::CONFLICT, err)),
         Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
     }
+}
+
+async fn api_group_template_job(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Path((group_id, job_id)): Path<(String, String)>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let Some(job) = form_group_template_applies::Entity::find_by_id(job_id)
+        .filter(form_group_template_applies::Column::GroupId.eq(group_id))
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "任务不存在"));
+    };
+    Ok(api_ok(json!({ "job": form_group_apply::job_json(&job) })))
 }
 
 async fn api_group_forms_index(
@@ -482,11 +607,15 @@ async fn api_group_forms_index(
         .all(&ctx.db)
         .await?;
 
-    let mut forms_json = Vec::with_capacity(rows.len());
-    for form in rows {
-        let count = submission_count(&ctx, &form.id).await;
-        forms_json.push(form_json(&form, count));
-    }
+    let form_ids: Vec<String> = rows.iter().map(|form| form.id.clone()).collect();
+    let submission_counts = submission_counts_by_form(&ctx, &form_ids).await?;
+    let forms_json: Vec<Value> = rows
+        .into_iter()
+        .map(|form| {
+            let count = submission_counts.get(&form.id).copied().unwrap_or(0);
+            form_json(&form, count)
+        })
+        .collect();
 
     Ok(api_ok(json!({
         "forms": forms_json,

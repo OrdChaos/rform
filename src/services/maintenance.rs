@@ -10,7 +10,9 @@ use std::time::Duration;
 use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, QueryTrait};
 
-use crate::models::{audit_logs, email_outbox, hook_jobs, sessions, submissions};
+use crate::models::{
+    audit_logs, email_outbox, form_group_template_applies, hook_jobs, sessions, submissions,
+};
 
 const TICK: Duration = Duration::from_secs(600);
 const FIRST_RUN_DELAY: Duration = Duration::from_secs(45);
@@ -104,5 +106,24 @@ pub async fn run_cleanup(db: &DatabaseConnection) {
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "could not purge expired submissions"),
         }
+    }
+
+    // Completed/failed template-apply jobs are diagnostic records; keep 30 days.
+    let job_cutoff = now - ChronoDuration::days(30);
+    match form_group_template_applies::Entity::delete_many()
+        .filter(
+            form_group_template_applies::Column::Status
+                .is_in(["completed", "failed"])
+                .to_owned(),
+        )
+        .filter(form_group_template_applies::Column::UpdatedAt.lt(job_cutoff))
+        .exec(db)
+        .await
+    {
+        Ok(res) if res.rows_affected > 0 => {
+            tracing::info!(rows = res.rows_affected, "purged old template apply jobs");
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "could not purge old template apply jobs"),
     }
 }

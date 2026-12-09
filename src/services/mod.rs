@@ -3,6 +3,7 @@ pub mod auth;
 pub mod cap;
 pub mod challenge;
 pub mod email;
+pub mod form_group_apply;
 pub mod form_groups;
 pub mod hooks;
 pub mod html;

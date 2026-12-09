@@ -394,9 +394,31 @@ export interface TemplateApplyResult {
   template: GroupTemplate;
 }
 
+export interface TemplateApplyJob {
+  id: string;
+  group_id: string;
+  from_version: number;
+  target_version: number;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  forms_total: number;
+  forms_done: number;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface TemplateApplyResponse {
   ok: true;
-  result: TemplateApplyResult;
+  mode: 'sync' | 'async';
+  result?: TemplateApplyResult;
+  job?: TemplateApplyJob;
+}
+
+export interface TemplateApplyJobResponse {
+  ok: true;
+  job: TemplateApplyJob;
 }
 
 export interface CreateGroupFormResponse {

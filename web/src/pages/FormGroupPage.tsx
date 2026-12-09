@@ -30,6 +30,8 @@ import type {
   GroupSubmission,
   GroupSubmissionListResponse,
   GroupTemplate,
+  TemplateApplyJob,
+  TemplateApplyJobResponse,
   TemplateApplyResponse,
   TemplateDiff,
   TemplateDryRunResponse,
@@ -172,6 +174,8 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [templateBusy, setTemplateBusy] = useState<'preview' | 'apply' | ''>('');
   const [templateDiff, setTemplateDiff] = useState<TemplateDiff | null>(null);
   const [diffMeta, setDiffMeta] = useState<DiffMeta | null>(null);
+  const [applyJob, setApplyJob] = useState<TemplateApplyJob | null>(null);
+  const handledJobRef = useRef<string | null>(null);
 
   const [formsData, setFormsData] = useState<GroupFormListResponse | null>(null);
   const [formsLoading, setFormsLoading] = useState(false);
@@ -302,6 +306,24 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     }
   };
 
+  const pollApplyJob = useCallback(
+    async (jobId: string) => {
+      for (let attempt = 0; attempt < 240; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        try {
+          const res = await apiFetch<TemplateApplyJobResponse>(
+            `/api/admin/form-groups/${encodeURIComponent(id ?? '')}/template/jobs/${encodeURIComponent(jobId)}`
+          );
+          setApplyJob(res.job);
+          if (res.job.status === 'completed' || res.job.status === 'failed') return;
+        } catch {
+          // Transient polling errors are retried; the job keeps running server-side.
+        }
+      }
+    },
+    [id]
+  );
+
   const handleApplyTemplate = async () => {
     if (!id || templateBusy) return;
     let template: GroupTemplate;
@@ -328,7 +350,19 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         `/api/admin/form-groups/${encodeURIComponent(id)}/template`,
         { method: 'PUT', body: { template } }
       );
+      if (res.mode === 'async' && res.job) {
+        setTemplateDiff(null);
+        setDiffMeta(null);
+        setApplyJob(res.job);
+        notify('已提交后台应用任务，正在更新表单…', 'info');
+        void pollApplyJob(res.job.id);
+        return;
+      }
       const result = res.result;
+      if (!result) {
+        setTemplateError('服务端未返回应用结果');
+        return;
+      }
       setTemplateText(templateToJson(result.template));
       setTemplateDiff(result.diff);
       setDiffMeta({
@@ -443,6 +477,28 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     const totalPages = Math.max(1, Math.trunc(formsData.pagination.total_pages) || 1);
     if (formsPage > totalPages) setFormsPage(totalPages);
   }, [formsData, formsPage]);
+  useEffect(() => {
+    if (!applyJob) return;
+    const key = `${applyJob.id}:${applyJob.status}`;
+    if (handledJobRef.current === key) return;
+    if (applyJob.status === 'completed') {
+      handledJobRef.current = key;
+      setDiffMeta({
+        applied: true,
+        formsUpdated: applyJob.forms_done,
+        version: applyJob.target_version,
+      });
+      setGroup((prev) =>
+        prev ? { ...prev, template_version: applyJob.target_version } : prev
+      );
+      notify(`模板应用完成：v${applyJob.target_version}，更新 ${applyJob.forms_done} 个表单`);
+      void loadGroup({ silent: true });
+      void loadForms(true);
+    } else if (applyJob.status === 'failed') {
+      handledJobRef.current = key;
+      setTemplateError(applyJob.error || '模板应用任务失败');
+    }
+  }, [applyJob, loadGroup, loadForms, notify]);
 
   const handleFormsSearch = (e: FormEvent) => {
     e.preventDefault();
@@ -879,6 +935,17 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
             </div>
 
             {templateError && <div className="alert alert-danger">{templateError}</div>}
+
+            {applyJob && (
+              <div className="alert alert-warn">
+                后台应用任务（v{applyJob.from_version} → v{applyJob.target_version}）：{' '}
+                {applyJob.status === 'completed'
+                  ? `完成，共更新 ${applyJob.forms_done} 个表单`
+                  : applyJob.status === 'failed'
+                    ? `失败：${applyJob.error ?? '未知错误'}`
+                    : `${applyJob.forms_done} / ${applyJob.forms_total} 个表单`}
+              </div>
+            )}
 
             {templateDiff && diffMeta && (
               <TemplateDiffPanel diff={templateDiff} meta={diffMeta} />

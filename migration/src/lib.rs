@@ -11,6 +11,7 @@ mod m20261208_000005_submission_hooks;
 mod m20261208_000006_admin_api_tokens;
 mod m20261209_000007_retention;
 mod m20261209_000008_form_groups;
+mod m20261209_000009_form_group_apply_jobs;
 
 pub struct Migrator;
 
@@ -26,6 +27,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261208_000006_admin_api_tokens::Migration),
             Box::new(m20261209_000007_retention::Migration),
             Box::new(m20261209_000008_form_groups::Migration),
+            Box::new(m20261209_000009_form_group_apply_jobs::Migration),
         ]
     }
 }

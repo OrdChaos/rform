@@ -274,3 +274,32 @@ pub mod form_group_template_versions {
 
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+pub mod form_group_template_applies {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "form_group_template_applies")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub group_id: String,
+        pub from_version: i32,
+        pub target_version: i32,
+        pub template: Json,
+        pub status: String,
+        pub forms_total: i64,
+        pub forms_done: i64,
+        pub error: Option<String>,
+        pub created_by: String,
+        pub created_at: DateTimeUtc,
+        pub updated_at: DateTimeUtc,
+        pub started_at: Option<DateTimeUtc>,
+        pub finished_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

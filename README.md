@@ -213,7 +213,8 @@ POST /api/admin/form-groups/{id}/forms/batch   { forms: [{ id, name? }] } // max
 GET  /api/admin/form-groups/{id}/submissions   ?status=&hook_status=&q=&page=
 ```
 
-- `PUT .../template` with `dry_run: true` returns the diff/count without writing; without it, the template version is bumped and `follow` fields/settings are applied to every form in the group (transactionally).
+- `PUT .../template` with `dry_run: true` returns the diff/count without writing. Without it, the template version is bumped and `follow` fields/settings are applied to every form in the group. Groups with up to 100 forms are applied synchronously (`mode: "sync"`); larger groups enqueue a background job (`mode: "async"`, HTTP 202) and return `job` with `forms_total/forms_done`; poll `GET /api/admin/form-groups/{id}/template/jobs/{job_id}`. Jobs are retryable and completed/failed records are purged after 30 days.
+- Group/form lists use aggregate count queries (no per-row count N+1) and paginated admin endpoints.
 - `POST .../forms` is idempotent on `(group_id, form_key)`; repeat calls return the existing form with `created: false`.
 - Public lookup: `GET /api/form-groups/{group_slug}/forms/{form_key}` returns the form's slug/meta.
 
