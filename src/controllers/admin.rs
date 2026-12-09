@@ -1173,46 +1173,62 @@ async fn api_forms_index(
 
     let total_count = form_query.clone().count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let form_list = form_query
-        .clone()
-        .order_by_desc(forms::Column::CreatedAt)
-        .offset(offset)
-        .limit(PAGE_SIZE)
-        .all(&ctx.db)
-        .await?;
+    let form_list = if total_count == 0 {
+        Vec::new()
+    } else {
+        form_query
+            .clone()
+            .order_by_desc(forms::Column::CreatedAt)
+            .order_by_desc(forms::Column::Id)
+            .offset(offset)
+            .limit(PAGE_SIZE)
+            .all(&ctx.db)
+            .await?
+    };
 
-    let summary_row = form_query
-        .clone()
-        .select_only()
-        .column_as(
-            Expr::col(forms::Column::SubmissionCount)
-                .sum()
-                .cast_as("bigint"),
-            "total_submissions",
+    let (summary_row, total_review) = if total_count == 0 {
+        (
+            FormSummaryTotals {
+                total_submissions: Some(0),
+                total_unread: Some(0),
+            },
+            0u64,
         )
-        .column_as(
-            Expr::col(forms::Column::PendingCount)
-                .sum()
-                .cast_as("bigint"),
-            "total_unread",
-        )
-        .into_model::<FormSummaryTotals>()
-        .one(&ctx.db)
-        .await?
-        .unwrap_or(FormSummaryTotals {
-            total_submissions: None,
-            total_unread: None,
-        });
+    } else {
+        let summary_row = form_query
+            .clone()
+            .select_only()
+            .column_as(
+                Expr::col(forms::Column::SubmissionCount)
+                    .sum()
+                    .cast_as("bigint"),
+                "total_submissions",
+            )
+            .column_as(
+                Expr::col(forms::Column::PendingCount)
+                    .sum()
+                    .cast_as("bigint"),
+                "total_unread",
+            )
+            .into_model::<FormSummaryTotals>()
+            .one(&ctx.db)
+            .await?
+            .unwrap_or(FormSummaryTotals {
+                total_submissions: None,
+                total_unread: None,
+            });
 
-    let form_ids_query = form_query
-        .select_only()
-        .column(forms::Column::Id)
-        .into_query();
-    let total_review = submissions::Entity::find()
-        .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
-        .filter(submissions::Column::FormId.in_subquery(form_ids_query))
-        .count(&ctx.db)
-        .await?;
+        let form_ids_query = form_query
+            .select_only()
+            .column(forms::Column::Id)
+            .into_query();
+        let total_review = submissions::Entity::find()
+            .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
+            .filter(submissions::Column::FormId.in_subquery(form_ids_query))
+            .count(&ctx.db)
+            .await?;
+        (summary_row, total_review)
+    };
 
     let page_form_ids: Vec<String> = form_list.iter().map(|form| form.id.clone()).collect();
     let review_map: HashMap<String, i64> = if page_form_ids.is_empty() {

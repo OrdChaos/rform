@@ -8,7 +8,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -230,6 +230,7 @@ pub async fn manual_decision(
         return Err("无效的人工审核决定".to_string());
     }
     let now = Utc::now();
+    let tx = db.begin().await.map_err(|e| e.to_string())?;
     // Atomically mark all pending jobs skipped so any in-flight worker sees
     // `rows_affected == 0` when trying to update a `pending` row.
     hook_jobs::Entity::update_many()
@@ -237,7 +238,7 @@ pub async fn manual_decision(
         .col_expr(hook_jobs::Column::UpdatedAt, Expr::value(now))
         .filter(hook_jobs::Column::SubmissionId.eq(&submission.id))
         .filter(hook_jobs::Column::Status.eq("pending"))
-        .exec(db)
+        .exec(&tx)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -250,24 +251,42 @@ pub async fn manual_decision(
         ""
     };
 
-    let old_status = submission.status.clone();
+    let Some(current) = submissions::Entity::find_by_id(submission.id.clone())
+        .one(&tx)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("提交记录不存在".to_string());
+    };
+    let prev_hook_status = current.hook_status.clone();
+    let old_status = current.status.clone();
     let mut new_status = old_status.clone();
-    let mut active: submissions::ActiveModel = submission.clone().into();
-    active.hook_status = Set(decision.to_string());
+    let mut update = submissions::Entity::update_many()
+        .col_expr(
+            submissions::Column::HookStatus,
+            Expr::value(decision.to_string()),
+        )
+        .filter(submissions::Column::Id.eq(current.id.clone()))
+        .filter(submissions::Column::HookStatus.eq(prev_hook_status.clone()))
+        .filter(submissions::Column::Status.eq(old_status.clone()));
     if !mapped.is_empty() && crate::services::statuses::allowed(&settings, mapped) {
         new_status = mapped.to_string();
-        active.status = Set(mapped.to_string());
+        update = update.col_expr(submissions::Column::Status, Expr::value(mapped.to_string()));
         if new_status != old_status {
-            active.status_updated_at = Set(Some(now));
+            update = update.col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)));
         }
     }
-    active.updated_at = Set(now);
-    active.update(db).await.map_err(|e| e.to_string())?;
+    update = update.col_expr(submissions::Column::UpdatedAt, Expr::value(now));
+    let res = update.exec(&tx).await.map_err(|e| e.to_string())?;
+    if res.rows_affected == 0 {
+        return Err("提交状态已被并发修改，请刷新后重试".to_string());
+    }
     if new_status != old_status {
         let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
-        form_counters::adjust_pending(db, &submission.form_id, delta).await;
+        form_counters::adjust_pending(&tx, &submission.form_id, delta).await;
     }
-    if decision == "approved" {
+    tx.commit().await.map_err(|e| e.to_string())?;
+    if decision == "approved" && prev_hook_status != "approved" {
         notify_approved(db, form, submission, default_app_url).await?;
     }
     Ok(())
@@ -586,8 +605,9 @@ async fn aggregate_submission(
         return Ok(());
     };
 
+    let tx = db.begin().await.map_err(|e| e.to_string())?;
     let Some(submission) = submissions::Entity::find_by_id(submission_id.to_string())
-        .one(db)
+        .one(&tx)
         .await
         .map_err(|e| e.to_string())?
     else {
@@ -595,7 +615,7 @@ async fn aggregate_submission(
     };
     let prev_status = submission.hook_status.clone();
     let form = forms::Entity::find_by_id(submission.form_id.clone())
-        .one(db)
+        .one(&tx)
         .await
         .map_err(|e| e.to_string())?;
     let mut applied = false;
@@ -608,7 +628,8 @@ async fn aggregate_submission(
                 Expr::value(status.to_string()),
             )
             .filter(submissions::Column::Id.eq(submission.id.clone()))
-            .filter(submissions::Column::HookStatus.eq(prev_status.clone()));
+            .filter(submissions::Column::HookStatus.eq(prev_status.clone()))
+            .filter(submissions::Column::Status.eq(old_status.clone()));
         if let Some(form) = form.as_ref() {
             let settings = FormSettings::from_value(&form.settings);
             let mapped = if status == "approved" {
@@ -629,13 +650,14 @@ async fn aggregate_submission(
             update = update.col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)));
         }
         update = update.col_expr(submissions::Column::UpdatedAt, Expr::value(now));
-        let result = update.exec(db).await.map_err(|e| e.to_string())?;
+        let result = update.exec(&tx).await.map_err(|e| e.to_string())?;
         applied = result.rows_affected == 1;
         if applied && new_status != old_status {
             let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
-            form_counters::adjust_pending(db, &submission.form_id, delta).await;
+            form_counters::adjust_pending(&tx, &submission.form_id, delta).await;
         }
     }
+    tx.commit().await.map_err(|e| e.to_string())?;
     if applied && status == "approved" && prev_status != "approved" {
         if let Some(form) = form.as_ref() {
             if let Err(e) = notify_approved(db, form, &submission, default_app_url).await {

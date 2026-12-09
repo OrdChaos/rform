@@ -27,42 +27,44 @@ export function FormsPage() {
   const [query, setQuery] = useState('');
   const [input, setInput] = useState('');
   const reqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(
-    async (targetPage: number, search: string, background = false, signal?: AbortSignal) => {
-      const reqId = ++reqRef.current;
-      if (background) setRefreshing(true);
-      else setLoading(true);
-      setError('');
-      try {
-        const params = new URLSearchParams({ page: String(targetPage) });
-        if (search) params.set('q', search);
-        const res = await apiFetch<FormsIndexResponse>(
-          `/api/admin/forms?${params.toString()}`,
-          { signal }
-        );
-        if (signal?.aborted || reqId !== reqRef.current) return;
-        setForms(res.forms);
-        setPagination(res.pagination);
-        setSummary(res.summary);
-        setPage(res.pagination.page);
-      } catch (err) {
-        if (signal?.aborted || reqId !== reqRef.current) return;
-        setError(err instanceof Error ? err.message : '加载表单列表失败');
-      } finally {
-        if (reqId === reqRef.current && !signal?.aborted) {
-          setLoading(false);
-          setRefreshing(false);
-        }
+  const load = useCallback(async (targetPage: number, search: string, background = false) => {
+    const reqId = ++reqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    if (background) setRefreshing(true);
+    else setLoading(true);
+    setError('');
+    try {
+      const params = new URLSearchParams({ page: String(targetPage) });
+      if (search) params.set('q', search);
+      const res = await apiFetch<FormsIndexResponse>(
+        `/api/admin/forms?${params.toString()}`,
+        { signal: controller.signal }
+      );
+      if (controller.signal.aborted || reqId !== reqRef.current) return;
+      setForms(res.forms);
+      setPagination(res.pagination);
+      setSummary(res.summary);
+      setPage(res.pagination.page);
+    } catch (err) {
+      if (controller.signal.aborted || reqId !== reqRef.current) return;
+      setError(err instanceof Error ? err.message : '加载表单列表失败');
+    } finally {
+      if (reqId === reqRef.current && !controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
       }
-    },
-    []
-  );
+    }
+  }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(1, '', false, controller.signal);
-    return () => controller.abort();
+    void load(1, '', false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load]);
 
   const handleSearch = (e: FormEvent) => {
@@ -71,6 +73,13 @@ export function FormsPage() {
     setQuery(next);
     setPage(1);
     void load(1, next, true);
+  };
+
+  const handleClearSearch = () => {
+    setInput('');
+    setQuery('');
+    setPage(1);
+    void load(1, '', true);
   };
 
   const handlePage = (nextPage: number) => {
@@ -124,7 +133,7 @@ export function FormsPage() {
       {error && <div className="alert alert-danger">{error}</div>}
 
       <div className="card">
-        {!loading && summary.total_forms > 0 && (
+        {!loading && (summary.total_forms > 0 || query !== '') && (
           <div className="toolbar">
             <div className="toolbar-row">
               <form className="input-action-row" onSubmit={handleSearch}>
@@ -140,6 +149,15 @@ export function FormsPage() {
                   <Search size={13} />
                   <span>筛选</span>
                 </button>
+                {query !== '' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={handleClearSearch}
+                  >
+                    清空
+                  </button>
+                )}
               </form>
               <span className="text-muted">
                 共 {pagination.total_count} 个表单
@@ -167,6 +185,9 @@ export function FormsPage() {
           <div className="empty-state">
             <p className="empty-title">没有匹配的表单</p>
             <p className="empty-desc">调整筛选关键字，或清空筛选查看全部表单。</p>
+            <button type="button" className="btn" onClick={handleClearSearch}>
+              清空筛选
+            </button>
           </div>
         ) : (
           <>

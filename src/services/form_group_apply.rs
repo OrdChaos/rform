@@ -164,24 +164,49 @@ pub async fn create_job(
     Ok(job)
 }
 
-pub fn spawn_worker(db: DatabaseConnection) {
-    tokio::spawn(async move {
-        // Recover jobs that were abandoned by a crashed process. A short lease
-        // avoids stealing a job that another instance is still running.
-        let stale_before = Utc::now() - ChronoDuration::minutes(10);
-        if let Err(e) = form_group_template_applies::Entity::update_many()
-            .col_expr(
-                form_group_template_applies::Column::Status,
-                Expr::value("pending"),
-            )
-            .filter(form_group_template_applies::Column::Status.eq("running"))
-            .filter(form_group_template_applies::Column::UpdatedAt.lt(stale_before))
-            .exec(&db)
-            .await
-        {
+async fn recover_stale_running_jobs(db: &DatabaseConnection) {
+    // Recover jobs that were abandoned by a crashed process. A short lease
+    // avoids stealing a job that another instance is still running.
+    let stale_before = Utc::now() - ChronoDuration::minutes(10);
+    match form_group_template_applies::Entity::update_many()
+        .col_expr(
+            form_group_template_applies::Column::Status,
+            Expr::value("pending"),
+        )
+        .col_expr(
+            form_group_template_applies::Column::UpdatedAt,
+            Expr::value(Utc::now()),
+        )
+        .filter(form_group_template_applies::Column::Status.eq("running"))
+        .filter(form_group_template_applies::Column::UpdatedAt.lt(stale_before))
+        .exec(db)
+        .await
+    {
+        Ok(res) if res.rows_affected > 0 => {
+            tracing::warn!(
+                rows = res.rows_affected,
+                "recovered stale running template apply jobs"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
             tracing::warn!(error = %e, "could not reset interrupted template apply jobs");
         }
+    }
+}
+
+pub fn spawn_worker(db: DatabaseConnection) {
+    tokio::spawn(async move {
+        recover_stale_running_jobs(&db).await;
+        let mut ticks: u64 = 0;
         loop {
+            ticks = ticks.wrapping_add(1);
+            // Re-check stale running leases every ~60s (20 * 3s) so a process
+            // that restarts within seconds of crashing still recovers its job
+            // once the 10-minute lease expires.
+            if ticks.is_multiple_of(20) {
+                recover_stale_running_jobs(&db).await;
+            }
             if let Err(e) = process_next(&db).await {
                 tracing::warn!(error = %e, "template apply worker failed");
             }
@@ -344,30 +369,44 @@ async fn mark_failed(
     Ok(())
 }
 
+fn retry_db_failure(error: impl std::fmt::Display) -> String {
+    tracing::warn!(error = %error, "retry template apply job database operation failed");
+    "重试任务失败，请稍后重试".to_string()
+}
+
+fn worker_db_failure(error: impl std::fmt::Display) -> JobError {
+    tracing::warn!(error = %error, "template apply worker database operation failed");
+    JobError::Retryable("数据库操作失败，任务将自动重试".to_string())
+}
+
 /// Manual retry for a failed job. Resets the backoff and attempts counter.
 pub async fn retry_job(
     db: &DatabaseConnection,
     job_id: &str,
 ) -> Result<form_group_template_applies::Model, String> {
-    let tx = db.begin().await.map_err(|e| e.to_string())?;
+    let tx = db.begin().await.map_err(retry_db_failure)?;
     let Some(job) = form_group_template_applies::Entity::find_by_id(job_id.to_string())
         .one(&tx)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(retry_db_failure)?
     else {
         return Err("任务不存在".to_string());
     };
     if job.status != "failed" {
         return Err("只有失败的任务可以重试".to_string());
     }
-    if active_job(&tx, &job.group_id).await?.is_some() {
+    if active_job(&tx, &job.group_id)
+        .await
+        .map_err(retry_db_failure)?
+        .is_some()
+    {
         return Err("该表单组已有进行中的模板应用任务".to_string());
     }
     let Some(group) = form_groups::Entity::find_by_id(job.group_id.clone())
         .filter(form_groups::Column::DeletedAt.is_null())
         .one(&tx)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(retry_db_failure)?
     else {
         return Err("表单组不存在".to_string());
     };
@@ -382,7 +421,9 @@ pub async fn retry_job(
     }
 
     if group.template_version == job.target_version
-        && !target_template_matches(&tx, &group.id, job.target_version, &job.template).await?
+        && !target_template_matches(&tx, &group.id, job.target_version, &job.template)
+            .await
+            .map_err(retry_db_failure)?
     {
         return Err(
             "目标版本已由另一个模板发布，无法重试该历史任务；请重新应用当前模板".to_string(),
@@ -431,17 +472,14 @@ pub async fn retry_job(
         Err(e) if is_unique_violation(&e) => {
             return Err("该表单组已有进行中的模板应用任务".to_string());
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "retry template apply job failed");
-            return Err("重试任务失败，请稍后重试".to_string());
-        }
+        Err(e) => return Err(retry_db_failure(e)),
     }
     let refreshed = form_group_template_applies::Entity::find_by_id(job_id.to_string())
         .one(&tx)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(retry_db_failure)?
         .ok_or_else(|| "任务不存在".to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(retry_db_failure)?;
     Ok(refreshed)
 }
 
@@ -473,7 +511,7 @@ async fn load_previous_template(
         .filter(form_group_template_versions::Column::Version.eq(from_version))
         .one(db)
         .await
-        .map_err(|e| JobError::Retryable(e.to_string()))?
+        .map_err(worker_db_failure)?
     {
         return Ok(GroupTemplate::from_value(&record.template).ok());
     }
@@ -481,6 +519,20 @@ async fn load_previous_template(
         return Ok(GroupTemplate::from_value(&group.template).ok());
     }
     Ok(None)
+}
+
+async fn touch_job_lease(db: &DatabaseConnection, job_id: &str) -> Result<(), JobError> {
+    form_group_template_applies::Entity::update_many()
+        .col_expr(
+            form_group_template_applies::Column::UpdatedAt,
+            Expr::value(Utc::now()),
+        )
+        .filter(form_group_template_applies::Column::Id.eq(job_id.to_string()))
+        .filter(form_group_template_applies::Column::Status.eq("running"))
+        .exec(db)
+        .await
+        .map_err(worker_db_failure)?;
+    Ok(())
 }
 
 async fn run_job(
@@ -491,7 +543,7 @@ async fn run_job(
         .filter(form_groups::Column::DeletedAt.is_null())
         .one(db)
         .await
-        .map_err(|e| JobError::Retryable(e.to_string()))?
+        .map_err(worker_db_failure)?
         .ok_or_else(|| JobError::Permanent("表单组不存在".to_string()))?;
 
     let mut template = GroupTemplate::from_value(&job.template).map_err(JobError::Permanent)?;
@@ -518,7 +570,7 @@ async fn run_job(
                     "目标版本已由另一个模板发布，中止本次任务".to_string(),
                 ))
             }
-            Err(e) => return Err(JobError::Retryable(e)),
+            Err(e) => return Err(worker_db_failure(e)),
         }
     }
 
@@ -537,10 +589,7 @@ async fn run_job(
             if let Some(after) = &last_id {
                 q = q.filter(forms::Column::Id.gt(after.clone()));
             }
-            let batch = q
-                .all(db)
-                .await
-                .map_err(|e| JobError::Retryable(e.to_string()))?;
+            let batch = q.all(db).await.map_err(worker_db_failure)?;
             if batch.is_empty() {
                 break;
             }
@@ -558,6 +607,7 @@ async fn run_job(
                     )));
                 }
             }
+            touch_job_lease(db, &job.id).await?;
             if (batch.len() as u64) < VALIDATION_BATCH {
                 break;
             }
@@ -585,19 +635,13 @@ async fn run_job(
         if let Some(after) = &last_id {
             q = q.filter(forms::Column::Id.gt(after.clone()));
         }
-        let chunk = q
-            .all(db)
-            .await
-            .map_err(|e| JobError::Retryable(e.to_string()))?;
+        let chunk = q.all(db).await.map_err(worker_db_failure)?;
         if chunk.is_empty() {
             break;
         }
         last_id = chunk.last().map(|f| f.id.clone());
 
-        let tx = db
-            .begin()
-            .await
-            .map_err(|e| JobError::Retryable(e.to_string()))?;
+        let tx = db.begin().await.map_err(worker_db_failure)?;
         let mut unchanged_ids = Vec::new();
         for form in &chunk {
             if form.template_version == Some(job.target_version) {
@@ -616,10 +660,7 @@ async fn run_job(
                 active.settings = Set(settings_value.clone());
                 active.template_version = Set(Some(job.target_version));
                 active.updated_at = Set(Utc::now());
-                active
-                    .update(&tx)
-                    .await
-                    .map_err(|e| JobError::Retryable(e.to_string()))?;
+                active.update(&tx).await.map_err(worker_db_failure)?;
             }
             done += 1;
         }
@@ -632,14 +673,12 @@ async fn run_job(
                 .filter(forms::Column::Id.is_in(unchanged_ids))
                 .exec(&tx)
                 .await
-                .map_err(|e| JobError::Retryable(e.to_string()))?;
+                .map_err(worker_db_failure)?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| JobError::Retryable(e.to_string()))?;
+        tx.commit().await.map_err(worker_db_failure)?;
         update_progress(db, &job.id, done, job.forms_total)
             .await
-            .map_err(JobError::Retryable)?;
+            .map_err(worker_db_failure)?;
 
         if (chunk.len() as u64) < PROGRESS_BATCH {
             break;
@@ -654,7 +693,7 @@ async fn run_job(
         )
         .count(db)
         .await
-        .map_err(|e| JobError::Retryable(e.to_string()))?;
+        .map_err(worker_db_failure)?;
     if remaining > 0 {
         return Err(JobError::Retryable(format!(
             "仍有 {remaining} 个表单未应用目标版本，任务将重试"
@@ -672,10 +711,7 @@ async fn publish_version(
     version: i32,
     admin_id: &str,
 ) -> Result<(), JobError> {
-    let tx = db
-        .begin()
-        .await
-        .map_err(|e| JobError::Retryable(e.to_string()))?;
+    let tx = db.begin().await.map_err(worker_db_failure)?;
     let now = Utc::now();
     let template_json = template.to_value();
     let updated = form_groups::Entity::update_many()
@@ -690,7 +726,7 @@ async fn publish_version(
         .filter(form_groups::Column::DeletedAt.is_null())
         .exec(&tx)
         .await
-        .map_err(|e| JobError::Retryable(e.to_string()))?;
+        .map_err(worker_db_failure)?;
     if updated.rows_affected == 0 {
         return Err(JobError::Permanent(
             "表单组模板版本已发生变化，中止本次任务".to_string(),
@@ -706,10 +742,8 @@ async fn publish_version(
     })
     .exec(&tx)
     .await
-    .map_err(|e| JobError::Retryable(e.to_string()))?;
-    tx.commit()
-        .await
-        .map_err(|e| JobError::Retryable(e.to_string()))
+    .map_err(worker_db_failure)?;
+    tx.commit().await.map_err(worker_db_failure)
 }
 
 async fn update_progress(

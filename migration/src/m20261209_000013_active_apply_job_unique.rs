@@ -13,25 +13,33 @@ impl MigrationTrait for Migration {
         // Older releases did check-then-insert without a unique constraint, so a
         // concurrent double-click could leave several active jobs for one group.
         // Keep the newest active job (created_at, id) and fail the rest before
-        // creating the partial unique index.
+        // creating the partial unique index. Use an RFC3339 UTC timestamp on
+        // SQLite so text comparisons against SeaORM's DateTimeUtc stay accurate.
+        let now_expr = match manager.get_database_backend() {
+            sea_orm_migration::sea_orm::DatabaseBackend::Sqlite => {
+                "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+            }
+            _ => "CURRENT_TIMESTAMP",
+        };
+        let dedup_sql = format!(
+            "UPDATE form_group_template_applies \
+             SET status = 'failed', \
+                 error = 'superseded by migration 000013 (duplicate active job)', \
+                 finished_at = {now_expr}, \
+                 updated_at = {now_expr} \
+             WHERE status IN ('pending', 'running') \
+               AND EXISTS ( \
+                   SELECT 1 FROM form_group_template_applies AS newer \
+                   WHERE newer.group_id = form_group_template_applies.group_id \
+                     AND newer.status IN ('pending', 'running') \
+                     AND (newer.created_at > form_group_template_applies.created_at \
+                          OR (newer.created_at = form_group_template_applies.created_at \
+                              AND newer.id > form_group_template_applies.id)) \
+               )"
+        );
         manager
             .get_connection()
-            .execute_unprepared(
-                "UPDATE form_group_template_applies \
-                 SET status = 'failed', \
-                     error = 'superseded by migration 000013 (duplicate active job)', \
-                     finished_at = CURRENT_TIMESTAMP, \
-                     updated_at = CURRENT_TIMESTAMP \
-                 WHERE status IN ('pending', 'running') \
-                   AND EXISTS ( \
-                       SELECT 1 FROM form_group_template_applies AS newer \
-                       WHERE newer.group_id = form_group_template_applies.group_id \
-                         AND newer.status IN ('pending', 'running') \
-                         AND (newer.created_at > form_group_template_applies.created_at \
-                              OR (newer.created_at = form_group_template_applies.created_at \
-                                  AND newer.id > form_group_template_applies.id)) \
-                   )",
-            )
+            .execute_unprepared(&dedup_sql)
             .await?;
 
         // Enforce at most one active (pending/running) template apply job per group

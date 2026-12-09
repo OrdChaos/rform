@@ -237,7 +237,7 @@ sudo cp deploy/nginx/rform-tls.conf /etc/nginx/sites-available/rform.conf   # �
 2. 登录限流路径更新为 `location = /api/admin/login`（仅限流登录接口，不再影响静态 `/admin/login` 页面）；`/assets/` 与 `/favicon.svg` 绕过请求限流并可直接挂 CDN 长缓存。
 3. `/_health` 改为精确匹配并同时允许 `127.0.0.1` 与 `::1`。
 4. **`X-Forwarded-Proto` 不再依赖 `map $http_x_forwarded_proto`**，改为 `proxy_set_header X-Forwarded-Proto $scheme;`。应用仅在 `TRUST_PROXY=true` 时读取转发头。
-5. 新增 admin 限流 zone（`rform_admin`，`120r/m`、burst 40）；仅 `/api/admin/form-groups` 与 `/api/admin/form-groups/` 放宽到 `client_max_body_size 128k`，其余 `/api/admin/` 保持 64k。新增 `location ^~ /api/form-groups/` 独立公开查询限流（`rform_group_lookup`，120r/m）；`/assets/` 增加连接数限制。
+5. 新增 admin 限流 zone（`rform_admin`，`120r/m`、burst 40）；仅 `/api/admin/form-groups` 与 `/api/admin/form-groups/` 放宽到 `client_max_body_size 128k`，其余 `/api/admin/` 保持 64k。新增 `location ^~ /api/form-groups/` 独立公开查询限流（`rform_group_lookup`，120r/m，须同步更新 `rform-limits.conf`）；`/assets/` 增加连接数限制。
 6. 新增 `default_server`：未知 Host / SNI 在 HTTP 返回 `444`，HTTPS 使用 `ssl_reject_handshake on;`；正式 server 内还有 `if ($host != <你的域名>) { return 444; }` 占位保护。**复制后必须替换 `forms.example.com`**。
 7. TLS 增加 `ssl_session_tickets off;`、ECDHE cipher 列表、`ssl_prefer_server_ciphers off;`、OCSP stapling（需要配置 resolver）。安全响应头改为由 **nginx 单一输出**：`rform-proxy-headers.conf` 隐藏上游同名头，`rform-security-headers.conf` 统一添加 HSTS / nosniff / frame-options / referrer-policy；若你把 `rform-locations.conf` 放进自定义 `server{}`，请自行 include `rform-security-headers.conf`。
 8. 若使用 ESA/CDN，`rform-origin.conf` **强制包含** `/etc/nginx/snippets/rform-esa-realip.conf`，并保留 `deny all;` 作为默认：必须先复制 `esa-realip.conf.example`、填入真实 ESA 网段并添加 `allow`，否则回源被拒绝（有意的 fail-closed）。请将回源升级为 **HTTPS**。
