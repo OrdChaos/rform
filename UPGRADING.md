@@ -204,8 +204,11 @@ LOGIN_GLOBAL_PER_MIN=300
 sudo cp deploy/nginx/rform-limits.conf /etc/nginx/conf.d/rform-limits.conf
 sudo cp deploy/nginx/rform-locations.conf /etc/nginx/snippets/rform-locations.conf
 sudo cp deploy/nginx/rform-proxy-headers.conf /etc/nginx/snippets/rform-proxy-headers.conf
+sudo cp deploy/nginx/rform-security-headers.conf /etc/nginx/snippets/rform-security-headers.conf
 sudo cp deploy/nginx/rform-tls.conf /etc/nginx/sites-available/rform.conf   # 或 origin 版本
 ```
+
+> 必须同时复制 `rform-security-headers.conf`：`rform-tls.conf`、`rform-origin.conf` 与 `rform-locations.conf` 都会 include 它；缺少时 `nginx -t` 会失败（有意 fail-closed）。
 
 > 需要 **nginx >= 1.25.1**（`http2 on;` 指令；旧版本请改用 `listen 443 ssl http2;`）。
 
@@ -217,7 +220,7 @@ sudo cp deploy/nginx/rform-tls.conf /etc/nginx/sites-available/rform.conf   # �
 4. **`X-Forwarded-Proto` 不再依赖 `map $http_x_forwarded_proto`**，改为 `proxy_set_header X-Forwarded-Proto $scheme;`。应用仅在 `TRUST_PROXY=true` 时读取转发头。
 5. 新增 admin 限流 zone（`rform_admin`，`120r/m`、burst 40）与 `location ^~ /api/admin/`，覆盖导出/批量接口；`/assets/` 增加连接数限制。
 6. 新增 `default_server`：未知 Host / SNI 在 HTTP 返回 `444`，HTTPS 使用 `ssl_reject_handshake on;`；正式 server 内还有 `if ($host != <你的域名>) { return 444; }` 占位保护。**复制后必须替换 `forms.example.com`**。
-7. TLS 增加 `ssl_session_tickets off;`、ECDHE cipher 列表、`ssl_prefer_server_ciphers off;`、OCSP stapling（需要配置 resolver）以及 HSTS / nosniff / frame-options / referrer-policy 的 `always` 响应头。
+7. TLS 增加 `ssl_session_tickets off;`、ECDHE cipher 列表、`ssl_prefer_server_ciphers off;`、OCSP stapling（需要配置 resolver）。安全响应头改为由 **nginx 单一输出**：`rform-proxy-headers.conf` 隐藏上游同名头，`rform-security-headers.conf` 统一添加 HSTS / nosniff / frame-options / referrer-policy；若你把 `rform-locations.conf` 放进自定义 `server{}`，请自行 include `rform-security-headers.conf`。
 8. 若使用 ESA/CDN，`rform-origin.conf` **强制包含** `/etc/nginx/snippets/rform-esa-realip.conf`，并保留 `deny all;` 作为默认：必须先复制 `esa-realip.conf.example`、填入真实 ESA 网段并添加 `allow`，否则回源被拒绝（有意的 fail-closed）。请将回源升级为 **HTTPS**。
 
 校验并热重载 Nginx：

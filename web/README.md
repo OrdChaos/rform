@@ -7,14 +7,18 @@ React + TypeScript + Vite single-page admin UI for the rform server.
 - The SPA **must be served from the same origin as the API** (`/api/...`). It uses
   cookie-authenticated requests with `credentials: 'same-origin'`, and the CSRF
   token returned by the server is kept only in memory.
-- `web/dist` is a build artifact committed/served by the Rust server (or your
-  reverse proxy). **After changing anything under `web/`, rebuild it**:
+- `web/dist` is a generated build artifact (gitignored, rebuilt by the Dockerfile
+  and served by the Rust server or your reverse proxy). **After changing anything
+  under `web/`, rebuild it**:
 
   ```sh
   cd web
-  npm install   # only when dependencies change
+  npm ci        # reproducible install from package-lock.json
   npm run build # tsc -b && vite build -> dist/
   ```
+
+  Use `npm install` only when intentionally changing dependencies (it updates the
+  lockfile).
 
 - The Rust server is responsible for security headers (CSP via `secure_headers`).
   Do not add a CSP `<meta>` tag in `index.html`; it would diverge from the
@@ -28,8 +32,9 @@ React + TypeScript + Vite single-page admin UI for the rform server.
   new CSRF token (`{ ok, csrf, active_sessions }`). The client must adopt
   `csrf` from that response.
 - `GET /api/admin/forms/{id}/submissions/export` is a cookie-authenticated GET
-  that accepts `format=csv|json`, `status`, `hook_status` and `q`. The SPA
-  downloads it via `fetch` (not an `<a href>`) so failures stay in-app.
+  that accepts `format=csv|json`, `status`, `hook_status` and `q` (search terms
+  are truncated server-side to 200 characters). The SPA downloads it via
+  `fetch` (not an `<a href>`) so failures stay in-app.
 
 ## Local development
 

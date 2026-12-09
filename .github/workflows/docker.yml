@@ -43,6 +43,7 @@ jobs:
           provenance: true
           sbom: true
           cache-from: |
+            type=gha,scope=rform-pr-${{ github.event.pull_request.number }}
             type=gha,scope=rform-${{ github.ref }}
             type=gha,scope=rform-refs/heads/master
           cache-to: type=gha,mode=max,scope=rform-pr-${{ github.event.pull_request.number }}

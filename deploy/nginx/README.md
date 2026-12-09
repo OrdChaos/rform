@@ -19,6 +19,7 @@ Requires **nginx >= 1.25.1** for the `http2 on;` directive used by
 ```text
 rform-limits.conf              http{} rate-limit zones + upstream
 rform-proxy-headers.conf       proxy headers, including overwritten XFF
+rform-security-headers.conf    HSTS/XCTO/XFO/Referrer-Policy (single emitter)
 rform-locations.conf           shared locations and limits
 rform-tls.conf                 nginx terminates TLS (no CDN)
 rform-origin.conf              HTTPS origin behind ESA (CDN)
@@ -26,6 +27,23 @@ esa-realip.conf.example        trusted ESA ranges, copied and edited
 ```
 
 Copy the snippets into `/etc/nginx/snippets/` or adjust the include paths.
+
+## Security headers
+
+`rform-proxy-headers.conf` hides `Strict-Transport-Security`,
+`X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` from the
+upstream response so nginx is the **single emitter** and values cannot conflict.
+`rform-security-headers.conf` re-adds them. It is included by
+`rform-tls.conf`, `rform-origin.conf` and the `@rform_rate_limited` location.
+
+If you put `rform-locations.conf` into your own `server{}` block, add:
+
+```nginx
+include /etc/nginx/snippets/rform-security-headers.conf;
+```
+
+without it, those four headers disappear (CSP and `Permissions-Policy` still
+pass through from rform).
 
 ## Default server / unknown hosts
 

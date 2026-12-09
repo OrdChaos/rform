@@ -327,7 +327,8 @@ function SubmissionsList({ id }: { id: string | undefined }) {
                   className="input input-sm input-search"
                   aria-label="搜索提交内容"
                   autoComplete="off"
-                  placeholder="搜索内容、ID、IP 或备注..."
+                  maxLength={200}
+                  placeholder="搜索内容、ID、IP 或备注（最长 200 字符）..."
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                 />

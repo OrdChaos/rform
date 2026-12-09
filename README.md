@@ -50,7 +50,7 @@ Client ─▶ [CDN / ESA (optional)] ─▶ nginx (required) ─▶ rform contai
 ### Requirements
 
 - Rust `1.94+` & `cargo`
-- Node.js `22+` & `npm` (to build the admin SPA)
+- Node.js `22.12+` & `npm` (Vite 8 requires `^20.19.0 || >=22.12.0`; Node 20.19+ also works)
 
 ### Run locally with SQLite
 
@@ -202,10 +202,10 @@ curl -s -H "Authorization: Bearer rform_pat_..." \
 
 ## Security Design
 
-- **Strict Headers & CSP**: No `unsafe-inline` in `script-src` or `style-src`; HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `Permissions-Policy`.
+- **Strict Headers & CSP**: No `unsafe-inline` in `script-src` or `style-src`; `Permissions-Policy` and CSP pass through from rform, while HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options` and `Referrer-Policy` are emitted by the provided Nginx server block (`rform-security-headers.conf`). The app itself sends `X-Frame-Options: sameorigin` plus CSP `frame-ancestors 'none'` when accessed directly; Nginx upgrades that to `DENY`.
 - **Session & CSRF**: `HttpOnly; SameSite=Lax; Path=/api/admin` cookies, constant-time `X-CSRF-Token` validation, `Origin` / `Sec-Fetch-Site` verification pinned to `APP_URL` in production, and full session + CSRF rotation on password change.
 - **Brute-force & DoS Resilience**: Timing-safe Argon2 verification behind a bounded semaphore + capped Tokio blocking pool, sharded bounded sliding-window rate limits (per-IP, per-form, per-account, global login, failed token auth, per-admin export/bulk), and route-level body limits (`16 KiB` public / `64 KiB` admin).
-- **SSRF & Secret Isolation**: Hook URLs enforce HTTPS/443, reject private/loopback/CGNAT/mapped-IPv6/local hosts, pin DNS-resolved IPs per request, cap streamed response bodies, and restrict hook secrets strictly to `RFORM_HOOK_*`.
+- **SSRF & Secret Isolation**: Hook URLs require HTTPS on port 443 by default and reject private/loopback/CGNAT/mapped-IPv6/local hosts, pin DNS-resolved IPs per request, cap streamed response bodies, and restrict hook secrets strictly to `RFORM_HOOK_*`. Exceptions must be opted into explicitly: `HOOK_ALLOW_INSECURE=true` (plain HTTP / non-443 for local testing) or `HOOK_ALLOWED_HOSTS` (explicit host allow-list; may include `host:port`).
 - **Output Safety**: Shared HTML escaping for emails and snippets, CSV formula-injection neutralization (`=`, `+`, `-`, `@`), and query-less Nginx admin access logging.
 
 ## Testing & Verification
@@ -221,7 +221,8 @@ npm --prefix web run build
 
 # End-to-end smoke test against a running local instance (requires jq)
 cargo run -- start
-./scripts/smoke.sh
+# Set this when your bootstrap password is not the smoke-test default.
+RFORM_ADMIN_PASSWORD='your-admin-password' ./scripts/smoke.sh
 ```
 
 `scripts/smoke.sh` refuses non-loopback `RFORM_BASE` unless `RFORM_ALLOW_REMOTE=1`, exercises login/CSRF/forms/submissions/`admin_only` isolation/public results/API tokens/CORS/audit/outbox, and cleans up its temporary fixtures.
@@ -243,6 +244,8 @@ Pin production deployments to an immutable version tag or `@sha256:` digest rath
 - **Known limits**:
   - In-process rate limiting and background workers are designed for single-instance deployment; multi-replica setups need edge rate limiting and distributed job leasing.
   - Admin 2FA/WebAuthn is not yet implemented.
+  - `chrono` and `unsafe-libyaml` are currently unmaintained transitive dependencies ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543), [RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)); no fixed upstream release exists yet. CI runs `cargo audit` on every push — re-check with `cargo audit` before releases.
+  - Loco currently pins `axum-extra 0.10` while rform uses `0.12`; both resolve in the lockfile and are compiled. Revisit when Loco upgrades.
 
 ## License
 
