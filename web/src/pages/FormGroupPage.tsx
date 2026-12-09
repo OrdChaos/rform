@@ -79,6 +79,36 @@ function groupStatusBadgeClass(status: string): string {
   }
 }
 
+const INBOX_HOOK_STATUS_OPTIONS = HOOK_STATUS_OPTIONS.filter(
+  (option) => option.value !== 'skipped'
+);
+
+function jobStatusLabel(status: TemplateApplyJob['status']): string {
+  switch (status) {
+    case 'pending':
+      return '排队中';
+    case 'running':
+      return '执行中';
+    case 'completed':
+      return '已完成';
+    case 'failed':
+      return '失败';
+  }
+}
+
+function jobStatusBadgeClass(status: TemplateApplyJob['status']): string {
+  switch (status) {
+    case 'completed':
+      return 'badge badge-success';
+    case 'failed':
+      return 'badge badge-danger';
+    case 'running':
+      return 'badge badge-info';
+    default:
+      return 'badge';
+  }
+}
+
 function DiffList({ title, items }: { title: string; items: string[] }) {
   return (
     <div className="diff-block">
@@ -168,16 +198,23 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [editSlug, setEditSlug] = useState('');
   const [editError, setEditError] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
+  const editingRef = useRef(false);
+  useEffect(() => {
+    editingRef.current = editing;
+  }, [editing]);
 
   const [templateText, setTemplateText] = useState('');
   const [templateError, setTemplateError] = useState('');
   const [templateBusy, setTemplateBusy] = useState<'preview' | 'apply' | ''>('');
+  const [retryingJobId, setRetryingJobId] = useState('');
   const [templateDiff, setTemplateDiff] = useState<TemplateDiff | null>(null);
   const [diffMeta, setDiffMeta] = useState<DiffMeta | null>(null);
   const [applyJob, setApplyJob] = useState<TemplateApplyJob | null>(null);
   const [jobs, setJobs] = useState<TemplateApplyJob[]>([]);
   const [jobsError, setJobsError] = useState('');
   const handledJobRef = useRef<string | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const pollGenRef = useRef(0);
 
   const [formsItems, setFormsItems] = useState<GroupForm[]>([]);
   const [formsTotal, setFormsTotal] = useState(0);
@@ -189,7 +226,9 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [formsQuery, setFormsQuery] = useState('');
   const [formsInput, setFormsInput] = useState('');
   const [includeArchived, setIncludeArchived] = useState(false);
+  const [patchingFormId, setPatchingFormId] = useState('');
   const formsReqRef = useRef(0);
+  const formsMoreAbortRef = useRef<AbortController | null>(null);
 
   const [newFormKey, setNewFormKey] = useState('');
   const [newFormName, setNewFormName] = useState('');
@@ -215,6 +254,16 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [inboxInput, setInboxInput] = useState('');
   const [inboxBusy, setInboxBusy] = useState('');
   const inboxReqRef = useRef(0);
+  const inboxMoreAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      pollGenRef.current += 1;
+      pollAbortRef.current?.abort();
+      formsMoreAbortRef.current?.abort();
+      inboxMoreAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadGroup = useCallback(
     async (opts: { silent?: boolean; signal?: AbortSignal } = {}) => {
@@ -235,8 +284,10 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         );
         if (opts.signal?.aborted || reqId !== groupReqRef.current) return;
         setGroup(res.group);
-        setEditName(res.group.name);
-        setEditSlug(res.group.slug);
+        if (!editingRef.current) {
+          setEditName(res.group.name);
+          setEditSlug(res.group.slug);
+        }
         if (!templateInitializedRef.current) {
           setTemplateText(templateToJson(res.group.template));
           templateInitializedRef.current = true;
@@ -327,36 +378,68 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
   const pollApplyJob = useCallback(
     async (jobId: string) => {
+      if (!id) return;
+      pollAbortRef.current?.abort();
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+      const gen = ++pollGenRef.current;
+
       for (let attempt = 0; attempt < 240; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, 1500);
+          controller.signal.addEventListener(
+            'abort',
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+        if (controller.signal.aborted || gen !== pollGenRef.current) return;
         try {
           const res = await apiFetch<TemplateApplyJobResponse>(
-            `/api/admin/form-groups/${encodeURIComponent(id ?? '')}/template/jobs/${encodeURIComponent(jobId)}`
+            `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs/${encodeURIComponent(jobId)}`,
+            { signal: controller.signal }
           );
+          if (controller.signal.aborted || gen !== pollGenRef.current) return;
           setApplyJob(res.job);
           if (res.job.status === 'completed' || res.job.status === 'failed') return;
-        } catch {
+        } catch (err) {
+          if (controller.signal.aborted || gen !== pollGenRef.current) return;
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+            setTemplateError(err.message || '轮询任务状态失败');
+            return;
+          }
           // Transient polling errors are retried; the job keeps running server-side.
         }
       }
+      if (!controller.signal.aborted && gen === pollGenRef.current) {
+        setTemplateError('任务仍在后台执行，轮询已超时，请稍后刷新查看「最近模板任务」');
+        void loadJobs();
+      }
     },
-    [id]
+    [id, loadJobs]
   );
 
   const retryJob = async (job: TemplateApplyJob) => {
-    if (!id || templateBusy) return;
+    if (!id || templateBusy || retryingJobId) return;
+    setRetryingJobId(job.id);
     try {
       setTemplateError('');
       const res = await apiFetch<TemplateApplyJobResponse>(
         `/api/admin/form-groups/${encodeURIComponent(id)}/template/jobs/${encodeURIComponent(job.id)}/retry`,
         { method: 'POST' }
       );
+      handledJobRef.current = null;
       setApplyJob(res.job);
       notify('任务已重新排队', 'info');
       void loadJobs();
       void pollApplyJob(res.job.id);
     } catch (err) {
       setTemplateError(err instanceof Error ? err.message : '重试任务失败');
+    } finally {
+      setRetryingJobId('');
     }
   };
 
@@ -365,7 +448,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   };
 
   const handleApplyTemplate = async () => {
-    if (!id || templateBusy) return;
+    if (!id || templateBusy || retryingJobId) return;
     let template: GroupTemplate;
     try {
       template = parseGroupTemplate(templateText);
@@ -390,8 +473,10 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         `/api/admin/form-groups/${encodeURIComponent(id)}/template`,
         { method: 'PUT', body: { template } }
       );
+      invalidateCache('forms:');
+      invalidateCache('form:');
       if (res.mode === 'async' && res.job) {
-        setTemplateDiff(null);
+        handledJobRef.current = null;
         setDiffMeta(null);
         setApplyJob(res.job);
         notify('已提交后台应用任务，正在更新表单…', 'info');
@@ -500,7 +585,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
           { signal }
         );
         if (signal?.aborted || reqId !== formsReqRef.current) return;
-        setFormsTotal(res.pagination.total_count);
+        if (res.pagination) setFormsTotal(res.pagination.total_count);
         setFormsNextCursor(res.next_cursor ?? null);
         setFormsItems((prev) =>
           firstPage ? res.forms : [...prev, ...res.forms]
@@ -520,10 +605,16 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   );
 
   useEffect(() => {
-    if (tab !== 'forms') return;
+    if (tab !== 'forms') {
+      formsMoreAbortRef.current?.abort();
+      return;
+    }
     const controller = new AbortController();
     void loadForms(false, controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      formsMoreAbortRef.current?.abort();
+    };
   }, [tab, loadForms]);
 
   useEffect(() => {
@@ -532,15 +623,11 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
 
   const handleLoadMoreForms = () => {
     if (!formsNextCursor || formsLoadingMore) return;
-    void loadForms(false, undefined, formsNextCursor);
-  };
-
-  useEffect(() => {
-    if (tab !== 'forms') return;
+    formsMoreAbortRef.current?.abort();
     const controller = new AbortController();
-    void loadForms(false, controller.signal);
-    return () => controller.abort();
-  }, [tab, loadForms]);
+    formsMoreAbortRef.current = controller;
+    void loadForms(false, controller.signal, formsNextCursor);
+  };
 
   useEffect(() => {
     if (!applyJob) return;
@@ -548,6 +635,8 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     if (handledJobRef.current === key) return;
     if (applyJob.status === 'completed') {
       handledJobRef.current = key;
+      invalidateCache('forms:');
+      invalidateCache('form:');
       setDiffMeta({
         applied: true,
         formsUpdated: applyJob.forms_done,
@@ -558,14 +647,16 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       );
       notify(`模板应用完成：v${applyJob.target_version}，更新 ${applyJob.forms_done} 个表单`);
       void loadGroup({ silent: true });
-      void loadForms(true);
+      if (tab === 'forms') {
+        void loadForms(true);
+      }
       void loadJobs();
     } else if (applyJob.status === 'failed') {
       handledJobRef.current = key;
       setTemplateError(applyJob.error || '模板应用任务失败');
       void loadJobs();
     }
-  }, [applyJob, loadGroup, loadForms, loadJobs, notify]);
+  }, [applyJob, tab, loadGroup, loadForms, loadJobs, notify]);
 
   const handleFormsSearch = (e: FormEvent) => {
     e.preventDefault();
@@ -592,6 +683,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         `/api/admin/form-groups/${encodeURIComponent(id)}/forms`,
         { method: 'POST', body }
       );
+      invalidateCache('forms:');
       notify(
         res.created ? '表单已创建' : '该 form_key 已存在，已返回现有表单',
         res.created ? 'success' : 'info'
@@ -600,9 +692,13 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       setNewFormName('');
       setNewFormSlug('');
 
-      setFormsQuery('');
       setFormsInput('');
-      void loadForms(true);
+      if (formsQuery !== '') {
+        // Clearing formsQuery triggers the forms useEffect with the unfiltered query.
+        setFormsQuery('');
+      } else {
+        void loadForms(true);
+      }
       void loadGroup({ silent: true });
     } catch (err) {
       setCreateFormError(err instanceof Error ? err.message : '创建表单失败');
@@ -612,18 +708,34 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   };
 
   const patchForm = async (form: GroupForm, body: Record<string, unknown>) => {
-    if (!id) return;
+    if (!id || patchingFormId) return;
+    setPatchingFormId(form.id);
     try {
-      await apiFetch(`/api/admin/form-groups/${encodeURIComponent(id)}/forms/${encodeURIComponent(form.id)}`, {
-        method: 'PATCH',
-        body,
-      });
+      const res = await apiFetch<{ ok: true; form: GroupForm }>(
+        `/api/admin/form-groups/${encodeURIComponent(id)}/forms/${encodeURIComponent(form.id)}`,
+        {
+          method: 'PATCH',
+          body,
+        }
+      );
       invalidateCache('forms:');
+      invalidateCache(`form:${form.id}`);
       notify('表单状态已更新');
-      await loadForms(true);
+      const updated = res.form;
+      setFormsItems((prev) => {
+        if (!includeArchived && updated.archived_at) {
+          return prev.filter((item) => item.id !== updated.id);
+        }
+        return prev.map((item) => (item.id === updated.id ? updated : item));
+      });
+      if (!includeArchived && updated.archived_at && !form.archived_at) {
+        setFormsTotal((prev) => Math.max(0, prev - 1));
+      }
       void loadGroup({ silent: true });
     } catch (err) {
       notify(err instanceof Error ? err.message : '更新表单失败', 'danger');
+    } finally {
+      setPatchingFormId('');
     }
   };
 
@@ -647,8 +759,18 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
         `/api/admin/form-groups/${encodeURIComponent(id)}/forms/batch`,
         { method: 'POST', body: { forms } }
       );
+      invalidateCache('forms:');
       setBatchResult(res);
-      setBatchText('');
+      if (res.errors.length === 0) {
+        setBatchText('');
+      } else {
+        const failedKeys = new Set(res.errors.map((err) => err.form_key));
+        const remaining = forms
+          .filter((item) => failedKeys.has(item.id))
+          .map((item) => (item.name ? `${item.id},${item.name}` : item.id))
+          .join('\n');
+        setBatchText(remaining);
+      }
       notify(
         `批量创建完成：新增 ${res.created.length}，已存在 ${res.existing.length}，失败 ${res.errors.length}`,
         res.errors.length > 0 ? 'info' : 'success'
@@ -697,7 +819,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
           { signal }
         );
         if (signal?.aborted || reqId !== inboxReqRef.current) return;
-        setInboxTotal(res.pagination.total_count);
+        if (res.pagination) setInboxTotal(res.pagination.total_count);
         setInboxNextCursor(res.next_cursor ?? null);
         setInboxItems((prev) =>
           firstPage ? res.submissions : [...prev, ...res.submissions]
@@ -717,15 +839,24 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   );
 
   useEffect(() => {
-    if (tab !== 'inbox') return;
+    if (tab !== 'inbox') {
+      inboxMoreAbortRef.current?.abort();
+      return;
+    }
     const controller = new AbortController();
     void loadInbox(false, controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      inboxMoreAbortRef.current?.abort();
+    };
   }, [tab, loadInbox]);
 
   const handleLoadMoreInbox = () => {
     if (!inboxNextCursor || inboxLoadingMore) return;
-    void loadInbox(false, undefined, inboxNextCursor);
+    inboxMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    inboxMoreAbortRef.current = controller;
+    void loadInbox(false, controller.signal, inboxNextCursor);
   };
 
   const statusOptions = useMemo(() => groupStatusOptions(group?.template), [group]);
@@ -752,7 +883,17 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
       invalidateCache('forms:');
       const label = statusOptions.find((option) => option.key === status)?.label ?? statusLabel(status);
       notify(`已标记为「${label}」`);
-      await loadInbox(true);
+      setInboxItems((prev) => {
+        if (inboxStatus && inboxStatus !== status) {
+          return prev.filter((item) => item.id !== row.id);
+        }
+        return prev.map((item) =>
+          item.id === row.id ? { ...item, status, status_label: label } : item
+        );
+      });
+      if (inboxStatus && inboxStatus !== status) {
+        setInboxTotal((prev) => Math.max(0, prev - 1));
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : '更新提交状态失败', 'danger');
     } finally {
@@ -1032,10 +1173,10 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={templateBusy !== ''}
+                    disabled={templateBusy !== '' || retryingJobId !== ''}
                     onClick={() => void handleRetryApplyJob()}
                   >
-                    重试任务
+                    {retryingJobId === applyJob.id ? '重试中...' : '重试任务'}
                   </button>
                 )}
               </div>
@@ -1078,31 +1219,26 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                           v{job.from_version} → v{job.target_version}
                         </td>
                         <td>
-                          <span
-                            className={`badge ${
-                              job.status === 'completed'
-                                ? 'badge-success'
-                                : job.status === 'failed'
-                                  ? 'badge-warn'
-                                  : ''
-                            }`}
-                          >
-                            {job.status}
+                          <span className={jobStatusBadgeClass(job.status)}>
+                            {jobStatusLabel(job.status)}
                           </span>
                         </td>
                         <td>
                           {job.forms_done} / {job.forms_total}
                         </td>
-                        <td className="text-muted">{job.error ?? '—'}</td>
+                        <td className="text-muted cell-error" title={job.error ?? undefined}>
+                          {job.error ?? '—'}
+                        </td>
                         <td className="mono text-muted">{formatTime(job.created_at)}</td>
                         <td className="col-actions">
                           {job.status === 'failed' && (
                             <button
                               type="button"
                               className="btn btn-sm"
+                              disabled={templateBusy !== '' || retryingJobId !== ''}
                               onClick={() => void retryJob(job)}
                             >
-                              重试
+                              {retryingJobId === job.id ? '重试中...' : '重试'}
                             </button>
                           )}
                         </td>
@@ -1247,6 +1383,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                               <button
                                 type="button"
                                 className="btn btn-sm"
+                                disabled={patchingFormId === form.id}
                                 onClick={() =>
                                   void patchForm(form, { is_active: !form.is_active })
                                 }
@@ -1257,6 +1394,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                             <button
                               type="button"
                               className="btn btn-sm"
+                              disabled={patchingFormId === form.id}
                               onClick={() => {
                                 if (
                                   form.archived_at ||
@@ -1280,7 +1418,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
             )}
 
             {formsNextCursor ? (
-              <div className="page-actions" style={{ justifyContent: 'center' }}>
+              <div className="load-more-footer">
                 <button
                   type="button"
                   className="btn"
@@ -1291,9 +1429,9 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                 </button>
               </div>
             ) : forms.length > 0 ? (
-              <p className="text-muted" style={{ textAlign: 'center' }}>
-                已加载全部 {formsTotal} 个表单
-              </p>
+              <div className="load-more-footer">
+                <p className="text-muted">已加载全部 {formsTotal} 个表单</p>
+              </div>
             ) : null}
           </section>
 
@@ -1471,7 +1609,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                 >
                   <option value="">全部审核状态</option>
                   <option value="none">未配置 Hook</option>
-                  {HOOK_STATUS_OPTIONS.map((option) => (
+                  {INBOX_HOOK_STATUS_OPTIONS.map((option) => (
                     <option key={option.value} value={option.value}>
                       {option.label}
                     </option>
@@ -1529,8 +1667,10 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   {inboxRows.map((row) => (
                     <tr key={row.id}>
                       <td>
-                        <div className="cell-primary">{row.form_name}</div>
-                        <div className="cell-sub mono">{row.form_key ?? row.form_slug}</div>
+                        <div className="cell-primary">{row.form_name ?? '—'}</div>
+                        <div className="cell-sub mono">
+                          {row.form_key ?? row.form_slug ?? row.form_id.slice(0, 8)}
+                        </div>
                       </td>
                       <td>
                         <span className={groupStatusBadgeClass(row.status)}>
@@ -1555,14 +1695,16 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                       <td className="mono text-muted">{formatTime(row.created_at)}</td>
                       <td className="col-actions">
                         <div className="row-actions">
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={inboxBusyAny || row.status === approveStatus}
-                            onClick={() => void handleStatusChange(row, approveStatus)}
-                          >
-                            通过
-                          </button>
+                          {approveStatus && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={inboxBusyAny || row.status === approveStatus}
+                              onClick={() => void handleStatusChange(row, approveStatus)}
+                            >
+                              通过
+                            </button>
+                          )}
                           {pinnedStatus && (
                             <button
                               type="button"
@@ -1605,7 +1747,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
           )}
 
           {inboxNextCursor ? (
-            <div className="page-actions" style={{ justifyContent: 'center' }}>
+            <div className="load-more-footer">
               <button
                 type="button"
                 className="btn"
@@ -1616,9 +1758,9 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
               </button>
             </div>
           ) : inboxRows.length > 0 ? (
-            <p className="text-muted" style={{ textAlign: 'center' }}>
-              已加载全部 {inboxTotal} 条
-            </p>
+            <div className="load-more-footer">
+              <p className="text-muted">已加载全部 {inboxTotal} 条</p>
+            </div>
           ) : null}
         </section>
       )}

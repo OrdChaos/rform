@@ -208,10 +208,10 @@ export function statusByKey(template: unknown, key: string): StatusDefinition | 
   return templateStatuses(template).find((status) => status.key === key);
 }
 
-/** First public, non-pinned template status, falling back to `approved`. */
-export function firstApproveStatus(template: unknown): string {
+/** First public, non-pinned template status, or `null` when none exists. */
+export function firstApproveStatus(template: unknown): string | null {
   const status = templateStatuses(template).find(
     (item) => item.public && item.key !== 'pinned'
   );
-  return status?.key ?? 'approved';
+  return status?.key ?? null;
 }

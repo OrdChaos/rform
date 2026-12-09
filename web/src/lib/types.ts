@@ -28,6 +28,8 @@ export interface FormSummary {
   slug: string;
   description: string;
   is_active: boolean;
+  group_id?: string | null;
+  archived_at?: string | null;
   challenge_provider: string;
   enabled_hooks_count: number;
   created_at: string;
@@ -35,6 +37,13 @@ export interface FormSummary {
   total_count: number;
   unread_count: number;
   review_count: number;
+}
+
+export interface DerivedField {
+  from: string;
+  digest?: 'none' | 'md5' | 'sha256' | string;
+  encoding?: 'none' | 'hex' | 'base32' | 'base64' | string;
+  normalize?: '' | 'none' | 'email' | string;
 }
 
 export interface FieldItem {
@@ -47,6 +56,8 @@ export interface FieldItem {
   admin_only: boolean;
   /** Include this field in anonymous public results (ignored when admin_only). */
   public: boolean;
+  /** Read-only server-computed field (derived from another field). */
+  derived?: DerivedField;
 }
 
 export interface HookConfig {
@@ -334,16 +345,16 @@ export interface GroupForm {
 
 export interface GroupFormListResponse {
   forms: GroupForm[];
-  pagination: Pagination;
+  pagination: Pagination | null;
   next_cursor?: string | null;
 }
 
 export interface GroupSubmission {
   id: string;
   form_id: string;
-  form_key: string;
-  form_slug: string;
-  form_name: string;
+  form_key: string | null;
+  form_slug: string | null;
+  form_name: string | null;
   status: string;
   status_label: string;
   hook_status: string;
@@ -359,7 +370,7 @@ export interface GroupSubmissionListResponse {
     name: string;
   };
   submissions: GroupSubmission[];
-  pagination: Pagination;
+  pagination: Pagination | null;
   next_cursor?: string | null;
 }
 
