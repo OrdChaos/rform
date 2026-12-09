@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { BrandIcon } from './BrandIcon';
 
 interface Props {
   children: ReactNode;
@@ -42,7 +43,7 @@ export class ErrorBoundary extends Component<Props, State> {
           <div className="auth-card">
             <div className="auth-header">
               <div className="brand-link">
-                <span className="brand-mark">r</span>
+                <BrandIcon />
                 <span>rform</span>
               </div>
               <h1 className="auth-title">页面出现异常</h1>
