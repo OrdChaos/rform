@@ -730,6 +730,18 @@ function FormEditor({ id }: { id: string | undefined }) {
                 </div>
               )}
 
+              {publicResults &&
+                !fields.some((f) => !f.admin_only && f.public && f.name.trim().length > 0) && (
+                  <div className="field field-full">
+                    <div className="alert alert-warn">
+                      <AlertTriangle size={16} />
+                      <span>
+                        已开启公开结果 API，但当前没有任何字段勾选「在公开结果中显示」——匿名结果中的 <code>fields</code> 将为空对象。请在上方「字段 Schema」中显式勾选允许公开的字段。
+                      </span>
+                    </div>
+                  </div>
+                )}
+
               <div className="field">
                 <label htmlFor="hook-approve-status">Hook 审核通过后自动设为状态</label>
                 <select

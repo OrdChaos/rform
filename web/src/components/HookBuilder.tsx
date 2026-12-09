@@ -395,6 +395,21 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                           onChange={(e) => updateHookConfig(index, 'system_prompt', e.target.value)}
                         />
                       </div>
+                      <div className="field field-full">
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={cfg.auto_approve === true}
+                            onChange={(e) =>
+                              updateHookConfig(index, 'auto_approve', e.target.checked)
+                            }
+                          />
+                          <span>允许模型直接自动放行（<code>auto_approve</code>）</span>
+                        </label>
+                        <span className="field-hint">
+                          默认关闭以防 Prompt Injection 诱导自动放行：未勾选时模型给出的 approve 会降级为「待人工复核」。
+                        </span>
+                      </div>
                     </>
                   ) : (
                     <>

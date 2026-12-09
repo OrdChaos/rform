@@ -73,9 +73,13 @@ impl Hooks for App {
             if !std::env::var("ADMIN_PASSWORD")
                 .unwrap_or_default()
                 .is_empty()
+                || !std::env::var("ADMIN_PASSWORD_FILE")
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
             {
                 tracing::warn!(
-                    "An admin account already exists; remove ADMIN_PASSWORD from environment for better security."
+                    "An admin account already exists; remove ADMIN_PASSWORD / ADMIN_PASSWORD_FILE from environment for better security."
                 );
             }
             return Ok(());
@@ -99,7 +103,7 @@ impl Hooks for App {
         if matches!(ctx.environment, Environment::Production)
             && matches!(
                 password.as_str(),
-                "change-me-please" | "rform-local-test-123"
+                "change-me-please" | "rform-local-test-123" | "REPLACE_WITH_A_STRONG_PASSWORD"
             )
         {
             tracing::error!("Refusing to bootstrap production admin with an example password");

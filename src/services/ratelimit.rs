@@ -166,7 +166,12 @@ pub fn client_ip(
 
 fn parse_forwarded_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
     for name in ["x-real-ip", "x-forwarded-for"] {
-        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+        if let Some(value) = headers
+            .get_all(name)
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+        {
             if let Some(candidate) = value.split(',').map(str::trim).rfind(|v| !v.is_empty()) {
                 if let Ok(ip) = candidate.parse::<IpAddr>() {
                     return Some(ip);

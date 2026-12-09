@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { BrandIcon } from './BrandIcon';
 
 export function Layout() {
   const { session, logout, toasts, authError, refreshSession } = useAuth();
@@ -41,7 +42,7 @@ export function Layout() {
       <aside className={`sidebar${drawerOpen ? ' open' : ''}`} aria-label="主导航">
         <div className="sidebar-brand">
           <Link to="/admin/forms" className="brand-link">
-            <span className="brand-mark">r</span>
+            <BrandIcon />
             <span>rform</span>
           </Link>
           <button
@@ -141,7 +142,7 @@ export function Layout() {
             <Menu size={18} />
           </button>
           <Link to="/admin/forms" className="brand-link">
-            <span className="brand-mark">r</span>
+            <BrandIcon />
             <span>rform</span>
           </Link>
           <span className="badge">{session?.admin.email.split('@')[0]}</span>

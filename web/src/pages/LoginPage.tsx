@@ -1,5 +1,6 @@
 import { FormEvent, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { BrandIcon } from '../components/BrandIcon';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch } from '../lib/api';
 import { safeAdminRedirect } from '../lib/format';
@@ -44,7 +45,7 @@ export function LoginPage() {
       <div className="auth-card">
         <div className="auth-header">
           <div className="brand-link">
-            <span className="brand-mark">r</span>
+            <BrandIcon />
             <span>rform</span>
           </div>
           <h1 className="auth-title">管理员登录</h1>
