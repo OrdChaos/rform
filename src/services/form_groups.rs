@@ -231,7 +231,7 @@ pub async fn generate_unique_slug(
             .filter(forms::Column::Slug.eq(candidate.clone()))
             .count(db)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(create_db_failure)?;
         if exists == 0 {
             return Ok(candidate);
         }
@@ -263,6 +263,11 @@ fn is_unique_violation(err: &DbErr) -> bool {
     text.contains("unique") || text.contains("duplicate")
 }
 
+fn create_db_failure(error: impl std::fmt::Display) -> String {
+    tracing::warn!(error = %error, "create form database operation failed");
+    "创建表单失败，请稍后重试".to_string()
+}
+
 pub async fn create_form(
     db: &DatabaseConnection,
     group: &form_groups::Model,
@@ -281,7 +286,7 @@ pub async fn create_form(
         .filter(form_groups::Column::DeletedAt.is_null())
         .one(db)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(create_db_failure)?
         .ok_or_else(|| "表单组不存在".to_string())?;
 
     if let Some(existing) = forms::Entity::find()
@@ -289,13 +294,14 @@ pub async fn create_form(
         .filter(forms::Column::FormKey.eq(form_key))
         .one(db)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(create_db_failure)?
     {
         return Ok((existing, false));
     }
 
     if crate::services::form_group_apply::active_job(db, &group.id)
-        .await?
+        .await
+        .map_err(create_db_failure)?
         .is_some()
     {
         return Err("该表单组正在进行模板应用，请稍后再创建表单".to_string());
@@ -317,7 +323,7 @@ pub async fn create_form(
                 .filter(forms::Column::Slug.eq(value.to_string()))
                 .count(db)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(create_db_failure)?;
             if exists > 0 {
                 return Err("slug 已存在".to_string());
             }
@@ -356,17 +362,14 @@ pub async fn create_form(
                 .filter(forms::Column::FormKey.eq(form_key))
                 .one(db)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(create_db_failure)?
             {
                 Ok((existing, false))
             } else {
                 Err("创建表单失败：唯一约束冲突".to_string())
             }
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "create form failed");
-            Err("创建表单失败，请稍后重试".to_string())
-        }
+        Err(e) => Err(create_db_failure(e)),
     }
 }
 

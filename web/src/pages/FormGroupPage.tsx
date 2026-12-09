@@ -627,7 +627,14 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   }, [tab, loadForms]);
 
   useEffect(() => {
-    if (tab === 'template') void loadJobs();
+    if (tab !== 'template') {
+      jobsAbortRef.current?.abort();
+      return;
+    }
+    void loadJobs();
+    return () => {
+      jobsAbortRef.current?.abort();
+    };
   }, [tab, loadJobs]);
 
   const handleLoadMoreForms = () => {
@@ -850,7 +857,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   useEffect(() => {
     if (tab !== 'inbox') {
       inboxMoreAbortRef.current?.abort();
-      jobsAbortRef.current?.abort();
       return;
     }
     const controller = new AbortController();
@@ -858,7 +864,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     return () => {
       controller.abort();
       inboxMoreAbortRef.current?.abort();
-      jobsAbortRef.current?.abort();
     };
   }, [tab, loadInbox]);
 
