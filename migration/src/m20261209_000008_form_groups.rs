@@ -270,6 +270,36 @@ impl MigrationTrait for Migration {
                 .await?;
         }
 
+        for col in [
+            Submissions::StatusUpdatedAt,
+            Submissions::SubmitterHash,
+            Submissions::GroupId,
+        ] {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Submissions::Table)
+                        .drop_column(col)
+                        .to_owned(),
+                )
+                .await?;
+        }
+        for col in [
+            Forms::ArchivedAt,
+            Forms::TemplateVersion,
+            Forms::FormKey,
+            Forms::GroupId,
+        ] {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Forms::Table)
+                        .drop_column(col)
+                        .to_owned(),
+                )
+                .await?;
+        }
+
         manager
             .drop_table(
                 Table::drop()

@@ -33,12 +33,21 @@ fn log_safe(value: &str) -> String {
 
 /// Accepts a client-generated anonymous submitter token. Tokens are bearer
 /// capabilities: the server only ever stores their SHA-256 hash.
-fn submitter_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get("x-submitter-token")?.to_str().ok()?.trim();
-    if raw.len() < 32 || raw.len() > 128 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+///
+/// Returns `Ok(None)` when the header is absent/empty, `Ok(Some(hex))` when
+/// valid, and `Err(())` when present but malformed.
+fn submitter_token(headers: &HeaderMap) -> std::result::Result<Option<String>, ()> {
+    let Some(header_val) = headers.get("x-submitter-token") else {
+        return Ok(None);
+    };
+    let raw = header_val.to_str().map_err(|_| ())?.trim();
+    if raw.is_empty() {
+        return Ok(None);
     }
-    Some(raw.to_ascii_lowercase())
+    if raw.len() < 32 || raw.len() > 128 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    Ok(Some(raw.to_ascii_lowercase()))
 }
 
 pub fn routes() -> Routes {
@@ -374,8 +383,10 @@ async fn results_inner(
             let payload = row.payload.as_object().cloned().unwrap_or_default();
             let mut fields = Map::new();
             for field in &public_fields {
-                if let Some(value) = schema::derived_value(field, &payload) {
-                    fields.insert(field.name.clone(), value);
+                if field.derived.is_some() {
+                    if let Some(value) = schema::derived_value(field, &payload) {
+                        fields.insert(field.name.clone(), value);
+                    }
                 } else if let Some(value) = payload.get(&field.name) {
                     if !value.is_null() {
                         fields.insert(field.name.clone(), value.clone());
@@ -482,7 +493,7 @@ async fn form_meta_inner(
     {
         fields.retain(|field| {
             field.get("admin_only").and_then(Value::as_bool) != Some(true)
-                && field.get("derived").is_none()
+                && field.get("derived").is_none_or(Value::is_null)
         });
     }
 
@@ -715,8 +726,17 @@ async fn submit_inner(
         .map(|v| v.chars().take(512).collect::<String>());
     let has_hooks = settings.enabled_hooks().next().is_some();
     let hook_status = if has_hooks { "pending" } else { "none" };
-    let submitter_hash =
-        submitter_token(headers).map(|token| crate::services::auth::hash_token(&token));
+    let submitter_hash = match submitter_token(headers) {
+        Ok(token) => token.map(|t| crate::services::auth::hash_token(&t)),
+        Err(()) => {
+            return Ok(json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_submitter_token",
+                "X-Submitter-Token must be 32-128 hex characters",
+                None,
+            ));
+        }
+    };
 
     let model = submissions::ActiveModel {
         id: Set(id.clone()),
@@ -836,10 +856,14 @@ async fn mine_inner(
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("X-Submitter-Token"));
+        response
     };
 
-    let Some(token) = submitter_token(headers) else {
-        return empty();
+    let token = match submitter_token(headers) {
+        Ok(Some(token)) => token,
+        Ok(None) | Err(()) => return empty(),
     };
     let hash = crate::services::auth::hash_token(&token);
 
@@ -870,6 +894,7 @@ async fn mine_inner(
         .filter(submissions::Column::FormId.eq(form.id.clone()))
         .filter(submissions::Column::SubmitterHash.eq(hash))
         .order_by_desc(submissions::Column::CreatedAt)
+        .order_by_desc(submissions::Column::Id)
         .offset(offset)
         .limit(limit)
         .all(&ctx.db)
@@ -898,8 +923,10 @@ async fn mine_inner(
                     if field.admin_only {
                         continue;
                     }
-                    if let Some(value) = schema::derived_value(field, &payload) {
-                        fields.insert(field.name.clone(), value);
+                    if field.derived.is_some() {
+                        if let Some(value) = schema::derived_value(field, &payload) {
+                            fields.insert(field.name.clone(), value);
+                        }
                     } else if let Some(value) = payload.get(&field.name) {
                         if !value.is_null() {
                             fields.insert(field.name.clone(), value.clone());
@@ -934,6 +961,9 @@ async fn mine_inner(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("X-Submitter-Token"));
     response
 }
 
@@ -972,7 +1002,7 @@ async fn group_form_lookup_inner(
         .ok()
         .flatten()
     else {
-        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form group not found");
+        return results_json_error(StatusCode::NOT_FOUND, "not_found", "form not found");
     };
     let Some(form) = forms::Entity::find()
         .filter(forms::Column::GroupId.eq(group.id))

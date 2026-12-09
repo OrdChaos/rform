@@ -207,10 +207,10 @@ GET  /api/admin/form-groups
 GET  /api/admin/form-groups/{id}
 PUT  /api/admin/form-groups/{id}               { name?, slug? }
 PUT  /api/admin/form-groups/{id}/template      { template, dry_run? }
-GET  /api/admin/form-groups/{id}/forms         ?page=&q=&include_archived=
+GET  /api/admin/form-groups/{id}/forms         ?page=&cursor=&q=&include_archived=
 POST /api/admin/form-groups/{id}/forms         { id, name?, slug? }   // id = form_key
 POST /api/admin/form-groups/{id}/forms/batch   { forms: [{ id, name? }] } // max 100
-GET  /api/admin/form-groups/{id}/submissions   ?status=&hook_status=&q=&page=
+GET  /api/admin/form-groups/{id}/submissions   ?status=&hook_status=&q=&page=&cursor=
 ```
 
 - `PUT .../template` with `dry_run: true` returns the diff/count without writing. Without it, the template version is bumped and `follow` fields/settings are applied to every form in the group. Groups with up to 100 forms are applied synchronously (`mode: "sync"`); larger groups enqueue a background job (`mode: "async"`, HTTP 202) and return `job` with `forms_total/forms_done`; poll `GET /api/admin/form-groups/{id}/template/jobs/{job_id}`. Failed jobs retry up to 3 times with exponential backoff; admins can also retry a failed job from the UI (`POST .../template/jobs/{job_id}/retry`). Completed/failed records are purged after 30 days.

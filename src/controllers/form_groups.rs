@@ -13,7 +13,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Utc};
 use loco_rs::prelude::*;
 use sea_orm::{
-    sea_query::{Expr, ExprTrait},
+    sea_query::{Expr, ExprTrait, Func},
     ColumnTrait, Condition, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
     Set, TransactionTrait,
 };
@@ -22,8 +22,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::controllers::admin::{
-    api_error, api_ok, audit, current_admin, json_response, pagination_json, pagination_meta,
-    require_mutation_auth,
+    api_error, api_ok, audit, current_admin, json_response, like_contains, pagination_json,
+    pagination_json_with_size, pagination_meta, pagination_meta_with_size, require_mutation_auth,
+    search_condition,
 };
 use crate::models::{
     form_group_template_applies, form_group_template_versions, form_groups, forms, submissions,
@@ -34,6 +35,9 @@ use crate::services::settings::FormSettings;
 
 const GROUP_MAX_BODY: usize = 128 * 1024;
 const MAX_BATCH_FORMS: usize = 100;
+const JOBS_PAGE_SIZE: u64 = 20;
+const DRY_RUN_BATCH: u64 = 100;
+const LIST_PAGE_SIZE: u64 = 50;
 
 pub fn routes() -> Routes {
     Routes::new()
@@ -465,23 +469,41 @@ async fn api_group_template_update(
     if body.dry_run {
         let old_template = GroupTemplate::from_value(&group.template).unwrap_or_default();
         let diff = groups::diff_templates(&old_template, &new_template);
-        let group_forms = forms::Entity::find()
-            .filter(forms::Column::GroupId.eq(group.id.clone()))
-            .all(&ctx.db)
-            .await?;
-        for form in &group_forms {
-            if let Err(err) = groups::resolve_schema(&new_template, Some(&form.schema)) {
-                return Ok(api_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("表单 {} 无法应用该模板: {err}", form.slug),
-                ));
+        let mut checked = 0u64;
+        let mut last_id: Option<String> = None;
+        loop {
+            let mut q = forms::Entity::find()
+                .filter(forms::Column::GroupId.eq(group.id.clone()))
+                .order_by_asc(forms::Column::Id)
+                .limit(DRY_RUN_BATCH);
+            if let Some(after) = &last_id {
+                q = q.filter(forms::Column::Id.gt(after.clone()));
+            }
+            let batch = q.all(&ctx.db).await?;
+            if batch.is_empty() {
+                break;
+            }
+            last_id = batch.last().map(|form| form.id.clone());
+            for form in &batch {
+                if let Err(err) =
+                    groups::resolve_schema(&new_template, Some(&form.schema), Some(&old_template))
+                {
+                    return Ok(api_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("表单 {} 无法应用该模板: {err}", form.slug),
+                    ));
+                }
+                checked += 1;
+            }
+            if (batch.len() as u64) < DRY_RUN_BATCH {
+                break;
             }
         }
         return Ok(api_ok(json!({
             "ok": true,
             "dry_run": true,
             "diff": diff,
-            "form_count": group_forms.len() as u64,
+            "form_count": checked,
         })));
     }
 
@@ -508,6 +530,9 @@ async fn api_group_template_update(
                 Ok(api_ok(
                     json!({ "ok": true, "mode": "sync", "result": result }),
                 ))
+            }
+            Err(err) if err.contains("进行中") || err.contains("已被其他操作更新") => {
+                Ok(api_error(StatusCode::CONFLICT, err))
             }
             Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
         };
@@ -557,17 +582,19 @@ async fn api_group_template_jobs(
     let base = form_group_template_applies::Entity::find()
         .filter(form_group_template_applies::Column::GroupId.eq(group.id));
     let total_count = base.clone().count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let (page, total_pages, offset) =
+        pagination_meta_with_size(total_count, query.page.unwrap_or(1), JOBS_PAGE_SIZE);
     let rows = base
         .order_by_desc(form_group_template_applies::Column::CreatedAt)
+        .order_by_desc(form_group_template_applies::Column::Id)
         .offset(offset)
-        .limit(20)
+        .limit(JOBS_PAGE_SIZE)
         .all(&ctx.db)
         .await?;
     let jobs: Vec<Value> = rows.iter().map(form_group_apply::job_json).collect();
     Ok(api_ok(json!({
         "jobs": jobs,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination_json_with_size(page, total_pages, total_count, JOBS_PAGE_SIZE),
     })))
 }
 
@@ -586,7 +613,9 @@ async fn api_group_template_job(
     else {
         return Ok(api_error(StatusCode::NOT_FOUND, "任务不存在"));
     };
-    Ok(api_ok(json!({ "job": form_group_apply::job_json(&job) })))
+    Ok(api_ok(
+        json!({ "ok": true, "job": form_group_apply::job_json(&job) }),
+    ))
 }
 
 async fn api_group_template_job_retry(
@@ -617,7 +646,12 @@ async fn api_group_template_job_retry(
                 Some(&format!("job={job_id}")),
             )
             .await;
-            Ok(api_ok(json!({ "job": form_group_apply::job_json(&job) })))
+            Ok(api_ok(
+                json!({ "ok": true, "job": form_group_apply::job_json(&job) }),
+            ))
+        }
+        Err(err) if err.contains("进行中") || err.contains("已变为") => {
+            Ok(api_error(StatusCode::CONFLICT, err))
         }
         Err(err) => Ok(api_error(StatusCode::BAD_REQUEST, err)),
     }
@@ -647,11 +681,13 @@ async fn api_group_forms_index(
         .filter(|q| !q.is_empty())
         .map(|q| q.chars().take(200).collect::<String>());
     if let Some(q) = q_filter.as_deref() {
+        let pattern = like_contains(&q.to_ascii_lowercase());
+        let lower = |expr: Expr| -> Expr { Func::lower(expr).into() };
         base = base.filter(
             Condition::any()
-                .add(forms::Column::Name.contains(q))
-                .add(forms::Column::Slug.contains(q))
-                .add(forms::Column::FormKey.contains(q)),
+                .add(lower(Expr::col(forms::Column::Name)).like(pattern.clone()))
+                .add(lower(Expr::col(forms::Column::Slug)).like(pattern.clone()))
+                .add(lower(Expr::col(forms::Column::FormKey)).like(pattern)),
         );
     }
     let total_base = base.clone();
@@ -675,16 +711,25 @@ async fn api_group_forms_index(
                 ),
         );
     }
-    let total_count = total_base.count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let mut query_rows = base
+    let pagination = if cursor_mode {
+        Value::Null
+    } else {
+        let total_count = total_base.count(&ctx.db).await?;
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+        base = base.offset(offset);
+        pagination_json(page, total_pages, total_count)
+    };
+    let mut rows = base
         .order_by_desc(forms::Column::CreatedAt)
-        .order_by_desc(forms::Column::Id);
-    if !cursor_mode {
-        query_rows = query_rows.offset(offset);
+        .order_by_desc(forms::Column::Id)
+        .limit(LIST_PAGE_SIZE + 1)
+        .all(&ctx.db)
+        .await?;
+    let has_more = (rows.len() as u64) > LIST_PAGE_SIZE;
+    if has_more {
+        rows.truncate(LIST_PAGE_SIZE as usize);
     }
-    let rows = query_rows.limit(50).all(&ctx.db).await?;
-    let next_cursor = if rows.len() == 50 {
+    let next_cursor = if has_more {
         rows.last()
             .map(|row| encode_cursor(row.created_at, &row.id))
     } else {
@@ -693,7 +738,7 @@ async fn api_group_forms_index(
     let forms_json: Vec<Value> = rows.into_iter().map(|form| form_json(&form)).collect();
     Ok(api_ok(json!({
         "forms": forms_json,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
         "next_cursor": next_cursor,
     })))
 }
@@ -965,12 +1010,7 @@ async fn api_group_submissions_index(
         .filter(|v| !v.is_empty())
         .map(|q| q.chars().take(200).collect::<String>());
     if let Some(q) = q_filter.as_deref() {
-        base = base.filter(
-            Condition::any()
-                .add(submissions::Column::Id.contains(q))
-                .add(submissions::Column::Ip.contains(q))
-                .add(submissions::Column::Notes.contains(q)),
-        );
+        base = base.filter(search_condition(q));
     }
 
     let total_base = base.clone();
@@ -995,31 +1035,43 @@ async fn api_group_submissions_index(
         );
     }
 
-    let total_count = total_base.count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let mut query_rows = base
+    let pagination = if cursor_mode {
+        Value::Null
+    } else {
+        let total_count = total_base.count(&ctx.db).await?;
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+        base = base.offset(offset);
+        pagination_json(page, total_pages, total_count)
+    };
+    let mut rows = base
         .order_by_desc(submissions::Column::CreatedAt)
-        .order_by_desc(submissions::Column::Id);
-    if !cursor_mode {
-        query_rows = query_rows.offset(offset);
+        .order_by_desc(submissions::Column::Id)
+        .limit(LIST_PAGE_SIZE + 1)
+        .all(&ctx.db)
+        .await?;
+    let has_more = (rows.len() as u64) > LIST_PAGE_SIZE;
+    if has_more {
+        rows.truncate(LIST_PAGE_SIZE as usize);
     }
-    let rows = query_rows.limit(50).all(&ctx.db).await?;
-    let next_cursor = if rows.len() == 50 {
+    let next_cursor = if has_more {
         rows.last()
             .map(|row| encode_cursor(row.created_at, &row.id))
     } else {
         None
     };
 
-    let page_form_ids: Vec<String> = rows.iter().map(|row| row.form_id.clone()).collect();
-    let page_forms = forms::Entity::find()
-        .filter(forms::Column::Id.is_in(page_form_ids))
-        .all(&ctx.db)
-        .await?;
-    let form_map: std::collections::HashMap<String, forms::Model> = page_forms
-        .into_iter()
-        .map(|form| (form.id.clone(), form))
-        .collect();
+    let form_map: std::collections::HashMap<String, forms::Model> = if rows.is_empty() {
+        HashMap::new()
+    } else {
+        let page_form_ids: Vec<String> = rows.iter().map(|row| row.form_id.clone()).collect();
+        forms::Entity::find()
+            .filter(forms::Column::Id.is_in(page_form_ids))
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|form| (form.id.clone(), form))
+            .collect()
+    };
 
     let items: Vec<Value> = rows
         .into_iter()
@@ -1051,7 +1103,7 @@ async fn api_group_submissions_index(
             "name": group.name,
         },
         "submissions": items,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
         "next_cursor": next_cursor,
     })))
 }

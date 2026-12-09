@@ -14,7 +14,7 @@ use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
 use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr};
-use sea_orm::{Condition, DatabaseConnection, FromQueryResult, Select, Statement};
+use sea_orm::{Condition, DatabaseConnection, FromQueryResult, Select, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use time::Duration as CookieDuration;
@@ -555,7 +555,10 @@ fn build_snippets(
     let submit_url = format!("{base}/api/forms/{slug}/submit");
     let results_url = format!("{base}/api/forms/{slug}/results");
 
-    let public_fields: Vec<&FieldDto> = fields.iter().filter(|f| !f.admin_only).collect();
+    let public_fields: Vec<&FieldDto> = fields
+        .iter()
+        .filter(|f| !f.admin_only && f.derived.is_none())
+        .collect();
 
     // This snippet is pasted into third-party pages, so every interpolated
     // value (labels, option text, names, action URL) must be HTML-escaped.
@@ -661,20 +664,38 @@ fn friendly_db_save_error(err: &DbErr) -> &'static str {
     }
 }
 
-pub(crate) fn pagination_meta(total_count: u64, page: u64) -> (u64, u64, u64) {
-    let total_pages = std::cmp::max(total_count.div_ceil(PAGE_SIZE), 1);
+pub(crate) fn pagination_meta_with_size(
+    total_count: u64,
+    page: u64,
+    page_size: u64,
+) -> (u64, u64, u64) {
+    let size = std::cmp::max(page_size, 1);
+    let total_pages = std::cmp::max(total_count.div_ceil(size), 1);
     let page = page.clamp(1, total_pages);
-    let offset = (page - 1) * PAGE_SIZE;
+    let offset = (page - 1) * size;
     (page, total_pages, offset)
 }
 
-pub(crate) fn pagination_json(page: u64, total_pages: u64, total_count: u64) -> Value {
+pub(crate) fn pagination_meta(total_count: u64, page: u64) -> (u64, u64, u64) {
+    pagination_meta_with_size(total_count, page, PAGE_SIZE)
+}
+
+pub(crate) fn pagination_json_with_size(
+    page: u64,
+    total_pages: u64,
+    total_count: u64,
+    page_size: u64,
+) -> Value {
     json!({
         "page": page,
         "total_pages": total_pages,
         "total_count": total_count,
-        "page_size": PAGE_SIZE,
+        "page_size": page_size,
     })
+}
+
+pub(crate) fn pagination_json(page: u64, total_pages: u64, total_count: u64) -> Value {
+    pagination_json_with_size(page, total_pages, total_count, PAGE_SIZE)
 }
 
 pub fn routes() -> Routes {
@@ -1098,55 +1119,58 @@ async fn api_password_update(
 // Forms
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize, Default)]
+struct FormsIndexQuery {
+    include_grouped: Option<bool>,
+}
+
 #[derive(Debug, FromQueryResult)]
-struct FormCountsRow {
+struct FormReviewCountRow {
     form_id: String,
-    total_count: i64,
-    unread_count: i64,
     review_count: i64,
 }
 
-async fn api_forms_index(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
+async fn api_forms_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<FormsIndexQuery>,
+) -> Result<Response> {
     if current_admin(&ctx, &jar).await.is_none() {
         return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     }
 
-    let form_list = forms::Entity::find()
+    let mut form_query = forms::Entity::find().filter(forms::Column::ArchivedAt.is_null());
+    if !query.include_grouped.unwrap_or(false) {
+        form_query = form_query.filter(forms::Column::GroupId.is_null());
+    }
+    let form_list = form_query
         .order_by_desc(forms::Column::CreatedAt)
         .all(&ctx.db)
         .await?;
 
-    // Single aggregate query replaces 3N per-form COUNT queries.
-    let counts_sql = Statement::from_string(
-        ctx.db.get_database_backend(),
-        r#"
-        SELECT
-            form_id,
-            CAST(COUNT(*) AS BIGINT) AS total_count,
-            CAST(COALESCE(SUM(CASE WHEN status = 'new' AND hook_status != 'rejected' THEN 1 ELSE 0 END), 0) AS BIGINT) AS unread_count,
-            CAST(COALESCE(SUM(CASE WHEN hook_status IN ('needs_review', 'error') THEN 1 ELSE 0 END), 0) AS BIGINT) AS review_count
-        FROM submissions
-        GROUP BY form_id
-        "#
-        .to_string(),
-    );
-    let counts_map: HashMap<String, (i64, i64, i64)> = FormCountsRow::find_by_statement(counts_sql)
-        .all(&ctx.db)
-        .await?
-        .into_iter()
-        .map(|row| {
-            (
-                row.form_id,
-                (row.total_count, row.unread_count, row.review_count),
-            )
-        })
-        .collect();
+    let form_ids: Vec<String> = form_list.iter().map(|form| form.id.clone()).collect();
+    let review_map: HashMap<String, i64> = if form_ids.is_empty() {
+        HashMap::new()
+    } else {
+        submissions::Entity::find()
+            .select_only()
+            .column(submissions::Column::FormId)
+            .column_as(Expr::col(submissions::Column::Id).count(), "review_count")
+            .filter(submissions::Column::FormId.is_in(form_ids))
+            .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
+            .group_by(submissions::Column::FormId)
+            .into_model::<FormReviewCountRow>()
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|row| (row.form_id, std::cmp::max(row.review_count, 0)))
+            .collect()
+    };
 
     let display_forms: Vec<Value> = form_list
         .into_iter()
         .map(|form| {
-            let (total_count, unread_count, review_count) =
-                counts_map.get(&form.id).copied().unwrap_or((0, 0, 0));
+            let review_count = review_map.get(&form.id).copied().unwrap_or(0);
             let settings = FormSettings::from_value(&form.settings);
             json!({
                 "id": form.id,
@@ -1154,12 +1178,14 @@ async fn api_forms_index(State(ctx): State<AppContext>, jar: CookieJar) -> Resul
                 "slug": form.slug,
                 "description": form.description.unwrap_or_default(),
                 "is_active": form.is_active,
+                "group_id": form.group_id,
+                "archived_at": form.archived_at,
                 "challenge_provider": settings.challenge_provider_id(),
                 "enabled_hooks_count": settings.enabled_hooks().count(),
                 "created_at": form.created_at,
                 "updated_at": form.updated_at,
-                "total_count": total_count,
-                "unread_count": unread_count,
+                "total_count": form.submission_count,
+                "unread_count": form.pending_count,
                 "review_count": review_count,
             })
         })
@@ -1552,7 +1578,7 @@ fn summarize_payload(schema: Option<&FormSchema>, payload: &Value) -> String {
 
 /// Case-insensitive `contains` pattern with LIKE metacharacters escaped, so a
 /// search term can never widen the match to the whole table.
-fn like_contains(needle: &str) -> LikeExpr {
+pub(crate) fn like_contains(needle: &str) -> LikeExpr {
     let escaped = needle
         .replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -1564,7 +1590,7 @@ fn like_contains(needle: &str) -> LikeExpr {
 ///
 /// Pushing this into SQL keeps the admin search path from loading thousands of
 /// rows (and copying every payload) into application memory.
-fn search_condition(needle: &str) -> Condition {
+pub(crate) fn search_condition(needle: &str) -> Condition {
     let pattern = like_contains(&needle.to_ascii_lowercase());
     let lower = |expr: Expr| -> Expr { Func::lower(expr).into() };
     Condition::any()
@@ -1716,14 +1742,14 @@ fn export_io_error(err: sea_orm::DbErr) -> std::io::Error {
 struct CsvCursor {
     db: DatabaseConnection,
     query: Select<submissions::Entity>,
-    field_names: Vec<String>,
+    fields: Vec<Field>,
     header: String,
     offset: u64,
     remaining: u64,
     first: bool,
 }
 
-fn csv_header_line(field_names: &[String]) -> String {
+fn csv_header_line(fields: &[Field]) -> String {
     let mut cols = vec![
         "id".to_string(),
         "created_at".to_string(),
@@ -1732,7 +1758,7 @@ fn csv_header_line(field_names: &[String]) -> String {
         "ip".to_string(),
         "notes".to_string(),
     ];
-    cols.extend(field_names.iter().cloned());
+    cols.extend(fields.iter().map(|f| f.name.clone()));
     let mut line = String::from("\u{FEFF}");
     line.push_str(
         &cols
@@ -1745,7 +1771,7 @@ fn csv_header_line(field_names: &[String]) -> String {
     line
 }
 
-fn csv_row_line(row: &submissions::Model, field_names: &[String]) -> String {
+fn csv_row_line(row: &submissions::Model, fields: &[Field]) -> String {
     let payload_map = row.payload.as_object();
     let mut cols = vec![
         row.id.clone(),
@@ -1755,16 +1781,23 @@ fn csv_row_line(row: &submissions::Model, field_names: &[String]) -> String {
         row.ip.clone().unwrap_or_default(),
         row.notes.clone().unwrap_or_default(),
     ];
-    for fname in field_names {
-        let val = payload_map
-            .and_then(|m| m.get(fname))
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                Value::Bool(b) => b.to_string(),
-                Value::Null => String::new(),
-                other => other.to_string(),
-            })
-            .unwrap_or_default();
+    for field in fields {
+        let val = if field.derived.is_some() {
+            payload_map
+                .and_then(|m| crate::services::schema::derived_value(field, m))
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_default()
+        } else {
+            payload_map
+                .and_then(|m| m.get(&field.name))
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default()
+        };
         cols.push(val);
     }
     let mut line = cols
@@ -1779,15 +1812,15 @@ fn csv_row_line(row: &submissions::Model, field_names: &[String]) -> String {
 fn csv_export_stream(
     db: DatabaseConnection,
     query: Select<submissions::Entity>,
-    field_names: Vec<String>,
+    fields: Vec<Field>,
     rows: u64,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    let header = csv_header_line(&field_names);
+    let header = csv_header_line(&fields);
     try_unfold(
         CsvCursor {
             db,
             query,
-            field_names,
+            fields,
             header,
             offset: 0,
             remaining: rows,
@@ -1820,7 +1853,7 @@ fn csv_export_stream(
                 cursor.first = false;
             }
             for row in &batch {
-                chunk.push_str(&csv_row_line(row, &cursor.field_names));
+                chunk.push_str(&csv_row_line(row, &cursor.fields));
             }
             cursor.offset += batch.len() as u64;
             cursor.remaining = cursor.remaining.saturating_sub(batch.len() as u64);
@@ -1992,10 +2025,10 @@ async fn api_submissions_export(
         ));
     }
 
-    let field_names: Vec<String> = parse_schema(&form.schema)
-        .map(|s| s.fields.into_iter().map(|f| f.name).collect())
+    let fields: Vec<Field> = parse_schema(&form.schema)
+        .map(|s| s.fields)
         .unwrap_or_default();
-    let stream = csv_export_stream(ctx.db.clone(), base, field_names, export_rows);
+    let stream = csv_export_stream(ctx.db.clone(), base, fields, export_rows);
     Ok(download_response(
         Body::from_stream(stream),
         "text/csv; charset=utf-8",
@@ -2051,29 +2084,29 @@ async fn api_submissions_bulk(
     let action = body.action.trim();
     match action {
         _ if crate::services::statuses::allowed(&settings, action) => {
+            let tx = ctx.db.begin().await?;
+            let now = Utc::now();
             let pending_before = submissions::Entity::find()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
                 .filter(submissions::Column::Status.eq("new"))
-                .count(&ctx.db)
+                .count(&tx)
                 .await? as i64;
             let result = submissions::Entity::update_many()
                 .col_expr(submissions::Column::Status, Expr::value(action.to_string()))
-                .col_expr(submissions::Column::UpdatedAt, Expr::value(Utc::now()))
-                .col_expr(
-                    submissions::Column::StatusUpdatedAt,
-                    Expr::value(Some(Utc::now())),
-                )
+                .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+                .col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)))
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
-                .exec(&ctx.db)
+                .exec(&tx)
                 .await?;
             let pending_after = if action == "new" {
                 result.rows_affected as i64
             } else {
                 0
             };
-            form_counters::adjust_pending(&ctx.db, &form_id, pending_after - pending_before).await;
+            form_counters::adjust_pending(&tx, &form_id, pending_after - pending_before).await;
+            tx.commit().await?;
             audit(
                 &ctx,
                 &admin.id,
@@ -2135,40 +2168,39 @@ async fn api_submissions_bulk(
             .await;
         }
         "delete" => {
-            let total_before = submissions::Entity::find()
-                .filter(submissions::Column::FormId.eq(&form_id))
-                .filter(submissions::Column::Id.is_in(ids.clone()))
-                .count(&ctx.db)
-                .await? as i64;
+            let tx = ctx.db.begin().await?;
             let pending_before = submissions::Entity::find()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
                 .filter(submissions::Column::Status.eq("new"))
-                .count(&ctx.db)
+                .count(&tx)
                 .await? as i64;
             email_outbox::Entity::delete_many()
                 .filter(email_outbox::Column::FormId.eq(&form_id))
                 .filter(email_outbox::Column::SubmissionId.is_in(ids.clone()))
-                .exec(&ctx.db)
+                .exec(&tx)
                 .await?;
             hook_jobs::Entity::delete_many()
                 .filter(hook_jobs::Column::FormId.eq(&form_id))
                 .filter(hook_jobs::Column::SubmissionId.is_in(ids.clone()))
-                .exec(&ctx.db)
+                .exec(&tx)
                 .await?;
-            submissions::Entity::delete_many()
+            let deleted = submissions::Entity::delete_many()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
-                .exec(&ctx.db)
+                .exec(&tx)
                 .await?;
-            form_counters::adjust_counts(&ctx.db, &form_id, -total_before, -pending_before).await;
+            let deleted_total = deleted.rows_affected as i64;
+            let deleted_pending = std::cmp::min(pending_before, deleted_total);
+            form_counters::adjust_counts(&tx, &form_id, -deleted_total, -deleted_pending).await;
+            tx.commit().await?;
             audit(
                 &ctx,
                 &admin.id,
                 "bulk_delete",
                 "form",
                 Some(&form_id),
-                Some(&format!("count={}", ids.len())),
+                Some(&format!("count={deleted_total}")),
             )
             .await;
         }
@@ -2638,10 +2670,12 @@ async fn api_submission_delete(
         .filter(hook_jobs::Column::SubmissionId.eq(&id))
         .exec(&ctx.db)
         .await?;
-    submissions::Entity::delete_by_id(id.clone())
+    let deleted = submissions::Entity::delete_by_id(id.clone())
         .exec(&ctx.db)
         .await?;
-    form_counters::on_submission_deleted(&ctx.db, &form_id, existing.status == "new").await;
+    if deleted.rows_affected > 0 {
+        form_counters::on_submission_deleted(&ctx.db, &form_id, existing.status == "new").await;
+    }
     audit(&ctx, &admin.id, "delete", "submission", Some(&id), None).await;
     Ok(api_ok(json!({ "ok": true, "form_id": form_id })))
 }

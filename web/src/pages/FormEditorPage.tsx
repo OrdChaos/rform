@@ -206,6 +206,10 @@ function FormEditor({ id }: { id: string | undefined }) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (groupId) {
+      setError('组内表单由表单组模板统一管理，请前往表单组修改');
+      return;
+    }
     if (!ready) {
       setError('表单配置尚未成功加载，已阻止保存以避免覆盖错误的数据');
       return;
@@ -226,6 +230,7 @@ function FormEditor({ id }: { id: string | undefined }) {
         options: field.options,
         admin_only: field.admin_only,
         public: field.admin_only ? false : field.public,
+        ...(field.derived ? { derived: field.derived } : {}),
       })),
       settings: {
         challenge_provider: challengeProvider,
@@ -272,7 +277,7 @@ function FormEditor({ id }: { id: string | undefined }) {
   };
 
   const handleDelete = async () => {
-    if (!id || !ready) return;
+    if (!id || !ready || groupId) return;
     if (!window.confirm(`确定彻底删除表单「${name || slug}」及其所有提交记录和队列任务？此操作不可恢复。`)) {
       return;
     }
@@ -363,12 +368,14 @@ function FormEditor({ id }: { id: string | undefined }) {
         <div className="alert alert-warn">
           <AlertTriangle size={16} />
           <span>
-            该表单由表单组模板管理：字段、状态、Hook/Cap/通知等设置请在表单组的「模板」中修改；此处仅可查看。
+            该表单由表单组模板管理：字段、状态、Hook/Cap/通知等设置请在表单组的「模板」中修改；此处仅可查看。{' '}
+            <Link to={`/admin/form-groups/${encodeURIComponent(groupId)}`}>前往表单组</Link>
           </span>
         </div>
       )}
 
       <form className="form-stack" onSubmit={handleSubmit}>
+        <fieldset className="readonly-fieldset" disabled={Boolean(groupId)}>
         <section className="card">
           <div className="card-header">
             <div>
@@ -465,6 +472,14 @@ function FormEditor({ id }: { id: string | undefined }) {
                           placeholder="name"
                           onChange={(e) => updateField(index, { name: e.target.value })}
                         />
+                        {field.derived && (
+                          <div className="cell-sub mono">
+                            派生 ← {field.derived.from}
+                            {field.derived.digest && field.derived.digest !== 'none'
+                              ? ` (${field.derived.digest}/${field.derived.encoding || 'hex'})`
+                              : ''}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <input
@@ -478,6 +493,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                         <select
                           className="select select-sm"
                           value={field.type}
+                          disabled={Boolean(field.derived)}
                           onChange={(e) =>
                             updateField(index, { type: e.target.value as FieldItem['type'] })
                           }
@@ -494,6 +510,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                         <input
                           type="checkbox"
                           checked={field.required}
+                          disabled={Boolean(field.derived)}
                           aria-label={`字段 ${field.name || '(未命名)'} 必填`}
                           onChange={(e) => updateField(index, { required: e.target.checked })}
                         />
@@ -502,6 +519,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                         <input
                           type="checkbox"
                           checked={field.admin_only}
+                          disabled={Boolean(field.derived)}
                           aria-label={`字段 ${field.name || '(未命名)'} 仅管理员`}
                           onChange={(e) => {
                             const adminOnly = e.target.checked;
@@ -865,16 +883,19 @@ function FormEditor({ id }: { id: string | undefined }) {
               allowedHosts={session?.server.hook_allowed_hosts ?? []}
             />
           </div>
+        </section>
+        </fieldset>
+        <div className="card">
           <div className="card-footer">
-            <Link to="/admin/forms" className="btn">
-              返回列表
+            <Link to={groupId ? `/admin/form-groups/${encodeURIComponent(groupId)}` : '/admin/forms'} className="btn">
+              {groupId ? '返回表单组' : '返回列表'}
             </Link>
             <button type="submit" className="btn btn-primary" disabled={saving || !ready || Boolean(groupId)}>
               <Save size={15} />
               <span>{saving ? '保存中...' : isNew ? '创建表单' : '保存配置'}</span>
             </button>
           </div>
-        </section>
+        </div>
       </form>
 
       {!isNew && snippets && (

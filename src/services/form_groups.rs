@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -117,9 +117,13 @@ pub fn validate_template_settings(settings: &mut FormSettings) -> Result<(), Str
 ///
 /// `existing` is `None` when creating a form (everything is seeded) and
 /// `Some(form.schema)` when applying a template update.
+/// `previous` is the template the group is migrating from; any field marked
+/// `follow` in `previous` and absent from `template` is removed from the form,
+/// while removed `seedonce` or legacy fields are preserved.
 pub fn resolve_schema(
     template: &GroupTemplate,
     existing: Option<&Value>,
+    previous: Option<&GroupTemplate>,
 ) -> Result<(Value, FormSchema), String> {
     let existing_fields = match existing {
         Some(value) => parse_schema(value)?.fields,
@@ -130,6 +134,15 @@ pub fn resolve_schema(
         .cloned()
         .map(|field| (field.name.clone(), field))
         .collect();
+    let previous_follow: HashSet<&str> = previous
+        .map(|prev| {
+            prev.fields
+                .iter()
+                .filter(|field| field.sync == SYNC_FOLLOW)
+                .map(|field| field.field.name.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut fields: Vec<Field> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -145,10 +158,10 @@ pub fn resolve_schema(
         seen.insert(field.name.clone());
         fields.push(field);
     }
-    // Fields that are not in the template anymore (removed seedonce / legacy)
-    // are kept on the form.
+    // Keep removed seedonce / legacy fields on existing forms, but drop fields
+    // that were explicitly `follow` in the previous template version.
     for field in existing_fields {
-        if !seen.contains(&field.name) {
+        if !seen.contains(&field.name) && !previous_follow.contains(field.name.as_str()) {
             fields.push(field);
         }
     }
@@ -276,7 +289,7 @@ pub async fn create_form(
 
     let mut template = GroupTemplate::from_value(&group.template)?;
     template.validate()?;
-    let (schema_value, _) = resolve_schema(&template, None)?;
+    let (schema_value, _) = resolve_schema(&template, None, None)?;
 
     let name = validate_form_name(name.unwrap_or(form_key))?;
     let slug = match slug.map(str::trim).filter(|value| !value.is_empty()) {
@@ -401,24 +414,44 @@ pub async fn apply_template(
     let mut template = GroupTemplate::from_value(template_value)?;
     template.validate()?;
 
+    if crate::services::form_group_apply::active_job(db, &group.id)
+        .await?
+        .is_some()
+    {
+        return Err("该表单组已有进行中的模板应用任务".to_string());
+    }
+
     let old_template = GroupTemplate::from_value(&group.template)?;
     let diff = diff_templates(&old_template, &template);
 
     let tx = db.begin().await.map_err(|e| e.to_string())?;
     let version = group.template_version + 1;
     let now = Utc::now();
+    let template_json = template.to_value();
+    let settings_json = template.settings.to_value();
 
-    let mut group_active: form_groups::ActiveModel = group.clone().into();
-    group_active.template = Set(template.to_value());
-    group_active.template_version = Set(version);
-    group_active.updated_at = Set(now);
-    group_active.update(&tx).await.map_err(|e| e.to_string())?;
+    let updated_group = form_groups::Entity::update_many()
+        .col_expr(
+            form_groups::Column::Template,
+            Expr::value(template_json.clone()),
+        )
+        .col_expr(form_groups::Column::TemplateVersion, Expr::value(version))
+        .col_expr(form_groups::Column::UpdatedAt, Expr::value(now))
+        .filter(form_groups::Column::Id.eq(group.id.clone()))
+        .filter(form_groups::Column::TemplateVersion.eq(group.template_version))
+        .filter(form_groups::Column::DeletedAt.is_null())
+        .exec(&tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    if updated_group.rows_affected == 0 {
+        return Err("表单组模板已被其他操作更新，请刷新后重试".to_string());
+    }
 
     form_group_template_versions::Entity::insert(form_group_template_versions::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         group_id: Set(group.id.clone()),
         version: Set(version),
-        template: Set(template.to_value()),
+        template: Set(template_json.clone()),
         created_by: Set(admin_id.to_string()),
         created_at: Set(now),
     })
@@ -433,15 +466,28 @@ pub async fn apply_template(
         .await
         .map_err(|e| e.to_string())?;
     let mut updated = 0u64;
+    let mut unchanged_ids = Vec::new();
     for form in group_forms {
-        let (schema_value, _) = resolve_schema(&template, Some(&form.schema))?;
-        let mut active: forms::ActiveModel = form.into();
-        active.schema = Set(schema_value);
-        active.settings = Set(template.settings.to_value());
-        active.template_version = Set(Some(version));
-        active.updated_at = Set(now);
-        active.update(&tx).await.map_err(|e| e.to_string())?;
+        let (schema_value, _) = resolve_schema(&template, Some(&form.schema), Some(&old_template))?;
+        if form.schema == schema_value && form.settings == settings_json {
+            unchanged_ids.push(form.id);
+        } else {
+            let mut active: forms::ActiveModel = form.into();
+            active.schema = Set(schema_value);
+            active.settings = Set(settings_json.clone());
+            active.template_version = Set(Some(version));
+            active.updated_at = Set(now);
+            active.update(&tx).await.map_err(|e| e.to_string())?;
+        }
         updated += 1;
+    }
+    if !unchanged_ids.is_empty() {
+        forms::Entity::update_many()
+            .col_expr(forms::Column::TemplateVersion, Expr::value(Some(version)))
+            .filter(forms::Column::Id.is_in(unchanged_ids))
+            .exec(&tx)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -450,7 +496,7 @@ pub async fn apply_template(
         "version": version,
         "forms_updated": updated,
         "diff": diff,
-        "template": template.to_value(),
+        "template": template_json,
     }))
 }
 
@@ -486,7 +532,7 @@ mod tests {
     fn follow_fields_update_and_seedonce_fields_stay() {
         let mut template = template();
         template.validate().unwrap();
-        let (schema, _) = resolve_schema(&template, None).unwrap();
+        let (schema, _) = resolve_schema(&template, None, None).unwrap();
 
         // Simulate a previous form where seedonce "note" was customized.
         let mut existing = schema.clone();
@@ -495,10 +541,38 @@ mod tests {
         let mut updated = template.clone();
         updated.fields[0].field.label = "昵称（新）".to_string();
         updated.fields[3].field.label = "备注（模板改了）".to_string();
-        let (resolved, _) = resolve_schema(&updated, Some(&existing)).unwrap();
+        let (resolved, _) = resolve_schema(&updated, Some(&existing), Some(&template)).unwrap();
 
         assert_eq!(resolved["fields"][0]["label"], "昵称（新）");
         assert_eq!(resolved["fields"][3]["label"], "自定义备注");
+    }
+
+    #[test]
+    fn removed_follow_field_is_dropped_while_removed_seedonce_field_stays() {
+        let mut old_template = template();
+        old_template.validate().unwrap();
+        let (existing, _) = resolve_schema(&old_template, None, None).unwrap();
+
+        // Remove `avatar` (follow) and `note` (seedonce) from the new template.
+        let mut new_template = old_template.clone();
+        new_template
+            .fields
+            .retain(|f| f.field.name != "avatar" && f.field.name != "note");
+        new_template.validate().unwrap();
+
+        let (_, resolved) =
+            resolve_schema(&new_template, Some(&existing), Some(&old_template)).unwrap();
+        let names: Vec<&str> = resolved.fields.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"nick"));
+        assert!(names.contains(&"email"));
+        assert!(
+            !names.contains(&"avatar"),
+            "removed follow field must be dropped from existing forms"
+        );
+        assert!(
+            names.contains(&"note"),
+            "removed seedonce field must be preserved on existing forms"
+        );
     }
 
     #[test]

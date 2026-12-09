@@ -257,6 +257,9 @@ pub async fn manual_decision(
     if !mapped.is_empty() && crate::services::statuses::allowed(&settings, mapped) {
         new_status = mapped.to_string();
         active.status = Set(mapped.to_string());
+        if new_status != old_status {
+            active.status_updated_at = Set(Some(now));
+        }
     }
     active.updated_at = Set(now);
     active.update(db).await.map_err(|e| e.to_string())?;
@@ -614,7 +617,11 @@ async fn aggregate_submission(
                 active.status = Set(mapped.to_string());
             }
         }
-        active.updated_at = Set(Utc::now());
+        let now = Utc::now();
+        if new_status != old_status {
+            active.status_updated_at = Set(Some(now));
+        }
+        active.updated_at = Set(now);
         active.update(db).await.map_err(|e| e.to_string())?;
         if new_status != old_status {
             let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
