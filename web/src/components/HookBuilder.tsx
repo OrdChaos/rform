@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
 import type { HookConfig } from '../lib/types';
 
@@ -7,6 +7,62 @@ interface Props {
   onChange: (next: HookConfig[]) => void;
   challengeProvider: string;
   allowedHosts: string[];
+}
+
+const HOOK_TYPES = new Set<string>(['http_json', 'openai_compatible']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strictly validate one parsed JSON element before it can reach React state.
+ * Anything malformed rejects the whole paste/input instead of white-screening.
+ */
+function validateHookItem(value: unknown, index: number): HookConfig {
+  const where = `第 ${index + 1} 个 Hook`;
+  if (!isPlainObject(value)) {
+    throw new Error(`${where} 必须是对象`);
+  }
+  const { id, type, enabled, required, timeout_ms, max_attempts, config } = value;
+  if (typeof id !== 'string' || id.trim() === '') {
+    throw new Error(`${where} 的 id 必须是非空字符串`);
+  }
+  if (typeof type !== 'string' || !HOOK_TYPES.has(type)) {
+    throw new Error(`${where} 的 type 必须是 http_json 或 openai_compatible`);
+  }
+  if (typeof enabled !== 'boolean') {
+    throw new Error(`${where} 的 enabled 必须是布尔值`);
+  }
+  if (typeof required !== 'boolean') {
+    throw new Error(`${where} 的 required 必须是布尔值`);
+  }
+  if (typeof timeout_ms !== 'number' || !Number.isFinite(timeout_ms)) {
+    throw new Error(`${where} 的 timeout_ms 必须是数字`);
+  }
+  if (typeof max_attempts !== 'number' || !Number.isFinite(max_attempts)) {
+    throw new Error(`${where} 的 max_attempts 必须是数字`);
+  }
+  if (!isPlainObject(config)) {
+    throw new Error(`${where} 的 config 必须是对象`);
+  }
+  return {
+    id: id.trim(),
+    type: type as HookConfig['type'],
+    enabled,
+    required,
+    timeout_ms,
+    max_attempts,
+    config,
+  };
+}
+
+function parseHooksJson(value: string): HookConfig[] {
+  const parsed: unknown = JSON.parse(value);
+  if (!Array.isArray(parsed)) {
+    throw new Error('Hook JSON 必须是数组');
+  }
+  return parsed.map((item, index) => validateHookItem(item, index));
 }
 
 function defaultLlmHook(index: number): HookConfig {
@@ -65,8 +121,12 @@ function sendFieldsStr(obj: Record<string, unknown>): string {
 export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }: Props) {
   const [rawJson, setRawJson] = useState(() => JSON.stringify(hooks, null, 2));
   const [jsonError, setJsonError] = useState('');
+  const textareaFocused = useRef(false);
 
+  // Sync from props only on external changes; never while the user is editing,
+  // otherwise the formatted JSON would rewrite the textarea on each keystroke.
   useEffect(() => {
+    if (textareaFocused.current) return;
     setRawJson(JSON.stringify(hooks, null, 2));
     setJsonError('');
   }, [hooks]);
@@ -125,16 +185,18 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
       return;
     }
     try {
-      const parsed = JSON.parse(trimmed);
-      if (!Array.isArray(parsed)) {
-        setJsonError('Hook JSON 必须是数组');
-        return;
-      }
+      const next = parseHooksJson(trimmed);
       setJsonError('');
-      onChange(parsed as HookConfig[]);
+      onChange(next);
     } catch (e) {
-      setJsonError(`JSON 解析失败：${e instanceof Error ? e.message : String(e)}`);
+      // Reject the whole input and keep the previous hooks untouched.
+      setJsonError(`Hook JSON 无效：${e instanceof Error ? e.message : String(e)}`);
     }
+  };
+
+  const resetRawJson = () => {
+    setRawJson(JSON.stringify(hooks, null, 2));
+    setJsonError('');
   };
 
   return (
@@ -248,6 +310,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                     <label>超时（毫秒，500 - 30000）</label>
                     <input
                       type="number"
+                      inputMode="numeric"
                       min={500}
                       max={30000}
                       step={500}
@@ -264,6 +327,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                     <label>最大重试次数（1 - 10）</label>
                     <input
                       type="number"
+                      inputMode="numeric"
                       min={1}
                       max={10}
                       className="input input-sm"
@@ -309,6 +373,7 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
                         <label>Max Tokens（64 - 1024）</label>
                         <input
                           type="number"
+                          inputMode="numeric"
                           min={64}
                           max={1024}
                           className="input input-sm"
@@ -382,10 +447,22 @@ export function HookBuilder({ hooks, onChange, challengeProvider, allowedHosts }
           <textarea
             className="textarea textarea-mono"
             rows={8}
+            aria-label="Hook 原始 JSON"
             value={rawJson}
+            onFocus={() => {
+              textareaFocused.current = true;
+            }}
+            onBlur={() => {
+              textareaFocused.current = false;
+            }}
             onChange={(e) => applyRawJson(e.target.value)}
           />
           {jsonError && <div className="alert alert-danger">{jsonError}</div>}
+          <div className="page-actions">
+            <button type="button" className="btn btn-sm" onClick={resetRawJson}>
+              重置为当前配置
+            </button>
+          </div>
         </div>
       </details>
     </div>

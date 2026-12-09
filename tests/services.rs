@@ -209,3 +209,38 @@ fn checkbox_requires_explicit_consent() {
     let sanitized2 = validate_and_sanitize_payload(&schema, &checked_form).expect("html checkbox");
     assert_eq!(sanitized2.get("consent"), Some(&Value::Bool(true)));
 }
+
+#[test]
+fn fields_are_not_public_results_visible_by_default() {
+    let value = json!({
+        "fields": [
+            {"name": "email", "label": "Email", "type": "email", "required": false},
+            {"name": "message", "label": "Message", "type": "text", "required": false, "public": true}
+        ]
+    });
+    let schema = parse_schema(&value).expect("schema");
+    assert!(!schema.fields[0].public, "public must default to false");
+    assert!(schema.fields[1].public);
+
+    let mut input = Map::new();
+    input.insert(
+        "email".to_string(),
+        Value::String("a@example.com".to_string()),
+    );
+    input.insert("message".to_string(), Value::String("hello".to_string()));
+    let sanitized = validate_and_sanitize_payload(&schema, &input).expect("valid");
+    // The visibility flag is schema metadata; submission storage keeps the value.
+    assert_eq!(sanitized.get("email").unwrap(), "a@example.com");
+}
+
+#[test]
+fn form_settings_parse_failure_falls_back_to_safe_defaults() {
+    // Invalid status entries make the whole settings object unparsable; the
+    // fallback must at least keep public_results disabled.
+    let settings = rform::services::settings::FormSettings::from_value(&json!({
+        "statuses": "not-an-array",
+        "public_results": true
+    }));
+    assert!(!settings.public_results);
+    assert!(settings.hooks.is_empty());
+}

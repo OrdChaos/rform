@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { CheckCircle2, RotateCw, Save, Trash2, XCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -16,13 +16,22 @@ function toAdminFieldMap(fields: AdminFieldItem[] | undefined): Record<string, u
   return Object.fromEntries((fields ?? []).map((field) => [field.name, field.value]));
 }
 
+/**
+ * Route-param wrapper: remounting on `id` guarantees that no detail, notes,
+ * status or payload from submission A can ever be shown/patched for B.
+ */
 export function SubmissionDetailPage() {
   const { id } = useParams<{ id: string }>();
+  return <SubmissionDetail key={id ?? 'missing'} id={id} />;
+}
+
+function SubmissionDetail({ id }: { id: string | undefined }) {
   const navigate = useNavigate();
   const { notify } = useAuth();
+  const reqRef = useRef(0);
 
-  const cacheKey = `sub:${id}`;
-  const cached = getCached<SubmissionDetailResponse>(cacheKey);
+  const cacheKey = id ? `sub:${id}` : '';
+  const cached = cacheKey ? getCached<SubmissionDetailResponse>(cacheKey) : undefined;
   const [detail, setDetail] = useState<SubmissionDetailResponse | null>(cached ?? null);
   const [loading, setLoading] = useState(!cached);
   const [error, setError] = useState('');
@@ -36,37 +45,57 @@ export function SubmissionDetailPage() {
   const [hookBusy, setHookBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  const applyDetail = useCallback(
-    (res: SubmissionDetailResponse) => {
-      setDetail(res);
-      setStatus(res.submission.status);
-      setNotes(res.submission.notes);
-      setAdminFieldValues(toAdminFieldMap(res.admin_fields));
-      setCached(cacheKey, res);
+  const applyDetail = useCallback((res: SubmissionDetailResponse) => {
+    setDetail(res);
+    setStatus(res.submission.status);
+    setNotes(res.submission.notes);
+    setAdminFieldValues(toAdminFieldMap(res.admin_fields));
+    setCached(`sub:${res.submission.id}`, res);
+  }, []);
+
+  const load = useCallback(
+    async (submissionId: string, signal?: AbortSignal) => {
+      const reqId = ++reqRef.current;
+      setError('');
+      try {
+        const res = await apiFetch<SubmissionDetailResponse>(
+          `/api/admin/submissions/${encodeURIComponent(submissionId)}`,
+          { signal }
+        );
+        if (signal?.aborted || reqId !== reqRef.current) return;
+        applyDetail(res);
+      } catch (err) {
+        if (signal?.aborted || reqId !== reqRef.current) return;
+        setError(err instanceof Error ? err.message : '加载提交详情失败');
+      } finally {
+        if (reqId === reqRef.current && !signal?.aborted) setLoading(false);
+      }
     },
-    [cacheKey]
+    [applyDetail]
   );
 
-  const load = useCallback(async () => {
-    if (!id) return;
-    setError('');
-    try {
-      const res = await apiFetch<SubmissionDetailResponse>(`/api/admin/submissions/${id}`);
-      applyDetail(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加载提交详情失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [id, applyDetail]);
-
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (!id) {
+      setLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    void load(id, controller.signal);
+    return () => controller.abort();
+  }, [id, load]);
+
+  const retry = () => {
+    if (!id) return;
+    setLoading(!detail);
+    void load(id);
+  };
+
+  // Only allow mutating the record that is actually loaded for this route.
+  const ready = Boolean(id) && detail?.submission.id === id;
 
   const handleSave = async (e: FormEvent, goBack = false) => {
     e.preventDefault();
-    if (!id || !detail) return;
+    if (!id || !detail || !ready) return;
     setSaving(true);
     try {
       const hasAdminFields = (detail.admin_fields ?? []).length > 0;
@@ -74,16 +103,16 @@ export function SubmissionDetailPage() {
       if (hasAdminFields) {
         body.payload = adminFieldValues;
       }
-      const res = await apiFetch<SubmissionDetailResponse>(`/api/admin/submissions/${id}`, {
-        method: 'PATCH',
-        body,
-      });
+      const res = await apiFetch<SubmissionDetailResponse>(
+        `/api/admin/submissions/${encodeURIComponent(id)}`,
+        { method: 'PATCH', body }
+      );
       applyDetail(res);
       invalidateCache(`subs:${detail.form.id}:`);
       invalidateCache('forms:');
       notify('已保存状态与备注');
       if (goBack) {
-        navigate(`/admin/forms/${detail.form.id}/submissions`);
+        navigate(`/admin/forms/${encodeURIComponent(detail.form.id)}/submissions`);
       }
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '保存失败', 'danger');
@@ -93,13 +122,13 @@ export function SubmissionDetailPage() {
   };
 
   const handleHookDecision = async (decision: 'approve' | 'reject' | 'retry') => {
-    if (!id || !detail) return;
+    if (!id || !detail || !ready) return;
     setHookBusy(true);
     try {
-      const res = await apiFetch<SubmissionDetailResponse>(`/api/admin/submissions/${id}/hook`, {
-        method: 'POST',
-        body: { decision },
-      });
+      const res = await apiFetch<SubmissionDetailResponse>(
+        `/api/admin/submissions/${encodeURIComponent(id)}/hook`,
+        { method: 'POST', body: { decision } }
+      );
       applyDetail(res);
       invalidateCache(`subs:${detail.form.id}:`);
       invalidateCache('forms:');
@@ -119,16 +148,18 @@ export function SubmissionDetailPage() {
   };
 
   const handleDelete = async () => {
-    if (!id || !detail) return;
+    if (!id || !detail || !ready) return;
     if (!window.confirm('确定彻底删除这条提交记录？此操作不可恢复。')) return;
     setDeleting(true);
     try {
-      await apiFetch(`/api/admin/submissions/${id}`, { method: 'DELETE' });
-      invalidateCache(cacheKey);
+      await apiFetch(`/api/admin/submissions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      invalidateCache(`sub:${id}`);
       invalidateCache(`subs:${detail.form.id}:`);
       invalidateCache('forms:');
       notify('提交记录已删除');
-      navigate(`/admin/forms/${detail.form.id}/submissions`, { replace: true });
+      navigate(`/admin/forms/${encodeURIComponent(detail.form.id)}/submissions`, {
+        replace: true,
+      });
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '删除失败', 'danger');
     } finally {
@@ -136,7 +167,7 @@ export function SubmissionDetailPage() {
     }
   };
 
-  if (loading) {
+  if (loading && !detail) {
     return (
       <div className="card">
         <div className="skeleton-stack">
@@ -148,11 +179,14 @@ export function SubmissionDetailPage() {
     );
   }
 
-  if (error || !detail) {
+  if (!detail) {
     return (
       <div className="form-stack">
         <div className="alert alert-danger">{error || '提交记录不存在'}</div>
-        <div>
+        <div className="page-actions">
+          <button type="button" className="btn btn-primary" onClick={retry}>
+            重试
+          </button>
           <Link to="/admin/forms" className="btn">
             返回表单列表
           </Link>
@@ -170,7 +204,9 @@ export function SubmissionDetailPage() {
           <div className="breadcrumb">
             <Link to="/admin/forms">表单</Link>
             <span>/</span>
-            <Link to={`/admin/forms/${form.id}/submissions`}>{form.name}</Link>
+            <Link to={`/admin/forms/${encodeURIComponent(form.id)}/submissions`}>
+              {form.name}
+            </Link>
             <span>/</span>
             <span className="mono">{submission.id.slice(0, 8)}</span>
           </div>
@@ -185,11 +221,19 @@ export function SubmissionDetailPage() {
           </h1>
         </div>
         <div className="page-actions">
-          <Link to={`/admin/forms/${form.id}/submissions`} className="btn">
+          <Link to={`/admin/forms/${encodeURIComponent(form.id)}/submissions`} className="btn">
             返回收件箱
           </Link>
         </div>
       </div>
+
+      {error && <div className="alert alert-danger">{error}</div>}
+
+      {!ready && (
+        <div className="alert alert-warn">
+          当前记录的 ID 与路由不一致，已禁用保存操作。请重新加载页面。
+        </div>
+      )}
 
       <div className="detail-grid">
         <div className="detail-col">
@@ -349,14 +393,14 @@ export function SubmissionDetailPage() {
                 />
               </div>
               <div className="page-actions">
-                <button type="submit" className="btn btn-primary" disabled={saving}>
+                <button type="submit" className="btn btn-primary" disabled={saving || !ready}>
                   <Save size={14} />
                   <span>{saving ? '保存中...' : '保存'}</span>
                 </button>
                 <button
                   type="button"
                   className="btn"
-                  disabled={saving}
+                  disabled={saving || !ready}
                   onClick={(e) => void handleSave(e, true)}
                 >
                   保存并返回
@@ -378,7 +422,7 @@ export function SubmissionDetailPage() {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={hookBusy}
+                    disabled={hookBusy || !ready}
                     onClick={() => void handleHookDecision('approve')}
                   >
                     <CheckCircle2 size={14} />
@@ -387,7 +431,7 @@ export function SubmissionDetailPage() {
                   <button
                     type="button"
                     className="btn btn-sm btn-danger"
-                    disabled={hookBusy}
+                    disabled={hookBusy || !ready}
                     onClick={() => void handleHookDecision('reject')}
                   >
                     <XCircle size={14} />
@@ -397,7 +441,7 @@ export function SubmissionDetailPage() {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={hookBusy}
+                      disabled={hookBusy || !ready}
                       onClick={() => void handleHookDecision('retry')}
                     >
                       <RotateCw size={14} />
@@ -463,7 +507,7 @@ export function SubmissionDetailPage() {
               <button
                 type="button"
                 className="btn btn-sm btn-danger"
-                disabled={deleting}
+                disabled={deleting || !ready}
                 onClick={() => void handleDelete()}
               >
                 <Trash2 size={13} />

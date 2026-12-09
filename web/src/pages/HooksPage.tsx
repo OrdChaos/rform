@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { RefreshCw, RotateCw } from 'lucide-react';
-import { Pagination } from '../components/Pagination';
+import { Pagination, PaginationFallback } from '../components/Pagination';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../lib/api';
 import {
@@ -9,6 +9,7 @@ import {
   HOOK_STATUS_OPTIONS,
   hookStatusBadgeClass,
   hookStatusLabel,
+  parsePageParam,
 } from '../lib/format';
 import type { HookQueueRow, Pagination as PaginationMeta } from '../lib/types';
 
@@ -22,44 +23,68 @@ export function HooksPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { notify } = useAuth();
   const statusFilter = searchParams.get('status') ?? '';
-  const page = Math.max(1, Number(searchParams.get('page') ?? '1') || 1);
+  const page = parsePageParam(searchParams.get('page'));
+  const reqRef = useRef(0);
 
   const qs = new URLSearchParams();
   if (statusFilter) qs.set('status', statusFilter);
   if (page > 1) qs.set('page', String(page));
-  const cacheKey = `hooks:${qs.toString()}`;
-  const cached = getCached<HooksResponse>(cacheKey);
+  const queryString = qs.toString();
+  const cacheKey = `hooks:${queryString}`;
 
-  const [data, setData] = useState<HooksResponse | null>(cached ?? null);
-  const [loading, setLoading] = useState(!cached);
+  const [data, setData] = useState<HooksResponse | null>(null);
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [retryingId, setRetryingId] = useState('');
   const [error, setError] = useState('');
 
   const load = useCallback(
-    async (background = false) => {
+    async (background = false, signal?: AbortSignal) => {
+      const reqId = ++reqRef.current;
       if (background) setRefreshing(true);
       else setLoading(true);
       setError('');
       try {
         const res = await apiFetch<HooksResponse>(
-          `/api/admin/hooks${qs.toString() ? `?${qs.toString()}` : ''}`
+          `/api/admin/hooks${queryString ? `?${queryString}` : ''}`,
+          { signal }
         );
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setData(res);
         setCached(cacheKey, res);
       } catch (err) {
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setError(err instanceof Error ? err.message : '加载 Hook 任务失败');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqId === reqRef.current && !signal?.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [cacheKey]
+    [cacheKey, queryString]
   );
 
   useEffect(() => {
-    void load(Boolean(getCached(cacheKey)));
+    const controller = new AbortController();
+    const cached = getCached<HooksResponse>(cacheKey);
+    setData(cached ?? null);
+    setError('');
+    setLoading(!cached);
+    void load(Boolean(cached), controller.signal);
+    return () => controller.abort();
   }, [load, cacheKey]);
+
+  // Clamp an out-of-range `?page=` once the server reports the real page count.
+  useEffect(() => {
+    if (!data) return;
+    const totalPages = Math.max(1, Math.trunc(data.pagination.total_pages) || 1);
+    if (page <= totalPages) return;
+    const next = new URLSearchParams(searchParams);
+    if (totalPages > 1) next.set('page', String(totalPages));
+    else next.delete('page');
+    setSearchParams(next, { replace: true });
+  }, [data, page, searchParams, setSearchParams]);
 
   const setFilter = (nextStatus: string) => {
     const next = new URLSearchParams();
@@ -77,7 +102,9 @@ export function HooksPage() {
   const handleRetry = async (jobId: string) => {
     setRetryingId(jobId);
     try {
-      await apiFetch(`/api/admin/hooks/${jobId}/retry`, { method: 'POST' });
+      await apiFetch(`/api/admin/hooks/${encodeURIComponent(jobId)}/retry`, {
+        method: 'POST',
+      });
       invalidateCache('hooks:');
       notify('已重新加入执行队列');
       await load(true);
@@ -163,7 +190,9 @@ export function HooksPage() {
                     <td>
                       <div className="cell-primary">{row.form_name}</div>
                       <div className="cell-sub mono">
-                        <Link to={`/admin/submissions/${row.submission_id}`}>
+                        <Link
+                          to={`/admin/submissions/${encodeURIComponent(row.submission_id)}`}
+                        >
                           {row.submission_id.slice(0, 8)}
                         </Link>
                       </div>
@@ -208,7 +237,11 @@ export function HooksPage() {
           </div>
         )}
 
-        {data && <Pagination pagination={data.pagination} onPageChange={setPage} />}
+        {data ? (
+          <Pagination pagination={data.pagination} onPageChange={setPage} />
+        ) : error ? (
+          <PaginationFallback page={page} onPageChange={setPage} />
+        ) : null}
       </div>
     </div>
   );

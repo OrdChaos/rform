@@ -1,27 +1,41 @@
 # 服务端升级指南（Server Upgrade Guide）
 
-本文档说明如何将运行中的 `rform` 生产实例平滑升级到当前版本。本次更新包含多项安全加固与后台功能增强，其中有几项**必须同步调整的环境变量、Nginx 与 Docker Compose 配置**。
+本文档说明如何将运行中的 `rform` 生产实例平滑升级到当前版本。本次更新包含多项安全加固、数据保留策略与后台功能增强，其中有几项**必须同步调整的环境变量、Nginx 与 Docker Compose 配置**。
 
 ---
 
 ## 一、升级前检查与备份（必做）
 
+> 备份必须放在仓库之外，避免误提交或被打包进构建上下文。以下命令使用
+> `$HOME/rform-backups`（权限 `0700`），备份文件权限 `0600`。
+
 1. **备份 PostgreSQL 数据库**：
 
 ```bash
-mkdir -p backups
-docker compose exec -T db pg_dump -U rform -d rform > backups/rform-$(date +%Y%m%d-%H%M%S).sql
+umask 077
+BACKUP_DIR="$HOME/rform-backups"
+install -d -m 0700 "$BACKUP_DIR"
+docker compose exec -T db pg_dump -U rform -d rform \
+  > "$BACKUP_DIR/rform-$(date +%Y%m%d-%H%M%S).sql"
+chmod 600 "$BACKUP_DIR"/*.sql
 ```
 
-2. **备份当前部署配置**：
+2. **备份当前部署配置（同样放到仓库外）**：
 
 ```bash
-cp .env backups/.env.bak
-cp docker-compose.yml backups/docker-compose.yml.bak
-sudo cp -a /etc/nginx/snippets/rform-*.conf backups/ 2>/dev/null || true
+BACKUP_DIR="$HOME/rform-backups"
+cp .env "$BACKUP_DIR/.env.bak"
+cp docker-compose.yml "$BACKUP_DIR/docker-compose.yml.bak"
+sudo cp -a /etc/nginx/snippets/rform-*.conf "$BACKUP_DIR"/ 2>/dev/null || true
+chmod 600 "$BACKUP_DIR/.env.bak" "$BACKUP_DIR/docker-compose.yml.bak"
 ```
 
-3. **检查现有表单 Schema**：
+3. **确认敏感目录不会被提交**：
+
+   - 仓库 `.gitignore` 现已包含 `backups/` 与 `secrets/`。
+   - 不要把备份、`secrets/`、`hooks.env` 或 `.env` 放进仓库目录。
+
+4. **检查现有表单 Schema**：
    - 新版本要求 `select` 类型字段**必须至少配置 1 个选项**，且字段名只能包含字母、数字、下划线和连字符（不能使用 `cap_token` / `_csrf` / `field_count`）。
    - 如果旧表单存在未填选项的 `select` 字段或带特殊字符的字段名，请先在旧版后台修正。
 
@@ -39,24 +53,76 @@ CORS_ALLOW_ORIGINS=https://www.example.com,https://blog.example.com
 
 > 若未设置，生产环境下跨站浏览器提交将被 CORS 拒绝（fail-closed）。
 
-### 2. 反代与 IP 信任配置（`TRUST_PROXY`）
+### 2. 反代与 IP 信任配置（`TRUST_PROXY`，语义已修正）
 
-当 `rform` 运行在 Nginx 后方（标准生产拓扑）时，确保 `.env` 中包含：
+新版本中应用**只有在 `TRUST_PROXY=true` 时**才读取 `X-Forwarded-For` / `X-Real-IP`（客户端 IP 来源切换为 `connect_info`）。这修复了此前可能被伪造源 IP、绕过按 IP 限流的问题。
 
 ```env
+# 仅当 nginx 是唯一入口且会覆写（而非追加）X-Forwarded-For 时设为 true
 TRUST_PROXY=true
 ```
 
-同时确保 Nginx 已按 `deploy/nginx/rform-proxy-headers.conf` **覆写**（而非追加）`X-Forwarded-For` 为 `$remote_addr`。
+- 标准生产拓扑（nginx 反代）：`TRUST_PROXY=true`。
+- 直接暴露 rform（本地开发、无 nginx）：必须为 `false`。
+- 同时确保 Nginx 按 `deploy/nginx/rform-proxy-headers.conf` **覆写** `X-Forwarded-For` 为 `$remote_addr`。
 
-### 3. 建议清理 `.env` 中的 `ADMIN_PASSWORD`
+### 3. Docker Compose 变更（必须调整 `.env`）
+
+`docker-compose.yml` 现在要求显式配置，不再有 sqlite 默认值或可变镜像标签：
+
+```env
+# 必须是不可变标签或 digest，禁止 :latest
+RFORM_IMAGE=ghcr.io/ordchaos/rform:v0.1.0
+# 必须是 PostgreSQL URL（密码中的 @:/#? 需百分号编码）
+DATABASE_URL=postgres://rform:...@db:5432/rform
+```
+
+其他变化：
+
+- 需要 **Docker Compose >= 2.24**（`env_file.required` 可选挂载 `hooks.env`）。
+- 应用容器增加了资源上限（默认 `512m` 内存 / `1.0` CPU / 256 pids、只读根文件系统、64m `/tmp` tmpfs、30s 优雅停止）；数据库为 `1g` / `2.0` CPU / `256mb shm`、60s 优雅停止，并丢弃全部 capabilities 后只加回必要项。
+- 新增 `edge` 与 `internal: true` 的 `db_net` 网络；数据库不再与应用共享外部网络。
+- 日志驱动限制为 `json-file`，`10m` x 3，避免磁盘被日志占满。
+- `expose` 已移除；应用仍只发布到 `127.0.0.1:8090`。
+
+### 4. 文件式密钥（`*_FILE`）与可选的 Docker secrets
+
+除原有的 `ADMIN_PASSWORD_FILE` 外，新版本支持：
+
+```text
+DATABASE_URL_FILE        文件内容为完整的 postgres:// URL（优先于 DATABASE_URL）
+CAP_SECRET_FILE          Cap siteverify secret
+SMTP_PASSWORD_FILE       SMTP 密码
+POSTGRES_PASSWORD_FILE   PostgreSQL 容器初始化密码（Docker secrets）
+RFORM_HOOK_<NAME>_FILE   Hook 密钥（例如 RFORM_HOOK_LLM_API_KEY_FILE）
+```
+
+- `ADMIN_PASSWORD_FILE`、`CAP_SECRET_FILE`、`SMTP_PASSWORD_FILE`、`DATABASE_URL_FILE` 与 `RFORM_HOOK_*_FILE` 在启动时优先于同名明文环境变量；未设置或为空表示不启用。
+- 设置 `DATABASE_URL_FILE` 后无需再设置 `DATABASE_URL`；`deploy/compose-secrets.yml` 会同时把 `DATABASE_URL` 置空以兼容 Compose 插值。
+- 推荐用文件式密钥替代长期驻留的明文环境变量。
+- 可选的 `deploy/compose-secrets.yml` 演示了 Docker secrets（`DATABASE_URL_FILE` / `ADMIN_PASSWORD_FILE` / `POSTGRES_PASSWORD_FILE`）。它不会被默认加载；启用方式：
+
+```bash
+install -d -m 0700 secrets
+# 创建 secrets/db_password、secrets/database_url、secrets/admin_password
+chmod 600 secrets/*
+docker compose -f docker-compose.yml -f deploy/compose-secrets.yml up -d
+```
+
+> 注意：Compose 会先插值 `docker-compose.yml` 再合并 override，因此即使使用文件式 URL，`.env` 中仍需保留一个非空的 `DATABASE_URL` 占位值（例如 `postgres://rform@db:5432/rform`）。override 会再把它置空，让应用改用 `DATABASE_URL_FILE`。
+
+- `secrets/` 已被 `.gitignore` 忽略，权限必须为 `0700`（文件 `0600`）。
+- 注意：`POSTGRES_PASSWORD` 会同时被 Compose/PostgreSQL 使用，并嵌入传给应用的 `DATABASE_URL`；它并非“只存在于数据库容器”。请使用独立数据库密码，并优先改用文件式密钥。
+
+### 5. 建议清理 `.env` 中的 `ADMIN_PASSWORD`
 
 管理员账号创建完成后，新版本不再强制要求 `ADMIN_PASSWORD` 环境变量：
 - 升级验证通过后，建议从 `.env` 中**删除 `ADMIN_PASSWORD`**（避免明文密码长期驻留容器环境变量）。
 - 后续修改密码请直接登录后台进入 **账号与安全（`/admin/account`）**。
 - 新版本首次引导密码最低长度提升为 **12 位**，并拒绝生产环境使用示例密码。
+- 更推荐使用 `ADMIN_PASSWORD_FILE` 或 `deploy/compose-secrets.yml`。
 
-### 4. PostgreSQL 18 数据卷路径变更注意（关键）
+### 6. PostgreSQL 18 数据卷路径变更注意（关键）
 
 `docker-compose.yml` 已将 `postgres:18-alpine` 的挂载点修正为官方 18+ 标准路径 `/var/lib/postgresql`（旧版误写为 `/var/lib/postgresql/data`）。
 
@@ -68,15 +134,16 @@ TRUST_PROXY=true
     3. 更新 `docker-compose.yml` 后，新建独立卷（例如改卷名为 `rform_db_v18`，保留旧 `rform_db` 卷作为冷备）；
     4. 仅启动数据库并导入备份：
        ```bash
+       BACKUP_DIR="$HOME/rform-backups"
        docker compose up -d db
        # 等待 healthy
-       docker compose exec -T db psql -U rform -d rform < backups/rform-YYYYMMDD-HHMMSS.sql
+       docker compose exec -T db psql -U rform -d rform < "$BACKUP_DIR/rform-YYYYMMDD-HHMMSS.sql"
        ```
     5. 再启动应用：`docker compose up -d app`。
   - **方式 B（暂不迁卷，维持现有数据库容器运行）**：
     - 如果你使用外部独立 PostgreSQL（通过 `DATABASE_URL` 连接），可完全忽略 Compose 内的 `db` 卷变更。
 
-### 5. 其他行为变更
+### 7. 行为变更
 
 - **管理端升级为纯静态 SPA + `/api/admin/*` 动态 JSON API**：
   - 后台页面（`/admin/*`）与带内容哈希的静态资源（`/assets/*`，带 `Cache-Control: public, max-age=31536000, immutable`）完全无 Cookie，可直接在 Nginx / CDN 边缘缓存。
@@ -84,21 +151,48 @@ TRUST_PROXY=true
   - 若自行编译（非 Docker 镜像），请先在 `web/` 目录执行 `npm ci && npm run build` 生成 `web/dist`（可通过 `ADMIN_STATIC_DIR` 指定路径，默认 `web/dist`）。
 - **公开提交接口严格白名单**：未在表单 schema 定义的多余字段会被丢弃；非 `checkbox` 字段传入非字符串 JSON 值会返回 `400` 及结构化错误（含 `code`、`field`、`error`）。
 - **Cap 验证地址强制 HTTPS**：启用 `CAP_ENABLED=true` 时，`CAP_VERIFY_URL` 必须以 `https://` 开头。
-- **邮件队列自动清理**：新增 `OUTBOX_RETENTION_DAYS`（默认 `30` 天，设为 `0` 关闭），定期清理已发送超过保留期的邮件队列记录以减少 PII 冗余存储。
 - **CSP 移除 `style-src 'unsafe-inline'`**：样式与脚本全部打包为静态文件并由 `/assets/` 提供，确保 Nginx 已按新版片段放行 `/assets/`。
 
-### 6. 异步 Hook 与 Challenge Provider 升级注意
+### 8. 新增数据保留与登录限流变量
+
+```env
+# 已发送邮件队列记录保留天数；0 关闭清理
+OUTBOX_RETENTION_DAYS=30
+# 审计日志保留天数；0 关闭清理
+AUDIT_RETENTION_DAYS=180
+# 提交数据保留天数；0 表示永久保留（默认，保守）
+SUBMISSION_RETENTION_DAYS=0
+# 全局登录尝试上限（所有 IP 合计，每分钟）
+LOGIN_GLOBAL_PER_MIN=300
+```
+
+> 若启用 `SUBMISSION_RETENTION_DAYS`，请确认备份策略覆盖所需保留期；到期删除不可恢复。
+
+### 9. 公开结果 API：改为“逐字段选择公开”（重要）
+
+`GET /api/forms/{slug}/results` 仍由表单级 `public_results` 开关控制，但**匿名响应现在要求每个字段显式配置 `"public": true`**：
+
+- 旧行为：启用 `public_results` 后，所有非 `admin_only` 字段都会被匿名返回。
+- 新行为：只有 `"public": true` 的字段才会进入匿名响应；未标记的字段（包括以前默认暴露的字段）**不再返回**。
+- 状态仍按 `"public": true` 过滤；管理员 API Token 需要 `results:admin_fields` scope 才能看到 `admin_only` 字段。
+
+升级后请在后台表单编辑器中逐字段确认公开范围，重新保存表单。这是有意的 fail-closed 变更，避免历史表单在升级后意外继续暴露字段。
+
+### 10. 异步 Hook 与 Challenge Provider 升级注意
 
 - **数据库迁移**：本次包含新增迁移 `m20261208_000005_submission_hooks`（为 `submissions` 新增 `hook_status` 列默认 `'none'`，并创建 `hook_jobs` 表），应用启动时会自动执行，不影响存量提交数据。
-- **Hook 密钥隔离（重要）**：Hook 配置中的 `secret_ref` / `api_key_ref` **必须以 `RFORM_HOOK_` 开头**（例如 `RFORM_HOOK_LLM_API_KEY`）。在 Docker Compose 部署中，请将 `RFORM_HOOK_*` 写入独立的 `./hooks.env` 文件（`chmod 600 hooks.env`），不再整份挂载 `.env`。
+- **Hook 密钥隔离（重要）**：Hook 配置中的 `secret_ref` / `api_key_ref` **必须以 `RFORM_HOOK_` 开头**（例如 `RFORM_HOOK_LLM_API_KEY`）。在 Docker Compose 部署中，请将 `RFORM_HOOK_*`（含 `RFORM_HOOK_*_FILE`）写入独立的 `./hooks.env` 文件（`chmod 600 hooks.env`），不再整份挂载 `.env`。
 - **Hook 主机白名单与保留期**：建议在 `.env` 配置 `HOOK_ALLOWED_HOSTS=api.example.com`，可选配置 `HOOK_JOB_RETENTION_DAYS=30`。
+- **LLM Hook 自动放行默认关闭（行为变更）**：`openai_compatible` Hook 即使返回 `approve`，也会被降级为 `needs_review` 并等待人工审核；如需恢复自动放行，请在 Hook 配置中显式添加 `"auto_approve": true`。这是为了降低 Prompt Injection 诱导自动放行并触发通知邮件的风险。
 - **Cap Sitekey**：公开元数据接口 `GET /api/forms/{slug}` 支持通过 `CAP_SITEKEY` 显式指定 sitekey（未设时会从 `CAP_VERIFY_URL` 的 `.../siteverify` 前一段自动提取）。
 
-### 7. 自定义状态、公开结果 API 与外部 API Token 注意事项
+### 11. 自定义状态、公开结果 API 与外部 API Token 注意事项
 
-- **数据库迁移**：新增迁移 `m20261208_000006_admin_api_tokens`（创建 `admin_api_tokens` 表与索引），应用启动时自动执行，不影响存量表单与提交数据。
-- **公开结果接口安全**：`GET /api/forms/{slug}/results` 默认关闭（每表单显式勾选 `public_results` 后启用），响应自带 `Cache-Control: no-store` 与 `Vary: Authorization`，匿名调用仅返回勾选为「公开可见」的状态及非 `admin_only` 字段。
+- **数据库迁移**：新增迁移 `m20261208_000006_admin_api_tokens`（创建 `admin_api_tokens` 表与索引）以及 `m20261209_000007_retention`（会话过期、提交创建时间、表单+状态查询索引），应用启动时自动执行，不影响存量表单与提交数据。
+- **数据保留策略**：新增 `AUDIT_RETENTION_DAYS`（默认 180，`0` 关闭）、`SUBMISSION_RETENTION_DAYS`（默认 `0` 永久保留）与 `LOGIN_GLOBAL_PER_MIN`（默认 300），由后台维护任务每小时执行一次。
+- **公开结果接口安全**：`GET /api/forms/{slug}/results` 默认关闭（每表单显式勾选 `public_results` 后启用），响应自带 `Cache-Control: no-store` 与 `Vary: Authorization`，匿名调用仅返回勾选为「公开可见」的状态及 `"public": true` 的非 `admin_only` 字段。
 - **外部 API Token**：仅在 **账号与安全（`/admin/account`）** 创建时显示一次明文（`rform_pat_*`）；修改管理员密码仅吊销浏览器会话，不会自动吊销外部 API Token，如发生泄露请手动吊销。
+- **管理端 API 限流**：nginx 对 `/api/admin/`（含导出、批量操作）按 IP 限制为 `120r/m`、burst 40，并有连接数限制；应用另有按管理员的导出/批量限流。
 
 ---
 
@@ -110,14 +204,21 @@ TRUST_PROXY=true
 sudo cp deploy/nginx/rform-limits.conf /etc/nginx/conf.d/rform-limits.conf
 sudo cp deploy/nginx/rform-locations.conf /etc/nginx/snippets/rform-locations.conf
 sudo cp deploy/nginx/rform-proxy-headers.conf /etc/nginx/snippets/rform-proxy-headers.conf
+sudo cp deploy/nginx/rform-tls.conf /etc/nginx/sites-available/rform.conf   # 或 origin 版本
 ```
 
+> 需要 **nginx >= 1.25.1**（`http2 on;` 指令；旧版本请改用 `listen 443 ssl http2;`）。
+
 本轮 Nginx 主要修复与调整：
+
 1. `Retry-After: 60` 改为仅在 `429` 响应返回（不再污染 200/303 响应）。
-2. 登录限流路径更新为 `location = /api/admin/login`（仅限流登录接口，不再影响静态 `/admin/login` 页面）；`/assets/` 与 `/favicon.svg` 绕过限流并可直接挂 CDN 长缓存。
+2. 登录限流路径更新为 `location = /api/admin/login`（仅限流登录接口，不再影响静态 `/admin/login` 页面）；`/assets/` 与 `/favicon.svg` 绕过请求限流并可直接挂 CDN 长缓存。
 3. `/_health` 改为精确匹配并同时允许 `127.0.0.1` 与 `::1`。
-4. 通过 `$rform_forwarded_proto` 保留 CDN 传入的 `X-Forwarded-Proto: https`。
-5. 若使用 ESA/CDN，请参考 `deploy/nginx/rform-origin.conf` 将回源升级为 **HTTPS**，并取消注释 `allow`/`deny` 与 `rform-esa-realip.conf`。
+4. **`X-Forwarded-Proto` 不再依赖 `map $http_x_forwarded_proto`**，改为 `proxy_set_header X-Forwarded-Proto $scheme;`。应用仅在 `TRUST_PROXY=true` 时读取转发头。
+5. 新增 admin 限流 zone（`rform_admin`，`120r/m`、burst 40）与 `location ^~ /api/admin/`，覆盖导出/批量接口；`/assets/` 增加连接数限制。
+6. 新增 `default_server`：未知 Host / SNI 在 HTTP 返回 `444`，HTTPS 使用 `ssl_reject_handshake on;`；正式 server 内还有 `if ($host != <你的域名>) { return 444; }` 占位保护。**复制后必须替换 `forms.example.com`**。
+7. TLS 增加 `ssl_session_tickets off;`、ECDHE cipher 列表、`ssl_prefer_server_ciphers off;`、OCSP stapling（需要配置 resolver）以及 HSTS / nosniff / frame-options / referrer-policy 的 `always` 响应头。
+8. 若使用 ESA/CDN，`rform-origin.conf` **强制包含** `/etc/nginx/snippets/rform-esa-realip.conf`，并保留 `deny all;` 作为默认：必须先复制 `esa-realip.conf.example`、填入真实 ESA 网段并添加 `allow`，否则回源被拒绝（有意的 fail-closed）。请将回源升级为 **HTTPS**。
 
 校验并热重载 Nginx：
 
@@ -130,14 +231,27 @@ sudo nginx -t && sudo systemctl reload nginx
 ## 四、执行应用升级
 
 ```bash
-# 拉取最新镜像（或本地构建）
+# 1. 按第二节更新 .env（RFORM_IMAGE 固定标签/digest、DATABASE_URL、TRUST_PROXY、
+#    新增保留期变量等），并确认权限：
+chmod 600 .env
+
+# 2. 拉取固定镜像（或本地构建）
 docker compose pull app
 
-# 重建并启动容器（启动时会自动运行数据库迁移，本次无破坏性表结构变更）
+# 3. 重建并启动容器（启动时会自动运行数据库迁移，本次无破坏性表结构变更）
 docker compose up -d app
 
-# 查看启动日志确认无报错
+# 4. 查看启动日志确认无报错
 docker compose logs -f --tail=100 app
+```
+
+如使用文件式密钥：
+
+```bash
+# a) ADMIN_PASSWORD_FILE / CAP_SECRET_FILE / SMTP_PASSWORD_FILE / RFORM_HOOK_*_FILE
+#    可直接写入 .env 或 hooks.env（文件需可被容器内 uid 10001 读取）
+# b) DATABASE_URL_FILE / POSTGRES_PASSWORD_FILE 请配合可选 override 使用
+docker compose -f docker-compose.yml -f deploy/compose-secrets.yml up -d
 ```
 
 ---
@@ -161,11 +275,16 @@ curl -sSI -X OPTIONS https://forms.example.com/api/forms/<your-slug>/submit \
   -H 'Access-Control-Request-Method: POST' \
   -H 'Access-Control-Request-Headers: content-type' \
   | grep -i 'access-control-allow-origin'
+
+# 4. 验证 admin 限流存在（连续请求应出现 429）
+for i in $(seq 1 130); do curl -s -o /dev/null -w '%{http_code}\n' \
+  https://forms.example.com/api/admin/me; done | sort | uniq -c
 ```
 
 然后在浏览器中确认：
 - [ ] 使用管理员账号重新登录 `/admin/login` 成功，进入 `/admin/forms` 可看到提交总数与未读数；
 - [ ] 进入表单编辑页可正常调整字段顺序、查看接入示例并保存；
+- [ ] 公开结果表单已逐字段确认 `public` 标记，匿名结果只包含预期的公开字段；
 - [ ] 在真实前端站点提交一条测试表单，检查收件箱筛选、导出（CSV/JSON）与详情备注保存；
 - [ ] 若开启邮件通知，确认 `/admin/outbox` 发送成功且邮件中含后台直达链接；
 - [ ] 确认安全无误后，从 `.env` 删除明文 `ADMIN_PASSWORD` 并 `docker compose up -d app`。
@@ -177,13 +296,18 @@ curl -sSI -X OPTIONS https://forms.example.com/api/forms/<your-slug>/submit \
 本次升级未引入破坏性数据库表结构变更，如需回滚：
 
 ```bash
+BACKUP_DIR="$HOME/rform-backups"
+
 # 1. 将 docker-compose.yml 中的 RFORM_IMAGE 指定回上一版本标签（如 ghcr.io/ordchaos/rform:v0.1.0）
-# 2. 恢复旧配置
-cp backups/.env.bak .env
-cp backups/docker-compose.yml.bak docker-compose.yml
+# 2. 恢复旧配置（备份在仓库外）
+cp "$BACKUP_DIR/.env.bak" .env
+cp "$BACKUP_DIR/docker-compose.yml.bak" docker-compose.yml
+chmod 600 .env
 docker compose up -d app
 
 # 3. 如有需要，还原 Nginx 片段并 reload
-sudo cp backups/rform-*.conf /etc/nginx/snippets/
+sudo cp "$BACKUP_DIR"/rform-*.conf /etc/nginx/snippets/
 sudo nginx -t && sudo systemctl reload nginx
 ```
+
+> 回滚镜像后，新版本写入的数据库迁移仍保留；本次迁移向后兼容，但回滚前请确认没有依赖新字段的功能。

@@ -8,6 +8,8 @@ server:
   port: <%= get_env(name="PORT", default="5150") %>
   binding: <%= get_env(name="BINDING", default="0.0.0.0") %>
   host: <%= get_env(name="APP_URL", default="https://forms.example.com") %>
+  # Do not advertise the server stack.
+  ident: ""
   middlewares:
     secure_headers:
       enable: true
@@ -18,6 +20,7 @@ server:
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
     remote_ip:
       enable: true
+      source: ConnectInfo
 
 workers:
   mode: BackgroundAsync

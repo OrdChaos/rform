@@ -16,22 +16,14 @@ use uuid::Uuid;
 use crate::controllers;
 use crate::models::admins;
 use crate::services::auth::hash_password_async;
-use crate::services::{email, hooks};
+use crate::services::{email, hooks, maintenance, secret};
 
 const MIN_PASSWORD_LEN: usize = 12;
 
 pub struct App;
 
 fn read_bootstrap_password() -> String {
-    if let Ok(path) = std::env::var("ADMIN_PASSWORD_FILE") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            if let Ok(content) = std::fs::read_to_string(trimmed) {
-                return content.trim_end_matches(['\r', '\n']).to_string();
-            }
-        }
-    }
-    std::env::var("ADMIN_PASSWORD").unwrap_or_default()
+    secret::read_secret("ADMIN_PASSWORD").unwrap_or_default()
 }
 
 #[async_trait]
@@ -75,6 +67,7 @@ impl Hooks for App {
     async fn before_run(ctx: &AppContext) -> Result<()> {
         email::spawn_worker(ctx.db.clone());
         hooks::spawn_worker(ctx.db.clone(), ctx.config.server.host.clone());
+        maintenance::spawn_worker(ctx.db.clone());
         let count = admins::Entity::find().count(&ctx.db).await?;
         if count > 0 {
             if !std::env::var("ADMIN_PASSWORD")

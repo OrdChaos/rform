@@ -1,4 +1,9 @@
-# Copy to /etc/nginx/snippets/rform-esa-realip.conf only when ESA is enabled.
+# Required by rform-origin.conf: copy to
+# /etc/nginx/snippets/rform-esa-realip.conf and fill in the real ESA ranges.
+# The include in rform-origin.conf is mandatory; without this file nginx -t
+# fails, and with the documentation ranges below the origin stays closed until
+# you add the matching allow rules.
+#
 # Include it inside the origin server{} before the location blocks.
 #
 # Replace these documentation ranges with the actual ESA origin/egress ranges.

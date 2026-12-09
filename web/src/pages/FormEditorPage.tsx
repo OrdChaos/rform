@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AlertTriangle, ArrowDown, ArrowUp, Check, Copy, Inbox, Plus, Save, Trash2 } from 'lucide-react';
 import { HookBuilder } from '../components/HookBuilder';
@@ -7,10 +7,20 @@ import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../li
 import { copyToClipboard } from '../lib/format';
 import type { FieldItem, FormDetailResponse, FormSnippets, HookConfig, StatusDefinition } from '../lib/types';
 
+type EditableField = FieldItem & { uid: string };
+type EditableStatus = StatusDefinition & { uid: string };
+
+let editorUid = 0;
+
+function nextEditorUid(prefix: string): string {
+  editorUid += 1;
+  return `${prefix}-${editorUid}`;
+}
+
 const DEFAULT_FIELDS: FieldItem[] = [
-  { name: 'name', label: '姓名', type: 'text', required: true, max_length: 100, options: [], admin_only: false },
-  { name: 'email', label: '邮箱', type: 'email', required: true, max_length: 200, options: [], admin_only: false },
-  { name: 'message', label: '留言内容', type: 'textarea', required: true, max_length: 2000, options: [], admin_only: false },
+  { name: 'name', label: '姓名', type: 'text', required: true, max_length: 100, options: [], admin_only: false, public: false },
+  { name: 'email', label: '邮箱', type: 'email', required: true, max_length: 200, options: [], admin_only: false, public: false },
+  { name: 'message', label: '留言内容', type: 'textarea', required: true, max_length: 2000, options: [], admin_only: false, public: false },
 ];
 
 const DEFAULT_STATUSES: StatusDefinition[] = [
@@ -23,16 +33,42 @@ const BUILTIN_STATUSES = [
   { key: 'archived', label: '已归档' },
 ] as const;
 
+function toEditableFields(fields: FieldItem[]): EditableField[] {
+  return fields.map((field) => ({
+    ...field,
+    public: Boolean(field.public),
+    uid: nextEditorUid('field'),
+  }));
+}
+
+function toEditableStatuses(statuses: StatusDefinition[]): EditableStatus[] {
+  return statuses
+    .filter((status) => !status.builtin && !['new', 'archived'].includes(status.key))
+    .map((status) => ({ ...status, uid: nextEditorUid('status') }));
+}
+
+/**
+ * Route-param wrapper: remounting on `id` guarantees that values loaded for
+ * form A (fields, settings, hooks, snippets) can never be saved onto form B.
+ */
 export function FormEditorPage() {
   const { id } = useParams<{ id: string }>();
+  return <FormEditor key={id ?? 'new'} id={id} />;
+}
+
+function FormEditor({ id }: { id: string | undefined }) {
   const isNew = !id;
   const navigate = useNavigate();
   const { session, notify } = useAuth();
+  const reqRef = useRef(0);
+  const copyTimer = useRef<number | null>(null);
 
   const cacheKey = id ? `form:${id}` : '';
   const cached = cacheKey ? getCached<FormDetailResponse>(cacheKey) : undefined;
 
   const [loading, setLoading] = useState(!isNew && !cached);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadedId, setLoadedId] = useState<string | null>(cached?.form.id ?? null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
@@ -41,7 +77,9 @@ export function FormEditorPage() {
   const [slug, setSlug] = useState(cached?.form.slug ?? '');
   const [description, setDescription] = useState(cached?.form.description ?? '');
   const [isActive, setIsActive] = useState(cached?.form.is_active ?? true);
-  const [fields, setFields] = useState<FieldItem[]>(cached?.form.fields ?? DEFAULT_FIELDS);
+  const [fields, setFields] = useState<EditableField[]>(() =>
+    toEditableFields(isNew ? DEFAULT_FIELDS : cached?.form.fields ?? [])
+  );
   const [challengeProvider, setChallengeProvider] = useState(
     cached?.form.settings.challenge_provider ?? ''
   );
@@ -49,10 +87,8 @@ export function FormEditorPage() {
   const [honeypot, setHoneypot] = useState(cached?.form.settings.honeypot ?? '_gotcha');
   const [redirectUrl, setRedirectUrl] = useState(cached?.form.settings.success_redirect_url ?? '');
   const [hooks, setHooks] = useState<HookConfig[]>(cached?.form.settings.hooks ?? []);
-  const [statuses, setStatuses] = useState<StatusDefinition[]>(
-    (cached?.form.settings.statuses ?? DEFAULT_STATUSES).filter(
-      (s) => !s.builtin && !['new', 'archived'].includes(s.key)
-    )
+  const [statuses, setStatuses] = useState<EditableStatus[]>(() =>
+    toEditableStatuses(isNew ? DEFAULT_STATUSES : cached?.form.settings.statuses ?? [])
   );
   const [publicResults, setPublicResults] = useState(cached?.form.settings.public_results ?? false);
   const [hookOnApprove, setHookOnApprove] = useState(
@@ -70,47 +106,65 @@ export function FormEditorPage() {
     setSlug(res.form.slug);
     setDescription(res.form.description);
     setIsActive(res.form.is_active);
-    setFields(res.form.fields);
+    setFields(toEditableFields(res.form.fields));
     setChallengeProvider(res.form.settings.challenge_provider);
     setNotifyEmails(res.form.settings.notify_emails);
     setHoneypot(res.form.settings.honeypot);
     setRedirectUrl(res.form.settings.success_redirect_url);
     setHooks(res.form.settings.hooks);
-    setStatuses(
-      (res.form.settings.statuses ?? DEFAULT_STATUSES).filter(
-        (s) => !s.builtin && !['new', 'archived'].includes(s.key)
-      )
-    );
+    setStatuses(toEditableStatuses(res.form.settings.statuses ?? DEFAULT_STATUSES));
     setPublicResults(res.form.settings.public_results);
     setHookOnApprove(res.form.settings.hook_on_approve_status);
     setHookOnReject(res.form.settings.hook_on_reject_status);
     setSnippets(res.snippets);
   }, []);
 
-  useEffect(() => {
-    if (isNew || !id) {
-      setLoading(false);
-      return;
-    }
-    let active = true;
-    const run = async () => {
+  const load = useCallback(
+    async (formId: string, signal?: AbortSignal) => {
+      const reqId = ++reqRef.current;
+      setLoadFailed(false);
+      setError('');
       try {
-        const res = await apiFetch<FormDetailResponse>(`/api/admin/forms/${id}`);
-        if (!active) return;
-        setCached(`form:${id}`, res);
+        const res = await apiFetch<FormDetailResponse>(
+          `/api/admin/forms/${encodeURIComponent(formId)}`,
+          { signal }
+        );
+        if (signal?.aborted || reqId !== reqRef.current) return;
+        setCached(`form:${formId}`, res);
         applyResponse(res);
+        setLoadedId(res.form.id);
+        setLoading(false);
       } catch (err) {
-        if (!active) return;
+        if (signal?.aborted || reqId !== reqRef.current) return;
+        setLoadedId(null);
+        setLoadFailed(true);
         setError(err instanceof Error ? err.message : '加载表单配置失败');
-      } finally {
-        if (active) setLoading(false);
+        setLoading(false);
       }
-    };
-    void run();
+    },
+    [applyResponse]
+  );
+
+  useEffect(() => {
+    if (isNew || !id) return;
+    const controller = new AbortController();
+    void load(id, controller.signal);
+    return () => controller.abort();
+  }, [id, isNew, load]);
+
+  useEffect(() => {
     return () => {
-      active = false;
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
     };
-  }, [id, isNew, applyResponse]);
+  }, []);
+
+  const retryLoad = () => {
+    if (!id) return;
+    setLoading(true);
+    void load(id);
+  };
+
+  const ready = isNew || (Boolean(id) && loadedId === id && !loadFailed);
 
   const updateField = (index: number, patch: Partial<FieldItem>) => {
     setFields((prev) => prev.map((f, i) => (i === index ? { ...f, ...patch } : f)));
@@ -138,6 +192,8 @@ export function FormEditorPage() {
         max_length: 500,
         options: [],
         admin_only: false,
+        public: false,
+        uid: nextEditorUid('field'),
       },
     ]);
   };
@@ -148,6 +204,10 @@ export function FormEditorPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!ready) {
+      setError('表单配置尚未成功加载，已阻止保存以避免覆盖错误的数据');
+      return;
+    }
     setError('');
     setSaving(true);
     const payload = {
@@ -155,14 +215,27 @@ export function FormEditorPage() {
       slug,
       description,
       is_active: isActive,
-      fields,
+      fields: fields.map((field) => ({
+        name: field.name,
+        label: field.label,
+        type: field.type,
+        required: field.required,
+        max_length: field.max_length,
+        options: field.options,
+        admin_only: field.admin_only,
+        public: field.admin_only ? false : field.public,
+      })),
       settings: {
         challenge_provider: challengeProvider,
         notify_emails: notifyEmails,
         honeypot,
         success_redirect_url: redirectUrl,
         hooks,
-        statuses,
+        statuses: statuses.map((status) => ({
+          key: status.key,
+          label: status.label,
+          public: status.public,
+        })),
         public_results: publicResults,
         hook_on_approve_status: hookOnApprove,
         hook_on_reject_status: hookOnReject,
@@ -177,15 +250,16 @@ export function FormEditorPage() {
         invalidateCache('forms:');
         setCached(`form:${res.form.id}`, res);
         notify('表单已创建');
-        navigate(`/admin/forms/${res.form.id}`, { replace: true });
+        navigate(`/admin/forms/${encodeURIComponent(res.form.id)}`, { replace: true });
       } else if (id) {
-        const res = await apiFetch<FormDetailResponse>(`/api/admin/forms/${id}`, {
-          method: 'PUT',
-          body: payload,
-        });
+        const res = await apiFetch<FormDetailResponse>(
+          `/api/admin/forms/${encodeURIComponent(id)}`,
+          { method: 'PUT', body: payload }
+        );
         invalidateCache('forms:');
         setCached(`form:${id}`, res);
         applyResponse(res);
+        setLoadedId(res.form.id);
         notify('表单配置已保存');
       }
     } catch (err) {
@@ -196,13 +270,13 @@ export function FormEditorPage() {
   };
 
   const handleDelete = async () => {
-    if (!id) return;
+    if (!id || !ready) return;
     if (!window.confirm(`确定彻底删除表单「${name || slug}」及其所有提交记录和队列任务？此操作不可恢复。`)) {
       return;
     }
     setDeleting(true);
     try {
-      await apiFetch(`/api/admin/forms/${id}`, { method: 'DELETE' });
+      await apiFetch(`/api/admin/forms/${encodeURIComponent(id)}`, { method: 'DELETE' });
       invalidateCache('forms:');
       invalidateCache(`form:${id}`);
       notify('表单已删除');
@@ -218,7 +292,13 @@ export function FormEditorPage() {
     if (await copyToClipboard(text)) {
       setCopiedKey(key);
       notify('已复制到剪贴板');
-      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? '' : prev)), 1500);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => {
+        copyTimer.current = null;
+        setCopiedKey((prev) => (prev === key ? '' : prev));
+      }, 1500);
+    } else {
+      notify('复制失败，请手动选择文本复制', 'danger');
     }
   };
 
@@ -237,6 +317,24 @@ export function FormEditorPage() {
     );
   }
 
+  if (loadFailed && !isNew) {
+    return (
+      <div className="form-stack">
+        <div className="alert alert-danger">
+          加载表单配置失败：{error || '未知错误'}。为避免用默认值覆盖线上配置，保存功能已禁用。
+        </div>
+        <div className="page-actions">
+          <button type="button" className="btn btn-primary" onClick={retryLoad}>
+            重试加载
+          </button>
+          <Link to="/admin/forms" className="btn">
+            返回表单列表
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div>
       <div className="page-header">
@@ -250,7 +348,7 @@ export function FormEditorPage() {
         </div>
         {!isNew && id && (
           <div className="page-actions">
-            <Link to={`/admin/forms/${id}/submissions`} className="btn">
+            <Link to={`/admin/forms/${encodeURIComponent(id)}/submissions`} className="btn">
               <Inbox size={14} />
               <span>查看收件箱</span>
             </Link>
@@ -341,6 +439,7 @@ export function FormEditorPage() {
                     <th className="col-type">类型</th>
                     <th className="col-req">必填</th>
                     <th className="col-admin">仅管理员</th>
+                    <th className="col-public">在公开结果中显示</th>
                     <th className="col-maxlen">最大长度</th>
                     <th>下拉选项（逗号分隔）</th>
                     <th className="col-row-ops">操作</th>
@@ -348,7 +447,7 @@ export function FormEditorPage() {
                 </thead>
                 <tbody>
                   {fields.map((field, index) => (
-                    <tr key={index}>
+                    <tr key={field.uid}>
                       <td>
                         <input
                           className="input input-sm mono"
@@ -385,6 +484,7 @@ export function FormEditorPage() {
                         <input
                           type="checkbox"
                           checked={field.required}
+                          aria-label={`字段 ${field.name || '(未命名)'} 必填`}
                           onChange={(e) => updateField(index, { required: e.target.checked })}
                         />
                       </td>
@@ -392,16 +492,43 @@ export function FormEditorPage() {
                         <input
                           type="checkbox"
                           checked={field.admin_only}
-                          onChange={(e) => updateField(index, { admin_only: e.target.checked })}
+                          aria-label={`字段 ${field.name || '(未命名)'} 仅管理员`}
+                          onChange={(e) => {
+                            const adminOnly = e.target.checked;
+                            // Admin-only fields are always excluded from public
+                            // results, so clear the public flag when enabling it.
+                            updateField(
+                              index,
+                              adminOnly
+                                ? { admin_only: true, public: false }
+                                : { admin_only: false }
+                            );
+                          }}
                           title="公开提交不接受此字段；管理员可在提交详情补填"
+                        />
+                      </td>
+                      <td className="col-public">
+                        <input
+                          type="checkbox"
+                          checked={!field.admin_only && field.public}
+                          disabled={field.admin_only}
+                          aria-label={`在公开结果中显示字段 ${field.name || '(未命名)'}`}
+                          title={
+                            field.admin_only
+                              ? '仅管理员字段不会出现在公开结果中'
+                              : '勾选后该字段会出现在匿名公开结果接口中'
+                          }
+                          onChange={(e) => updateField(index, { public: e.target.checked })}
                         />
                       </td>
                       <td>
                         <input
                           type="number"
+                          inputMode="numeric"
                           min={1}
                           max={20000}
                           className="input input-sm"
+                          aria-label={`字段 ${field.name || '(未命名)'} 最大长度`}
                           value={field.max_length}
                           onChange={(e) =>
                             updateField(index, {
@@ -480,7 +607,12 @@ export function FormEditorPage() {
               onClick={() =>
                 setStatuses((prev) => [
                   ...prev,
-                  { key: `status_${prev.length + 1}`, label: '', public: false },
+                  {
+                    key: `status_${prev.length + 1}`,
+                    label: '',
+                    public: false,
+                    uid: nextEditorUid('status'),
+                  },
                 ])
               }
             >
@@ -515,7 +647,7 @@ export function FormEditorPage() {
                     </tr>
                   ))}
                   {statuses.map((status, index) => (
-                    <tr key={index}>
+                    <tr key={status.uid}>
                       <td>
                         <input
                           className="input input-sm mono"
@@ -544,6 +676,7 @@ export function FormEditorPage() {
                         <input
                           type="checkbox"
                           checked={status.public}
+                          aria-label={`状态 ${status.key || '(未命名)'} 公开可见`}
                           onChange={(e) =>
                             setStatuses((prev) =>
                               prev.map((s, i) =>
@@ -714,7 +847,7 @@ export function FormEditorPage() {
             <Link to="/admin/forms" className="btn">
               返回列表
             </Link>
-            <button type="submit" className="btn btn-primary" disabled={saving}>
+            <button type="submit" className="btn btn-primary" disabled={saving || !ready}>
               <Save size={15} />
               <span>{saving ? '保存中...' : isNew ? '创建表单' : '保存配置'}</span>
             </button>

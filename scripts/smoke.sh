@@ -1,12 +1,74 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
+# A non-default admin password is required for remote targets. Loopback runs may
+# use the local-only default below.
 BASE="${RFORM_BASE:-http://127.0.0.1:5150}"
 EMAIL="${RFORM_ADMIN_EMAIL:-admin@rform.local}"
-PASSWORD="${RFORM_ADMIN_PASSWORD:-rform-local-test-123}"
 ORIGIN="${RFORM_TEST_ORIGIN:-http://localhost:4321}"
-COOKIE="$(mktemp)"
-trap 'rm -f "$COOKIE"' EXIT
+
+for bin in curl jq; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "smoke: '$bin' is required" >&2
+    exit 1
+  fi
+done
+
+# All curl invocations get hard timeouts via this wrapper.
+curl() {
+  command curl --max-time 10 --connect-timeout 5 "$@"
+}
+
+if [[ "$BASE" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
+  LOOPBACK=1
+else
+  LOOPBACK=0
+fi
+if [[ "$LOOPBACK" -ne 1 && "${RFORM_ALLOW_REMOTE:-0}" != "1" ]]; then
+  echo "smoke: refusing non-loopback RFORM_BASE='$BASE' (set RFORM_ALLOW_REMOTE=1 to override)" >&2
+  exit 1
+fi
+
+if [[ -n "${RFORM_ADMIN_PASSWORD:-}" ]]; then
+  PASSWORD="$RFORM_ADMIN_PASSWORD"
+elif [[ "$LOOPBACK" -eq 1 ]]; then
+  PASSWORD="rform-local-test-123"
+else
+  echo "smoke: RFORM_ADMIN_PASSWORD is required when RFORM_BASE is not loopback" >&2
+  exit 1
+fi
+
+WORK="$(mktemp -d)"
+COOKIE="$WORK/cookies.txt"
+LOGIN_HEADERS="$WORK/login.headers"
+CSRF_HEADERS="$WORK/csrf.headers"
+RESULTS_HEADERS="$WORK/results.headers"
+ERR_JSON="$WORK/error.json"
+
+csrf=""
+form_id=""
+tok_id=""
+FORM_CREATED=0
+FORM_DELETED=0
+TOKEN_CREATED=0
+TOKEN_REVOKED=0
+
+# Best-effort fixture cleanup, including on early failure.
+cleanup() {
+  local status=$?
+  if [[ "$FORM_CREATED" -eq 1 && "$FORM_DELETED" -ne 1 && -n "$form_id" && -n "$csrf" ]]; then
+    curl -sS -o /dev/null -b "$COOKIE" -X DELETE "$BASE/api/admin/forms/$form_id" \
+      -H "X-CSRF-Token: $csrf" || true
+  fi
+  if [[ "$TOKEN_CREATED" -eq 1 && "$TOKEN_REVOKED" -ne 1 && -n "$tok_id" && -n "$csrf" ]]; then
+    curl -sS -o /dev/null -b "$COOKIE" -X DELETE "$BASE/api/admin/tokens/$tok_id" \
+      -H "X-CSRF-Token: $csrf" || true
+  fi
+  rm -rf "$WORK"
+  exit "$status"
+}
+trap cleanup EXIT
 
 curl -fsS "$BASE/_health" >/dev/null
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/")
@@ -34,25 +96,27 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/admin/forms")
 test "$code" = "401"
 
 # Login via JSON API (including uppercase email normalization)
-login_resp=$(curl -fsS -D /tmp/rform-smoke-login.headers -c "$COOKIE" -b "$COOKIE" \
+login_body=$(jq -n --arg email "${EMAIL^^}" --arg password "$PASSWORD" \
+  '{email: $email, password: $password}')
+login_resp=$(curl -fsS -D "$LOGIN_HEADERS" -c "$COOKIE" -b "$COOKIE" \
   -X POST "$BASE/api/admin/login" \
   -H 'Content-Type: application/json' \
-  -d "{\"email\":\"${EMAIL^^}\",\"password\":\"$PASSWORD\"}")
+  --data "$login_body")
 csrf=$(jq -r '.csrf' <<<"$login_resp")
 test -n "$csrf"
 test "$csrf" != "null"
 
-grep -qi 'httponly' /tmp/rform-smoke-login.headers
-grep -qi 'samesite=lax' /tmp/rform-smoke-login.headers
-grep -qi 'path=/api/admin' /tmp/rform-smoke-login.headers
+grep -qi 'httponly' "$LOGIN_HEADERS"
+grep -qi 'samesite=lax' "$LOGIN_HEADERS"
+grep -qi 'path=/api/admin' "$LOGIN_HEADERS"
 
 # Missing X-CSRF-Token must fail with 403 JSON
-code=$(curl -sS -D /tmp/rform-smoke-csrf.headers -o /dev/null -w '%{http_code}' \
+code=$(curl -sS -D "$CSRF_HEADERS" -o /dev/null -w '%{http_code}' \
   -b "$COOKIE" -X POST "$BASE/api/admin/forms" \
   -H 'Content-Type: application/json' \
   -d '{"name":"x","slug":"x","fields":[],"settings":{}}')
 test "$code" = "403"
-grep -qi 'content-type: application/json' /tmp/rform-smoke-csrf.headers
+grep -qi 'content-type: application/json' "$CSRF_HEADERS"
 
 # Create form with custom public status, public_results, and an admin_only field
 slug="smoke-$(date +%s)"
@@ -64,9 +128,9 @@ form_resp=$(curl -fsS -b "$COOKIE" -X POST "$BASE/api/admin/forms" \
     \"slug\": \"$slug\",
     \"is_active\": true,
     \"fields\": [
-      {\"name\": \"name\", \"label\": \"Name\", \"type\": \"text\", \"required\": true, \"max_length\": 100, \"options\": [], \"admin_only\": false},
-      {\"name\": \"message\", \"label\": \"Message\", \"type\": \"textarea\", \"required\": true, \"max_length\": 1000, \"options\": [], \"admin_only\": false},
-      {\"name\": \"internal_note\", \"label\": \"Internal Note\", \"type\": \"textarea\", \"required\": false, \"max_length\": 500, \"options\": [], \"admin_only\": true}
+      {\"name\": \"name\", \"label\": \"Name\", \"type\": \"text\", \"required\": true, \"max_length\": 100, \"options\": [], \"admin_only\": false, \"public\": true},
+      {\"name\": \"message\", \"label\": \"Message\", \"type\": \"textarea\", \"required\": true, \"max_length\": 1000, \"options\": [], \"admin_only\": false, \"public\": true},
+      {\"name\": \"internal_note\", \"label\": \"Internal Note\", \"type\": \"textarea\", \"required\": false, \"max_length\": 500, \"options\": [], \"admin_only\": true, \"public\": false}
     ],
     \"settings\": {
       \"honeypot\": \"_gotcha\",
@@ -84,6 +148,7 @@ form_resp=$(curl -fsS -b "$COOKIE" -X POST "$BASE/api/admin/forms" \
 form_id=$(jq -r '.form.id' <<<"$form_resp")
 test -n "$form_id"
 test "$form_id" != "null"
+FORM_CREATED=1
 
 # Public snippets must not leak admin_only field names
 ! jq -r '.snippets.html + .snippets.fetch' <<<"$form_resp" | grep -q 'internal_note'
@@ -114,8 +179,8 @@ grep -q '"status_label":"已公开"' <<<"$patch_resp"
 grep -q '"secret-admin-value"' <<<"$patch_resp"
 
 # Anonymous public results returns published item WITHOUT admin_only field and includes Vary: Authorization
-anon_results=$(curl -fsS -D /tmp/rform-smoke-results.headers "$BASE/api/forms/$slug/results")
-grep -qi '^vary:.*authorization' /tmp/rform-smoke-results.headers
+anon_results=$(curl -fsS -D "$RESULTS_HEADERS" "$BASE/api/forms/$slug/results")
+grep -qi '^vary:.*authorization' "$RESULTS_HEADERS"
 grep -q "\"id\":\"$sub_id\"" <<<"$anon_results"
 ! grep -q 'secret-admin-value' <<<"$anon_results"
 
@@ -126,6 +191,8 @@ tok_resp=$(curl -fsS -b "$COOKIE" -X POST "$BASE/api/admin/tokens" \
 raw_tok=$(jq -r '.token' <<<"$tok_resp")
 tok_id=$(jq -r '.record.id' <<<"$tok_resp")
 test -n "$raw_tok"
+test "$tok_id" != "null"
+TOKEN_CREATED=1
 
 # Authenticated results returns admin_only field
 auth_results=$(curl -fsS -H "Authorization: Bearer $raw_tok" "$BASE/api/forms/$slug/results")
@@ -133,6 +200,7 @@ grep -q 'secret-admin-value' <<<"$auth_results"
 
 # Revoke token and verify it is immediately rejected with 401
 curl -fsS -b "$COOKIE" -X DELETE "$BASE/api/admin/tokens/$tok_id" -H "X-CSRF-Token: $csrf" >/dev/null
+TOKEN_REVOKED=1
 code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $raw_tok" "$BASE/api/forms/$slug/results")
 test "$code" = "401"
 
@@ -144,10 +212,10 @@ grep -q '"ok":true' <<<"$hp_resp"
 grep -q '"id":' <<<"$hp_resp"
 
 # Validation failure returns 400 with structured code/field
-code=$(curl -sS -o /tmp/rform-smoke-err.json -w '%{http_code}' -X POST "$BASE/api/forms/$slug/submit" \
+code=$(curl -sS -o "$ERR_JSON" -w '%{http_code}' -X POST "$BASE/api/forms/$slug/submit" \
   -H 'Content-Type: application/json' -d '{"name":"","message":""}')
 test "$code" = "400"
-grep -q '"code":"required"' /tmp/rform-smoke-err.json
+grep -q '"code":"required"' "$ERR_JSON"
 
 # Type confusion on non-string value returns 400
 code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/api/forms/$slug/submit" \
@@ -170,6 +238,12 @@ curl -fsS -b "$COOKIE" "$BASE/api/admin/hooks" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/api/admin/audit" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/api/admin/outbox" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/api/admin/me" | grep -q '"authenticated":true'
+
+# Delete the created form fixture (submissions cascade) and assert 200.
+code=$(curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE" -X DELETE "$BASE/api/admin/forms/$form_id" \
+  -H "X-CSRF-Token: $csrf")
+test "$code" = "200"
+FORM_DELETED=1
 
 # Logout
 curl -fsS -b "$COOKIE" -X POST "$BASE/api/admin/logout" -H "X-CSRF-Token: $csrf" | grep -q '"ok":true'

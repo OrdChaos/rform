@@ -18,6 +18,9 @@ pub struct Field {
     pub options: Vec<String>,
     #[serde(default)]
     pub admin_only: bool,
+    /// Include this field in the anonymous public-results API.
+    #[serde(default)]
+    pub public: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +61,7 @@ impl Default for FormSchema {
                 max_length: 4000,
                 options: Vec::new(),
                 admin_only: false,
+                public: false,
             }],
         }
     }
@@ -66,9 +70,9 @@ impl Default for FormSchema {
 pub fn default_schema_value() -> Value {
     json!({
         "fields": [
-            {"name": "name", "label": "姓名", "type": "text", "required": true, "max_length": 100},
-            {"name": "email", "label": "邮箱", "type": "email", "required": true, "max_length": 320},
-            {"name": "message", "label": "内容", "type": "textarea", "required": true, "max_length": 4000}
+            {"name": "name", "label": "姓名", "type": "text", "required": true, "max_length": 100, "public": false},
+            {"name": "email", "label": "邮箱", "type": "email", "required": true, "max_length": 320, "public": false},
+            {"name": "message", "label": "内容", "type": "textarea", "required": true, "max_length": 4000, "public": false}
         ]
     })
 }
@@ -355,6 +359,7 @@ mod admin_only_tests {
                     max_length: 100,
                     options: Vec::new(),
                     admin_only: false,
+                    public: true,
                 },
                 Field {
                     name: "admin_note".to_string(),
@@ -364,6 +369,7 @@ mod admin_only_tests {
                     max_length: 100,
                     options: Vec::new(),
                     admin_only: true,
+                    public: false,
                 },
             ],
         }

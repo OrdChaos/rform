@@ -1,4 +1,16 @@
 target
 .git
 .env
+.env.production
+.env.local
 *.sqlite
+*.sqlite-*
+web/node_modules
+web/dist
+*.tsbuildinfo
+hooks.env
+backups/
+secrets/
+.github
+deploy
+README.md

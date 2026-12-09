@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { RefreshCw, RotateCw } from 'lucide-react';
-import { Pagination } from '../components/Pagination';
+import { Pagination, PaginationFallback } from '../components/Pagination';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../lib/api';
-import { formatTime, outboxBadgeClass, outboxStatusLabel } from '../lib/format';
+import { formatTime, outboxBadgeClass, outboxStatusLabel, parsePageParam } from '../lib/format';
 import type { OutboxRow, Pagination as PaginationMeta } from '../lib/types';
 
 interface OutboxResponse {
@@ -15,40 +15,63 @@ interface OutboxResponse {
 export function OutboxPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { notify } = useAuth();
-  const page = Math.max(1, Number(searchParams.get('page') ?? '1') || 1);
+  const page = parsePageParam(searchParams.get('page'));
   const cacheKey = `outbox:${page}`;
-  const cached = getCached<OutboxResponse>(cacheKey);
+  const reqRef = useRef(0);
 
-  const [data, setData] = useState<OutboxResponse | null>(cached ?? null);
-  const [loading, setLoading] = useState(!cached);
+  const [data, setData] = useState<OutboxResponse | null>(null);
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [retryingId, setRetryingId] = useState('');
   const [error, setError] = useState('');
 
   const load = useCallback(
-    async (background = false) => {
+    async (background = false, signal?: AbortSignal) => {
+      const reqId = ++reqRef.current;
       if (background) setRefreshing(true);
       else setLoading(true);
       setError('');
       try {
         const res = await apiFetch<OutboxResponse>(
-          `/api/admin/outbox${page > 1 ? `?page=${page}` : ''}`
+          `/api/admin/outbox${page > 1 ? `?page=${page}` : ''}`,
+          { signal }
         );
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setData(res);
         setCached(cacheKey, res);
       } catch (err) {
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setError(err instanceof Error ? err.message : '加载邮件队列失败');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqId === reqRef.current && !signal?.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [page, cacheKey]
   );
 
   useEffect(() => {
-    void load(Boolean(getCached(cacheKey)));
+    const controller = new AbortController();
+    const cached = getCached<OutboxResponse>(cacheKey);
+    setData(cached ?? null);
+    setError('');
+    setLoading(!cached);
+    void load(Boolean(cached), controller.signal);
+    return () => controller.abort();
   }, [load, cacheKey]);
+
+  // Clamp an out-of-range `?page=` once the server reports the real page count.
+  useEffect(() => {
+    if (!data) return;
+    const totalPages = Math.max(1, Math.trunc(data.pagination.total_pages) || 1);
+    if (page <= totalPages) return;
+    const next = new URLSearchParams(searchParams);
+    if (totalPages > 1) next.set('page', String(totalPages));
+    else next.delete('page');
+    setSearchParams(next, { replace: true });
+  }, [data, page, searchParams, setSearchParams]);
 
   const setPage = (nextPage: number) => {
     const next = new URLSearchParams();
@@ -59,7 +82,9 @@ export function OutboxPage() {
   const handleRetry = async (rowId: string) => {
     setRetryingId(rowId);
     try {
-      await apiFetch(`/api/admin/outbox/${rowId}/retry`, { method: 'POST' });
+      await apiFetch(`/api/admin/outbox/${encodeURIComponent(rowId)}/retry`, {
+        method: 'POST',
+      });
       invalidateCache('outbox:');
       notify('已重新加入发送队列');
       await load(true);
@@ -121,7 +146,9 @@ export function OutboxPage() {
                 {data.rows.map((row) => (
                   <tr key={row.id}>
                     <td className="mono">
-                      <Link to={`/admin/submissions/${row.submission_id}`}>
+                      <Link
+                        to={`/admin/submissions/${encodeURIComponent(row.submission_id)}`}
+                      >
                         {row.submission_id.slice(0, 8)}
                       </Link>
                     </td>
@@ -160,7 +187,11 @@ export function OutboxPage() {
           </div>
         )}
 
-        {data && <Pagination pagination={data.pagination} onPageChange={setPage} />}
+        {data ? (
+          <Pagination pagination={data.pagination} onPageChange={setPage} />
+        ) : error ? (
+          <PaginationFallback page={page} onPageChange={setPage} />
+        ) : null}
       </div>
     </div>
   );

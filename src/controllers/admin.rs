@@ -3,16 +3,18 @@ use std::path::{Component, Path as FsPath, PathBuf};
 use std::time::Duration as StdDuration;
 
 use ::cookie::SameSite;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
 use chrono::{Duration, Utc};
+use futures_util::stream::try_unfold;
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
-use sea_orm::sea_query::Expr;
-use sea_orm::{FromQueryResult, Statement};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr};
+use sea_orm::{Condition, DatabaseConnection, FromQueryResult, Select, Statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use time::Duration as CookieDuration;
@@ -25,6 +27,7 @@ use crate::services::auth::{
 };
 use crate::services::email;
 use crate::services::hooks;
+use crate::services::html::escape_html;
 use crate::services::ratelimit;
 use crate::services::schema::{parse_schema, Field, FormSchema};
 use crate::services::settings::{
@@ -199,7 +202,22 @@ fn attach_legacy_cookie_clears(ctx: &AppContext, mut response: Response) -> Resp
     response
 }
 
-fn same_origin_ok(headers: &HeaderMap) -> bool {
+/// Host the SPA is served from. In production this is pinned to `APP_URL` so a
+/// forged `Host`/`X-Forwarded-Host` cannot weaken the same-origin check.
+fn expected_host(ctx: &AppContext) -> Option<String> {
+    if !matches!(ctx.environment, Environment::Production) {
+        return None;
+    }
+    let raw = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_string();
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+fn same_origin_ok(ctx: &AppContext, headers: &HeaderMap) -> bool {
     let fetch_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
     if let Some(site) = fetch_site {
         if !matches!(site, "same-origin" | "none") {
@@ -210,11 +228,14 @@ fn same_origin_ok(headers: &HeaderMap) -> bool {
         if origin == "null" {
             return fetch_site == Some("same-origin");
         }
-        let host_header = headers
-            .get("x-forwarded-host")
-            .filter(|_| crate::services::cap::env_bool("TRUST_PROXY", false))
-            .or_else(|| headers.get(header::HOST))
-            .and_then(|v| v.to_str().ok());
+        let host_header = expected_host(ctx).or_else(|| {
+            headers
+                .get("x-forwarded-host")
+                .filter(|_| crate::services::cap::env_bool("TRUST_PROXY", false))
+                .or_else(|| headers.get(header::HOST))
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string)
+        });
         if let Some(host) = host_header {
             let Ok(parsed) = url::Url::parse(origin) else {
                 return false;
@@ -223,7 +244,7 @@ fn same_origin_ok(headers: &HeaderMap) -> bool {
                 Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or("")),
                 None => parsed.host_str().unwrap_or("").to_string(),
             };
-            if !origin_host.eq_ignore_ascii_case(host) {
+            if !origin_host.eq_ignore_ascii_case(&host) {
                 return false;
             }
         }
@@ -269,7 +290,7 @@ async fn require_mutation_auth(
             "登录已过期，请重新登录",
         ));
     };
-    if !same_origin_ok(headers) || !csrf_header_ok(headers, &session) {
+    if !same_origin_ok(ctx, headers) || !csrf_header_ok(headers, &session) {
         return Err(api_error(StatusCode::FORBIDDEN, "CSRF 校验失败"));
     }
     Ok((admin, session))
@@ -339,6 +360,9 @@ struct FieldDto {
     options: Vec<String>,
     #[serde(default)]
     admin_only: bool,
+    /// Include this field in the anonymous public-results API.
+    #[serde(default)]
+    public: bool,
 }
 
 fn default_field_kind() -> String {
@@ -359,6 +383,7 @@ impl From<&Field> for FieldDto {
             max_length: field.max_length,
             options: field.options.clone(),
             admin_only: field.admin_only,
+            public: field.public,
         }
     }
 }
@@ -422,6 +447,7 @@ fn validate_fields_dto(
             max_length: row.max_length.clamp(1, 20_000),
             options,
             admin_only: row.admin_only,
+            public: row.public && !row.admin_only,
         });
     }
 
@@ -526,41 +552,44 @@ fn build_snippets(
 
     let public_fields: Vec<&FieldDto> = fields.iter().filter(|f| !f.admin_only).collect();
 
-    let mut html_lines = vec![format!("<form method=\"post\" action=\"{submit_url}\">")];
+    // This snippet is pasted into third-party pages, so every interpolated
+    // value (labels, option text, names, action URL) must be HTML-escaped.
+    let mut html_lines = vec![format!(
+        "<form method=\"post\" action=\"{}\">",
+        escape_html(&submit_url)
+    )];
     for field in &public_fields {
         let req = if field.required { " required" } else { "" };
-        let label = if field.label.is_empty() {
+        let label_source = if field.label.is_empty() {
             &field.name
         } else {
             &field.label
         };
+        let label = escape_html(label_source);
+        let name = escape_html(&field.name);
         match field.kind.as_str() {
             "textarea" => {
                 html_lines.push(format!(
-                    "  <label>{label}<textarea name=\"{}\"{req}></textarea></label>",
-                    field.name
+                    "  <label>{label}<textarea name=\"{name}\"{req}></textarea></label>"
                 ));
             }
             "select" => {
-                html_lines.push(format!(
-                    "  <label>{label}<select name=\"{}\"{req}>",
-                    field.name
-                ));
+                html_lines.push(format!("  <label>{label}<select name=\"{name}\"{req}>"));
                 for opt in &field.options {
+                    let opt = escape_html(opt);
                     html_lines.push(format!("    <option value=\"{opt}\">{opt}</option>"));
                 }
                 html_lines.push("  </select></label>".to_string());
             }
             "checkbox" => {
                 html_lines.push(format!(
-                    "  <label><input type=\"checkbox\" name=\"{}\" value=\"1\"{req}> {label}</label>",
-                    field.name
+                    "  <label><input type=\"checkbox\" name=\"{name}\" value=\"1\"{req}> {label}</label>"
                 ));
             }
             kind => {
+                let kind = escape_html(kind);
                 html_lines.push(format!(
-                    "  <label>{label}<input type=\"{kind}\" name=\"{}\"{req}></label>",
-                    field.name
+                    "  <label>{label}<input type=\"{kind}\" name=\"{name}\"{req}></label>"
                 ));
             }
         }
@@ -568,7 +597,7 @@ fn build_snippets(
     if !settings.honeypot.trim().is_empty() {
         html_lines.push(format!(
             "  <input type=\"text\" name=\"{}\" tabindex=\"-1\" autocomplete=\"off\" hidden>",
-            settings.honeypot
+            escape_html(&settings.honeypot)
         ));
     }
     html_lines.push("  <button type=\"submit\">提交</button>".to_string());
@@ -628,7 +657,7 @@ fn friendly_db_save_error(err: &DbErr) -> &'static str {
 }
 
 fn pagination_meta(total_count: u64, page: u64) -> (u64, u64, u64) {
-    let total_pages = total_count.div_ceil(PAGE_SIZE).max(1);
+    let total_pages = std::cmp::max(total_count.div_ceil(PAGE_SIZE), 1);
     let page = page.clamp(1, total_pages);
     let offset = (page - 1) * PAGE_SIZE;
     (page, total_pages, offset)
@@ -829,11 +858,26 @@ async fn api_login(
     remote: RemoteIP,
     Json(body): Json<LoginBody>,
 ) -> Result<Response> {
-    if !same_origin_ok(&headers) {
+    if !same_origin_ok(&ctx, &headers) {
         return Ok(api_error(StatusCode::FORBIDDEN, "跨站请求被拒绝"));
     }
 
     let ip = ratelimit::client_ip(&headers, remote);
+
+    // Global ceiling: bounds total Argon2 work even when per-IP/account buckets
+    // are bypassed by a distributed attacker.
+    let global_limit = std::env::var("LOGIN_GLOBAL_PER_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(300);
+    if !ratelimit::allow("login:global", global_limit, StdDuration::from_secs(60)) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录服务繁忙，请稍后再试",
+        ));
+    }
+
     if !ratelimit::allow(&format!("login:ip:{ip}"), 5, StdDuration::from_secs(60)) {
         return Ok(api_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1009,6 +1053,15 @@ async fn api_password_update(
     active.password_hash = Set(new_hash);
     active.update(&ctx.db).await?;
 
+    // Rotate the current session (new token + CSRF) and drop every other
+    // session, so a stolen cookie stops working after a password change.
+    let new_token = random_hex(32);
+    let new_csrf = random_hex(32);
+    let mut active_session: sessions::ActiveModel = session.clone().into();
+    active_session.token_hash = Set(hash_token(&new_token));
+    active_session.csrf = Set(new_csrf.clone());
+    active_session.update(&ctx.db).await?;
+
     sessions::Entity::delete_many()
         .filter(sessions::Column::AdminId.eq(&admin.id))
         .filter(sessions::Column::Id.ne(&session.id))
@@ -1023,7 +1076,13 @@ async fn api_password_update(
         None,
     )
     .await;
-    Ok(api_ok(json!({ "ok": true, "active_sessions": 1 })))
+    let cookie = build_session_cookie(&ctx, new_token, CookieDuration::hours(SESSION_HOURS));
+    let response = (
+        jar.add(cookie),
+        api_ok(json!({ "ok": true, "csrf": new_csrf, "active_sessions": 1 })),
+    )
+        .into_response();
+    Ok(attach_legacy_cookie_clears(&ctx, response))
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,24 +1471,48 @@ fn summarize_payload(schema: Option<&FormSchema>, payload: &Value) -> String {
     }
 }
 
-fn submission_matches_query(item: &submissions::Model, needle: &str) -> bool {
-    if item.id.to_ascii_lowercase().contains(needle) {
-        return true;
+/// Case-insensitive `contains` pattern with LIKE metacharacters escaped, so a
+/// search term can never widen the match to the whole table.
+fn like_contains(needle: &str) -> LikeExpr {
+    let escaped = needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    LikeExpr::new(format!("%{escaped}%")).escape('\\')
+}
+
+/// Database-side search across id, IP, notes and the JSON payload.
+///
+/// Pushing this into SQL keeps the admin search path from loading thousands of
+/// rows (and copying every payload) into application memory.
+fn search_condition(needle: &str) -> Condition {
+    let pattern = like_contains(&needle.to_ascii_lowercase());
+    let lower = |expr: Expr| -> Expr { Func::lower(expr).into() };
+    Condition::any()
+        .add(lower(Expr::col(submissions::Column::Id)).like(pattern.clone()))
+        .add(lower(Expr::col(submissions::Column::Ip)).like(pattern.clone()))
+        .add(lower(Expr::col(submissions::Column::Notes)).like(pattern.clone()))
+        .add(lower(Expr::col(submissions::Column::Payload).cast_as("text")).like(pattern))
+}
+
+/// Shared filter builder for the submissions list and export endpoints.
+fn submission_filter(
+    form_id: &str,
+    status: &str,
+    hook_status: &str,
+    q: &str,
+) -> Select<submissions::Entity> {
+    let mut query = submissions::Entity::find().filter(submissions::Column::FormId.eq(form_id));
+    if !status.is_empty() {
+        query = query.filter(submissions::Column::Status.eq(status));
     }
-    if let Some(ip) = &item.ip {
-        if ip.to_ascii_lowercase().contains(needle) {
-            return true;
-        }
+    if !hook_status.is_empty() {
+        query = query.filter(submissions::Column::HookStatus.eq(hook_status));
     }
-    if let Some(notes) = &item.notes {
-        if notes.to_ascii_lowercase().contains(needle) {
-            return true;
-        }
+    if !q.is_empty() {
+        query = query.filter(search_condition(q));
     }
-    item.payload
-        .to_string()
-        .to_ascii_lowercase()
-        .contains(needle)
+    query
 }
 
 async fn api_submissions_index(
@@ -1473,45 +1556,16 @@ async fn api_submissions_index(
         .to_string();
     let search_query = query.q.unwrap_or_default().trim().to_string();
 
-    let mut base_query =
-        submissions::Entity::find().filter(submissions::Column::FormId.eq(id.clone()));
-    if !status_filter.is_empty() {
-        base_query = base_query.filter(submissions::Column::Status.eq(&status_filter));
-    }
-    if !hook_status_filter.is_empty() {
-        base_query = base_query.filter(submissions::Column::HookStatus.eq(&hook_status_filter));
-    }
+    let base_query = submission_filter(&id, &status_filter, &hook_status_filter, &search_query);
 
-    let (page, total_pages, total_count, rows) = if search_query.is_empty() {
-        let total_count = base_query.clone().count(&ctx.db).await?;
-        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-        let rows = base_query
-            .order_by_desc(submissions::Column::CreatedAt)
-            .offset(offset)
-            .limit(PAGE_SIZE)
-            .all(&ctx.db)
-            .await?;
-        (page, total_pages, total_count, rows)
-    } else {
-        let needle = search_query.to_ascii_lowercase();
-        let candidates = base_query
-            .order_by_desc(submissions::Column::CreatedAt)
-            .limit(2000)
-            .all(&ctx.db)
-            .await?;
-        let matched: Vec<submissions::Model> = candidates
-            .into_iter()
-            .filter(|item| submission_matches_query(item, &needle))
-            .collect();
-        let total_count = matched.len() as u64;
-        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-        let rows = matched
-            .into_iter()
-            .skip(offset as usize)
-            .take(PAGE_SIZE as usize)
-            .collect();
-        (page, total_pages, total_count, rows)
-    };
+    let total_count = base_query.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let rows = base_query
+        .order_by_desc(submissions::Column::CreatedAt)
+        .offset(offset)
+        .limit(PAGE_SIZE)
+        .all(&ctx.db)
+        .await?;
 
     let settings = FormSettings::from_value(&form.settings);
     let parsed_schema = parse_schema(&form.schema).ok();
@@ -1549,6 +1603,7 @@ struct ExportQuery {
     format: Option<String>,
     status: Option<String>,
     hook_status: Option<String>,
+    q: Option<String>,
 }
 
 /// Neutralizes CSV formula injection (`=`, `+`, `-`, `@`, tab, CR) and quotes cell per RFC 4180.
@@ -1571,6 +1626,213 @@ fn csv_escape_cell(raw: &str) -> String {
     }
 }
 
+const EXPORT_MAX_ROWS: u64 = 5000;
+const EXPORT_BATCH_ROWS: u64 = 200;
+
+fn export_io_error(err: sea_orm::DbErr) -> std::io::Error {
+    std::io::Error::other(err.to_string())
+}
+
+struct CsvCursor {
+    db: DatabaseConnection,
+    query: Select<submissions::Entity>,
+    field_names: Vec<String>,
+    header: String,
+    offset: u64,
+    remaining: u64,
+    first: bool,
+}
+
+fn csv_header_line(field_names: &[String]) -> String {
+    let mut cols = vec![
+        "id".to_string(),
+        "created_at".to_string(),
+        "status".to_string(),
+        "hook_status".to_string(),
+        "ip".to_string(),
+        "notes".to_string(),
+    ];
+    cols.extend(field_names.iter().cloned());
+    let mut line = String::from("\u{FEFF}");
+    line.push_str(
+        &cols
+            .iter()
+            .map(|c| csv_escape_cell(c))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    line.push('\n');
+    line
+}
+
+fn csv_row_line(row: &submissions::Model, field_names: &[String]) -> String {
+    let payload_map = row.payload.as_object();
+    let mut cols = vec![
+        row.id.clone(),
+        row.created_at.to_rfc3339(),
+        row.status.clone(),
+        row.hook_status.clone(),
+        row.ip.clone().unwrap_or_default(),
+        row.notes.clone().unwrap_or_default(),
+    ];
+    for fname in field_names {
+        let val = payload_map
+            .and_then(|m| m.get(fname))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        cols.push(val);
+    }
+    let mut line = cols
+        .iter()
+        .map(|c| csv_escape_cell(c))
+        .collect::<Vec<_>>()
+        .join(",");
+    line.push('\n');
+    line
+}
+
+fn csv_export_stream(
+    db: DatabaseConnection,
+    query: Select<submissions::Entity>,
+    field_names: Vec<String>,
+    rows: u64,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    let header = csv_header_line(&field_names);
+    try_unfold(
+        CsvCursor {
+            db,
+            query,
+            field_names,
+            header,
+            offset: 0,
+            remaining: rows,
+            first: true,
+        },
+        |mut cursor| async move {
+            if cursor.remaining == 0 && !cursor.first {
+                return Ok(None);
+            }
+            let batch = if cursor.remaining == 0 {
+                Vec::new()
+            } else {
+                cursor
+                    .query
+                    .clone()
+                    .order_by_desc(submissions::Column::CreatedAt)
+                    .offset(cursor.offset)
+                    .limit(std::cmp::min(EXPORT_BATCH_ROWS, cursor.remaining))
+                    .all(&cursor.db)
+                    .await
+                    .map_err(export_io_error)?
+            };
+            if batch.is_empty() && !cursor.first {
+                return Ok(None);
+            }
+            let mut chunk = String::new();
+            if cursor.first {
+                chunk.push_str(&cursor.header);
+                cursor.first = false;
+            }
+            for row in &batch {
+                chunk.push_str(&csv_row_line(row, &cursor.field_names));
+            }
+            cursor.offset += batch.len() as u64;
+            cursor.remaining = cursor.remaining.saturating_sub(batch.len() as u64);
+            Ok(Some((Bytes::from(chunk.into_bytes()), cursor)))
+        },
+    )
+}
+
+struct JsonCursor {
+    db: DatabaseConnection,
+    query: Select<submissions::Entity>,
+    offset: u64,
+    remaining: u64,
+    started: bool,
+    first_row: bool,
+    closed: bool,
+}
+
+fn json_export_stream(
+    db: DatabaseConnection,
+    query: Select<submissions::Entity>,
+    rows: u64,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    try_unfold(
+        JsonCursor {
+            db,
+            query,
+            offset: 0,
+            remaining: rows,
+            started: false,
+            first_row: true,
+            closed: false,
+        },
+        |mut cursor| async move {
+            if cursor.closed {
+                return Ok(None);
+            }
+            let batch = if cursor.remaining == 0 {
+                Vec::new()
+            } else {
+                cursor
+                    .query
+                    .clone()
+                    .order_by_desc(submissions::Column::CreatedAt)
+                    .offset(cursor.offset)
+                    .limit(std::cmp::min(EXPORT_BATCH_ROWS, cursor.remaining))
+                    .all(&cursor.db)
+                    .await
+                    .map_err(export_io_error)?
+            };
+            let mut chunk = String::new();
+            if !cursor.started {
+                chunk.push('[');
+                cursor.started = true;
+            }
+            if batch.is_empty() {
+                chunk.push(']');
+                cursor.closed = true;
+            } else {
+                for row in &batch {
+                    if !cursor.first_row {
+                        chunk.push(',');
+                    }
+                    chunk.push_str(&serde_json::to_string(row).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                    })?);
+                    cursor.first_row = false;
+                }
+                cursor.offset += batch.len() as u64;
+                cursor.remaining = cursor.remaining.saturating_sub(batch.len() as u64);
+            }
+            Ok(Some((Bytes::from(chunk.into_bytes()), cursor)))
+        },
+    )
+}
+
+fn download_response(body: Body, content_type: &'static str, disposition: String) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, val);
+    }
+    response
+}
+
 async fn api_submissions_export(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -1583,6 +1845,24 @@ async fn api_submissions_export(
     let Some(form) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
+
+    // Exports are the most expensive read path; keep a per-admin ceiling so a
+    // stolen session cannot drive the database into the ground.
+    if !ratelimit::allow(
+        &format!("admin:export:{}", admin.id),
+        10,
+        StdDuration::from_secs(60),
+    ) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "导出过于频繁，请稍后再试",
+        ));
+    }
+
+    let fmt = query.format.as_deref().unwrap_or("csv");
+    if !matches!(fmt, "csv" | "json") {
+        return Ok(api_error(StatusCode::BAD_REQUEST, "不支持的导出格式"));
+    }
 
     let status_filter = query.status.as_deref().map(str::trim).filter(|s| {
         crate::services::statuses::allowed(&FormSettings::from_value(&form.settings), s)
@@ -1598,119 +1878,47 @@ async fn api_submissions_export(
         ]
         .contains(s)
     });
-    let mut q = submissions::Entity::find().filter(submissions::Column::FormId.eq(&id));
-    if let Some(st) = status_filter {
-        q = q.filter(submissions::Column::Status.eq(st));
-    }
-    if let Some(hs) = hook_status_filter {
-        q = q.filter(submissions::Column::HookStatus.eq(hs));
-    }
-    let rows = q
-        .order_by_desc(submissions::Column::CreatedAt)
-        .limit(5000)
-        .all(&ctx.db)
-        .await?;
+    let search_filter = query.q.unwrap_or_default().trim().to_string();
 
-    let fmt = query.format.as_deref().unwrap_or("csv");
+    let base = submission_filter(
+        &id,
+        status_filter.unwrap_or(""),
+        hook_status_filter.unwrap_or(""),
+        &search_filter,
+    );
+    let total_count = base.clone().count(&ctx.db).await?;
+    let export_rows = std::cmp::min(total_count, EXPORT_MAX_ROWS);
+
     audit(
         &ctx,
         &admin.id,
         "export",
         "form",
         Some(&id),
-        Some(&format!("format={fmt}, count={}", rows.len())),
+        Some(&format!(
+            "format={fmt}, total={total_count}, exported={export_rows}"
+        )),
     )
     .await;
 
     if fmt == "json" {
-        let body = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string());
-        let disposition = format!("attachment; filename=\"{}-submissions.json\"", form.slug);
-        let mut response = (StatusCode::OK, body).into_response();
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json; charset=utf-8"),
-        );
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if let Ok(val) = HeaderValue::from_str(&disposition) {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_DISPOSITION, val);
-        }
-        return Ok(response);
+        let stream = json_export_stream(ctx.db.clone(), base, export_rows);
+        return Ok(download_response(
+            Body::from_stream(stream),
+            "application/json; charset=utf-8",
+            format!("attachment; filename=\"{}-submissions.json\"", form.slug),
+        ));
     }
 
     let field_names: Vec<String> = parse_schema(&form.schema)
         .map(|s| s.fields.into_iter().map(|f| f.name).collect())
         .unwrap_or_default();
-
-    let mut csv = String::from("\u{FEFF}");
-    let mut header_cols = vec![
-        "id".to_string(),
-        "created_at".to_string(),
-        "status".to_string(),
-        "hook_status".to_string(),
-        "ip".to_string(),
-        "notes".to_string(),
-    ];
-    header_cols.extend(field_names.iter().cloned());
-    csv.push_str(
-        &header_cols
-            .iter()
-            .map(|c| csv_escape_cell(c))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    csv.push('\n');
-
-    for row in rows {
-        let payload_map = row.payload.as_object();
-        let mut cols = vec![
-            row.id,
-            row.created_at.to_rfc3339(),
-            row.status,
-            row.hook_status,
-            row.ip.unwrap_or_default(),
-            row.notes.unwrap_or_default(),
-        ];
-        for fname in &field_names {
-            let val = payload_map
-                .and_then(|m| m.get(fname))
-                .map(|v| match v {
-                    Value::String(s) => s.clone(),
-                    Value::Bool(b) => b.to_string(),
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            cols.push(val);
-        }
-        csv.push_str(
-            &cols
-                .iter()
-                .map(|c| csv_escape_cell(c))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        csv.push('\n');
-    }
-
-    let disposition = format!("attachment; filename=\"{}-submissions.csv\"", form.slug);
-    let mut response = (StatusCode::OK, csv).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/csv; charset=utf-8"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(val) = HeaderValue::from_str(&disposition) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_DISPOSITION, val);
-    }
-    Ok(response)
+    let stream = csv_export_stream(ctx.db.clone(), base, field_names, export_rows);
+    Ok(download_response(
+        Body::from_stream(stream),
+        "text/csv; charset=utf-8",
+        format!("attachment; filename=\"{}-submissions.csv\"", form.slug),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1730,6 +1938,16 @@ async fn api_submissions_bulk(
         Ok(pair) => pair,
         Err(resp) => return Ok(resp),
     };
+    if !ratelimit::allow(
+        &format!("admin:bulk:{}", admin.id),
+        30,
+        StdDuration::from_secs(60),
+    ) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "批量操作过于频繁，请稍后再试",
+        ));
+    }
 
     let ids: Vec<String> = body
         .ids
@@ -2554,7 +2772,46 @@ async fn api_audit_index(
 
 #[cfg(test)]
 mod tests {
-    use super::{csv_escape_cell, sanitize_static_rel_path};
+    use super::{build_snippets, csv_escape_cell, sanitize_static_rel_path, FieldDto};
+    use crate::services::settings::FormSettings;
+    use serde_json::Value;
+
+    fn field(name: &str, label: &str, kind: &str, options: Vec<String>) -> FieldDto {
+        FieldDto {
+            name: name.to_string(),
+            label: label.to_string(),
+            kind: kind.to_string(),
+            required: false,
+            max_length: 100,
+            options,
+            admin_only: false,
+            public: false,
+        }
+    }
+
+    #[test]
+    fn snippets_escape_admin_supplied_markup() {
+        let fields = vec![
+            field("q", "\"><img src=x onerror=alert(1)>", "text", vec![]),
+            field(
+                "choice",
+                "Choice",
+                "select",
+                vec!["\"><script>alert(1)</script>".to_string()],
+            ),
+        ];
+        let snippets = build_snippets(
+            "https://forms.example.com",
+            "demo",
+            &fields,
+            &FormSettings::default(),
+        );
+        let html = snippets.get("html").and_then(Value::as_str).unwrap();
+        assert!(!html.contains("<img"), "snippet must escape labels: {html}");
+        assert!(!html.contains("<script>"), "snippet must escape options");
+        assert!(html.contains("&lt;img"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
 
     #[test]
     fn csv_escape_neutralizes_formulas_and_quotes() {

@@ -21,6 +21,15 @@ use crate::services::{
 
 const MAX_BODY: usize = 16 * 1024;
 
+/// Prevents control characters from forging additional log lines.
+fn log_safe(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect()
+}
+
 pub fn routes() -> Routes {
     Routes::new()
         .get("/api/forms/{slug}", form_meta)
@@ -168,7 +177,7 @@ async fn results_inner(
         Some(raw) => match api_tokens::authenticate(&ctx.db, &raw).await {
             Ok(Some(auth)) => Some(auth),
             Ok(None) => {
-                tracing::warn!(ip = %ip, slug = %slug, "invalid api token on results endpoint");
+                tracing::warn!(ip = %ip, slug = %log_safe(slug), "invalid api token on results endpoint");
                 if !ratelimit::allow(
                     &format!("results_auth_fail:{ip}"),
                     10,
@@ -291,7 +300,15 @@ async fn results_inner(
         .map(|s| {
             s.fields
                 .iter()
-                .filter(|f| include_admin_fields || !f.admin_only)
+                .filter(|f| {
+                    if include_admin_fields {
+                        true
+                    } else {
+                        // Anonymous callers only see fields explicitly marked
+                        // public; admin_only fields are never exposed.
+                        !f.admin_only && f.public
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default();

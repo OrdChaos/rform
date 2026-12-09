@@ -796,9 +796,10 @@ fn bearer_header(secret_ref: &str) -> Result<Option<String>, String> {
             settings::HOOK_SECRET_ENV_PREFIX
         ));
     }
-    let value = std::env::var(key).map_err(|_| format!("Hook 密钥环境变量未设置: {key}"))?;
+    let value = crate::services::secret::read_secret(key)
+        .ok_or_else(|| format!("Hook 密钥未设置（{key} 或 {key}_FILE）: {key}"))?;
     if value.trim().is_empty() {
-        return Err(format!("Hook 密钥环境变量为空: {key}"));
+        return Err(format!("Hook 密钥为空: {key}"));
     }
     Ok(Some(format!("Bearer {}", value.trim())))
 }
@@ -830,6 +831,7 @@ impl HookExecutor for HttpJsonExecutor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn openai_verdict(
     endpoint: &str,
     model: &str,
@@ -838,6 +840,7 @@ async fn openai_verdict(
     max_tokens: u64,
     body: &Value,
     timeout_ms: u64,
+    allow_auto_approve: bool,
 ) -> Result<HookOutcome, String> {
     let parsed = settings::validate_hook_url(endpoint)?;
     let client = build_pinned_client(&parsed, timeout_ms).await?;
@@ -881,7 +884,22 @@ async fn openai_verdict(
         .and_then(Value::as_str)
         .ok_or_else(|| "LLM 响应缺少 choices[0].message.content".to_string())?;
     let json_text = extract_json_object(content);
-    parse_verdict(json_text.as_bytes())
+    let outcome = parse_verdict(json_text.as_bytes())?;
+    Ok(apply_llm_approval_policy(outcome, allow_auto_approve))
+}
+
+/// An LLM verdict is advisory: a prompt-injected submission must not be able to
+/// get itself auto-approved (and trigger the notification email) unless the
+/// operator explicitly opted in with `"auto_approve": true`.
+fn apply_llm_approval_policy(mut outcome: HookOutcome, allow_auto_approve: bool) -> HookOutcome {
+    if !allow_auto_approve && outcome.decision == HookDecision::Approve {
+        outcome.decision = HookDecision::Review;
+        outcome.reason = Some(match outcome.reason {
+            Some(reason) => format!("[自动放行未启用，转人工复核] {reason}"),
+            None => "审核模型建议放行，但自动放行未启用，已转人工复核".to_string(),
+        });
+    }
+    outcome
 }
 
 #[async_trait]
@@ -896,6 +914,10 @@ impl HookExecutor for OpenAiCompatibleExecutor {
             .get("max_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_MAX_TOKENS);
+        let allow_auto_approve = config
+            .get("auto_approve")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let body = request_envelope(input, config);
         openai_verdict(
             endpoint,
@@ -905,6 +927,7 @@ impl HookExecutor for OpenAiCompatibleExecutor {
             max_tokens,
             &body,
             hook.timeout_ms,
+            allow_auto_approve,
         )
         .await
     }
@@ -963,6 +986,31 @@ mod tests {
         assert_eq!(
             compute_aggregate_status(&[sample_job("approved"), sample_job("rejected")]),
             Some("rejected")
+        );
+    }
+
+    #[test]
+    fn llm_approvals_require_explicit_opt_in() {
+        let outcome = HookOutcome {
+            decision: HookDecision::Approve,
+            reason: Some("looks fine".to_string()),
+            labels: Vec::new(),
+        };
+        let downgraded = apply_llm_approval_policy(outcome.clone(), false);
+        assert_eq!(downgraded.decision, HookDecision::Review);
+        assert!(downgraded.reason.unwrap().contains("转人工复核"));
+
+        let allowed = apply_llm_approval_policy(outcome, true);
+        assert_eq!(allowed.decision, HookDecision::Approve);
+
+        let rejected = HookOutcome {
+            decision: HookDecision::Reject,
+            reason: None,
+            labels: Vec::new(),
+        };
+        assert_eq!(
+            apply_llm_approval_policy(rejected, false).decision,
+            HookDecision::Reject
         );
     }
 

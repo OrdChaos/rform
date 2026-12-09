@@ -2,6 +2,7 @@ import { FormEvent, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch } from '../lib/api';
+import { safeAdminRedirect } from '../lib/format';
 import type { AuthSession } from '../lib/types';
 
 export function LoginPage() {
@@ -14,7 +15,7 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
 
   if (session) {
-    const dest = (location.state as { from?: string } | null)?.from || '/admin/forms';
+    const dest = safeAdminRedirect((location.state as { from?: unknown } | null)?.from);
     return <Navigate to={dest} replace />;
   }
 
@@ -29,7 +30,7 @@ export function LoginPage() {
         skipAuthRedirect: true,
       });
       setSession(data);
-      const dest = (location.state as { from?: string } | null)?.from || '/admin/forms';
+      const dest = safeAdminRedirect((location.state as { from?: unknown } | null)?.from);
       navigate(dest, { replace: true });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '登录失败，请稍后重试');

@@ -110,10 +110,7 @@ pub async fn verify(token: &str) -> bool {
             return false;
         }
     };
-    let Some(secret) = std::env::var("CAP_SECRET")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    else {
+    let Some(secret) = crate::services::secret::read_secret("CAP_SECRET") else {
         tracing::error!("CAP_ENABLED is true but CAP_SECRET is missing");
         return false;
     };

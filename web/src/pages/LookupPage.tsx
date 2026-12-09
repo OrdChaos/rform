@@ -31,7 +31,7 @@ export function LookupPage() {
         `/api/admin/submissions?q=${encodeURIComponent(trimmed)}`
       );
       if (res.exact) {
-        navigate(`/admin/submissions/${res.exact}`);
+        navigate(`/admin/submissions/${encodeURIComponent(res.exact)}`);
         return;
       }
       setMatches(res.matches);
@@ -64,6 +64,7 @@ export function LookupPage() {
                 <input
                   id="lookup-q"
                   className="input mono"
+                  autoComplete="off"
                   placeholder="例如：8f3a1c2d 或完整 UUID"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
@@ -94,7 +95,7 @@ export function LookupPage() {
                 {matches.map((item) => (
                   <tr key={item.id}>
                     <td className="mono">
-                      <Link to={`/admin/submissions/${item.id}`}>{item.id}</Link>
+                      <Link to={`/admin/submissions/${encodeURIComponent(item.id)}`}>{item.id}</Link>
                     </td>
                     <td>
                       <span className={statusBadgeClass(item.status)}>
@@ -108,7 +109,10 @@ export function LookupPage() {
                     </td>
                     <td className="mono text-muted">{formatTime(item.created_at)}</td>
                     <td className="col-actions">
-                      <Link to={`/admin/submissions/${item.id}`} className="btn btn-sm">
+                      <Link
+                        to={`/admin/submissions/${encodeURIComponent(item.id)}`}
+                        className="btn btn-sm"
+                      >
                         查看
                       </Link>
                     </td>

@@ -2800,6 +2800,7 @@ dependencies = [
  "chrono",
  "cookie",
  "dotenvy",
+ "futures-util",
  "hex",
  "lettre",
  "loco-rs",

@@ -9,3 +9,5 @@
 .DS_Store
 /rform_development.sqlite-*
 /rform_test.sqlite*
+backups/
+secrets/

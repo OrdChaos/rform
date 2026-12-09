@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
-import { Pagination } from '../components/Pagination';
+import { Pagination, PaginationFallback } from '../components/Pagination';
 import { apiFetch, getCached, setCached } from '../lib/api';
-import { formatTime } from '../lib/format';
+import { formatTime, parsePageParam } from '../lib/format';
 import type { AuditLogRow, Pagination as PaginationMeta } from '../lib/types';
 
 interface AuditResponse {
@@ -11,41 +11,68 @@ interface AuditResponse {
   pagination: PaginationMeta;
 }
 
+// Defense in depth: the server currently only emits these paths, but never
+// hand arbitrary server data to a router Link.
+const ADMIN_TARGET_RE = /^\/admin\/(forms|submissions)\/[A-Za-z0-9-]+$/;
+
 export function AuditPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const page = Math.max(1, Number(searchParams.get('page') ?? '1') || 1);
+  const page = parsePageParam(searchParams.get('page'));
   const cacheKey = `audit:${page}`;
-  const cached = getCached<AuditResponse>(cacheKey);
+  const reqRef = useRef(0);
 
-  const [data, setData] = useState<AuditResponse | null>(cached ?? null);
-  const [loading, setLoading] = useState(!cached);
+  const [data, setData] = useState<AuditResponse | null>(null);
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
 
   const load = useCallback(
-    async (background = false) => {
+    async (background = false, signal?: AbortSignal) => {
+      const reqId = ++reqRef.current;
       if (background) setRefreshing(true);
       else setLoading(true);
       setError('');
       try {
         const res = await apiFetch<AuditResponse>(
-          `/api/admin/audit${page > 1 ? `?page=${page}` : ''}`
+          `/api/admin/audit${page > 1 ? `?page=${page}` : ''}`,
+          { signal }
         );
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setData(res);
         setCached(cacheKey, res);
       } catch (err) {
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setError(err instanceof Error ? err.message : '加载审计日志失败');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqId === reqRef.current && !signal?.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [page, cacheKey]
   );
 
   useEffect(() => {
-    void load(Boolean(getCached(cacheKey)));
+    const controller = new AbortController();
+    const cached = getCached<AuditResponse>(cacheKey);
+    setData(cached ?? null);
+    setError('');
+    setLoading(!cached);
+    void load(Boolean(cached), controller.signal);
+    return () => controller.abort();
   }, [load, cacheKey]);
+
+  // Clamp an out-of-range `?page=` once the server reports the real page count.
+  useEffect(() => {
+    if (!data) return;
+    const totalPages = Math.max(1, Math.trunc(data.pagination.total_pages) || 1);
+    if (page <= totalPages) return;
+    const next = new URLSearchParams(searchParams);
+    if (totalPages > 1) next.set('page', String(totalPages));
+    else next.delete('page');
+    setSearchParams(next, { replace: true });
+  }, [data, page, searchParams, setSearchParams]);
 
   const setPage = (nextPage: number) => {
     const next = new URLSearchParams();
@@ -106,7 +133,7 @@ export function AuditPage() {
                       <span className="badge mono">{log.action}</span>
                     </td>
                     <td className="mono">
-                      {log.target_url ? (
+                      {log.target_url && ADMIN_TARGET_RE.test(log.target_url) ? (
                         <Link to={log.target_url}>
                           {log.target_type}:{log.target_id?.slice(0, 8)}
                         </Link>
@@ -125,7 +152,11 @@ export function AuditPage() {
           </div>
         )}
 
-        {data && <Pagination pagination={data.pagination} onPageChange={setPage} />}
+        {data ? (
+          <Pagination pagination={data.pagination} onPageChange={setPage} />
+        ) : error ? (
+          <PaginationFallback page={page} onPageChange={setPage} />
+        ) : null}
       </div>
     </div>
   );

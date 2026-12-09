@@ -1,33 +1,48 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Download, RefreshCw, Search, Settings2 } from 'lucide-react';
-import { Pagination } from '../components/Pagination';
+import { Pagination, PaginationFallback } from '../components/Pagination';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../lib/api';
 import {
+  downloadBlob,
   formatTime,
   HOOK_STATUS_OPTIONS,
   hookStatusBadgeClass,
   hookStatusLabel,
+  parsePageParam,
+  safeFilenamePart,
   statusBadgeClass,
   statusLabel,
 } from '../lib/format';
 import type { SubmissionsListResponse } from '../lib/types';
 
+type ExportFormat = 'csv' | 'json';
+
+/**
+ * Route-param wrapper: remounting on `id` resets the table, selection, error
+ * and export state so form A's rows can never be shown as form B's inbox.
+ */
 export function SubmissionsPage() {
   const { id } = useParams<{ id: string }>();
+  return <SubmissionsList key={id ?? 'missing'} id={id} />;
+}
+
+function SubmissionsList({ id }: { id: string | undefined }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const { notify } = useAuth();
+  const reqRef = useRef(0);
 
   const statusFilter = searchParams.get('status') ?? '';
   const hookStatusFilter = searchParams.get('hook_status') ?? '';
   const qParam = searchParams.get('q') ?? '';
-  const pageParam = Math.max(1, Number(searchParams.get('page') ?? '1') || 1);
+  const pageParam = parsePageParam(searchParams.get('page'));
 
   const [searchInput, setSearchInput] = useState(qParam);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkAction, setBulkAction] = useState('read');
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [exporting, setExporting] = useState<ExportFormat | ''>('');
 
   const queryString = useMemo(() => {
     const p = new URLSearchParams();
@@ -38,16 +53,24 @@ export function SubmissionsPage() {
     return p.toString();
   }, [statusFilter, hookStatusFilter, qParam, pageParam]);
 
-  const cacheKey = `subs:${id}:${queryString}`;
-  const cached = getCached<SubmissionsListResponse>(cacheKey);
-  const [data, setData] = useState<SubmissionsListResponse | null>(cached ?? null);
-  const [loading, setLoading] = useState(!cached);
+  const cacheKey = `subs:${id ?? ''}:${queryString}`;
+  const [data, setData] = useState<SubmissionsListResponse | null>(() =>
+    getCached<SubmissionsListResponse>(cacheKey) ?? null
+  );
+  const [loading, setLoading] = useState(!getCached<SubmissionsListResponse>(cacheKey));
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
     setSearchInput(qParam);
   }, [qParam]);
+
+  // Route id changed: never keep rows/selection from the previous form.
+  useEffect(() => {
+    setSelected(new Set());
+    setBulkAction('read');
+    setExporting('');
+  }, [id]);
 
   useEffect(() => {
     const staticBulkActions = new Set(['hook_approve', 'hook_reject', 'hook_retry', 'delete']);
@@ -62,30 +85,54 @@ export function SubmissionsPage() {
   }, [data, bulkAction]);
 
   const load = useCallback(
-    async (background = false) => {
+    async (background = false, signal?: AbortSignal) => {
       if (!id) return;
+      const reqId = ++reqRef.current;
       if (background) setRefreshing(true);
       else setLoading(true);
       setError('');
       try {
-        const url = `/api/admin/forms/${id}/submissions${queryString ? `?${queryString}` : ''}`;
-        const res = await apiFetch<SubmissionsListResponse>(url);
+        const url = `/api/admin/forms/${encodeURIComponent(id)}/submissions${
+          queryString ? `?${queryString}` : ''
+        }`;
+        const res = await apiFetch<SubmissionsListResponse>(url, { signal });
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setData(res);
         setCached(cacheKey, res);
       } catch (err) {
+        if (signal?.aborted || reqId !== reqRef.current) return;
         setError(err instanceof Error ? err.message : '加载提交列表失败');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqId === reqRef.current && !signal?.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [id, queryString, cacheKey]
   );
 
   useEffect(() => {
+    const controller = new AbortController();
+    const cached = getCached<SubmissionsListResponse>(cacheKey);
+    setData(cached ?? null);
     setSelected(new Set());
-    void load(Boolean(getCached(cacheKey)));
+    setError('');
+    setLoading(!cached);
+    void load(Boolean(cached), controller.signal);
+    return () => controller.abort();
   }, [load, cacheKey]);
+
+  // Clamp an out-of-range `?page=` once the server reports the real page count.
+  useEffect(() => {
+    if (!data) return;
+    const totalPages = Math.max(1, Math.trunc(data.pagination.total_pages) || 1);
+    if (pageParam <= totalPages) return;
+    const next = new URLSearchParams(searchParams);
+    if (totalPages > 1) next.set('page', String(totalPages));
+    else next.delete('page');
+    setSearchParams(next, { replace: true });
+  }, [data, pageParam, searchParams, setSearchParams]);
 
   const updateParams = (patch: Record<string, string | null>) => {
     const next = new URLSearchParams(searchParams);
@@ -105,6 +152,7 @@ export function SubmissionsPage() {
   const rows = data?.submissions ?? [];
   const statusOptions = data?.statuses ?? [];
   const allChecked = rows.length > 0 && rows.every((r) => selected.has(r.id));
+  const hasExportFilters = Boolean(qParam.trim() || statusFilter || hookStatusFilter);
 
   const toggleAll = () => {
     if (allChecked) {
@@ -130,7 +178,7 @@ export function SubmissionsPage() {
     }
     setBulkBusy(true);
     try {
-      await apiFetch(`/api/admin/forms/${id}/submissions/bulk`, {
+      await apiFetch(`/api/admin/forms/${encodeURIComponent(id)}/submissions/bulk`, {
         method: 'POST',
         body: { action: bulkAction, ids: Array.from(selected) },
       });
@@ -146,12 +194,39 @@ export function SubmissionsPage() {
     }
   };
 
-  const exportQuery = new URLSearchParams();
-  if (statusFilter) exportQuery.set('status', statusFilter);
-  if (hookStatusFilter) exportQuery.set('hook_status', hookStatusFilter);
-  const exportBase = `/api/admin/forms/${id}/submissions/export`;
-  const csvHref = `${exportBase}?format=csv${exportQuery.toString() ? `&${exportQuery.toString()}` : ''}`;
-  const jsonHref = `${exportBase}?format=json${exportQuery.toString() ? `&${exportQuery.toString()}` : ''}`;
+  const buildExportPath = (format: ExportFormat): string | null => {
+    if (!id) return null;
+    const params = new URLSearchParams();
+    params.set('format', format);
+    if (statusFilter) params.set('status', statusFilter);
+    if (hookStatusFilter) params.set('hook_status', hookStatusFilter);
+    if (qParam.trim()) params.set('q', qParam.trim());
+    return `/api/admin/forms/${encodeURIComponent(id)}/submissions/export?${params.toString()}`;
+  };
+
+  const handleExport = async (format: ExportFormat) => {
+    const path = buildExportPath(format);
+    if (!path || exporting) return;
+    setExporting(format);
+    try {
+      const res = await apiFetch(path, { raw: true });
+      const blob = await res.blob();
+      const slug = safeFilenamePart(data?.form.slug ?? '', '');
+      const base = slug || `form-${(id ?? '').slice(0, 8)}`;
+      downloadBlob(blob, `${base}-submissions.${format}`);
+      notify(hasExportFilters ? '已导出当前筛选结果' : '已导出提交记录');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : '导出失败，请稍后重试', 'danger');
+    } finally {
+      setExporting('');
+    }
+  };
+
+  const exportLabel = (format: ExportFormat) => {
+    const name = format === 'csv' ? 'CSV' : 'JSON';
+    if (exporting === format) return '导出中...';
+    return hasExportFilters ? `导出筛选结果 ${name}` : `导出 ${name}`;
+  };
 
   return (
     <div>
@@ -177,16 +252,28 @@ export function SubmissionsPage() {
             <RefreshCw size={14} />
             <span>{refreshing ? '刷新中' : '刷新'}</span>
           </button>
-          <a href={csvHref} className="btn">
+          <button
+            type="button"
+            className="btn"
+            disabled={exporting !== '' || !id}
+            aria-label={hasExportFilters ? '导出当前筛选结果 CSV' : '导出全部结果 CSV'}
+            onClick={() => void handleExport('csv')}
+          >
             <Download size={14} />
-            <span>导出 CSV</span>
-          </a>
-          <a href={jsonHref} className="btn">
+            <span>{exportLabel('csv')}</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={exporting !== '' || !id}
+            aria-label={hasExportFilters ? '导出当前筛选结果 JSON' : '导出全部结果 JSON'}
+            onClick={() => void handleExport('json')}
+          >
             <Download size={14} />
-            <span>JSON</span>
-          </a>
+            <span>{exportLabel('json')}</span>
+          </button>
           {id && (
-            <Link to={`/admin/forms/${id}`} className="btn">
+            <Link to={`/admin/forms/${encodeURIComponent(id)}`} className="btn">
               <Settings2 size={14} />
               <span>配置</span>
             </Link>
@@ -238,6 +325,8 @@ export function SubmissionsPage() {
               <div className="input-action-row">
                 <input
                   className="input input-sm input-search"
+                  aria-label="搜索提交内容"
+                  autoComplete="off"
                   placeholder="搜索内容、ID、IP 或备注..."
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
@@ -324,7 +413,10 @@ export function SubmissionsPage() {
                     </td>
                     <td>
                       <div className="cell-summary">
-                        <Link to={`/admin/submissions/${row.id}`} className="cell-primary">
+                        <Link
+                          to={`/admin/submissions/${encodeURIComponent(row.id)}`}
+                          className="cell-primary"
+                        >
                           {row.summary}
                         </Link>
                       </div>
@@ -343,7 +435,10 @@ export function SubmissionsPage() {
                     <td className="mono text-muted">{row.ip ?? '—'}</td>
                     <td className="mono text-muted">{formatTime(row.created_at)}</td>
                     <td className="col-actions">
-                      <Link to={`/admin/submissions/${row.id}`} className="btn btn-sm">
+                      <Link
+                        to={`/admin/submissions/${encodeURIComponent(row.id)}`}
+                        className="btn btn-sm"
+                      >
                         查看
                       </Link>
                     </td>
@@ -354,12 +449,21 @@ export function SubmissionsPage() {
           </div>
         )}
 
-        {data && (
+        {data ? (
           <Pagination
             pagination={data.pagination}
-            onPageChange={(nextPage) => updateParams({ page: String(nextPage) })}
+            onPageChange={(nextPage) =>
+              updateParams({ page: nextPage > 1 ? String(nextPage) : null })
+            }
           />
-        )}
+        ) : error ? (
+          <PaginationFallback
+            page={pageParam}
+            onPageChange={(nextPage) =>
+              updateParams({ page: nextPage > 1 ? String(nextPage) : null })
+            }
+          />
+        ) : null}
       </div>
     </div>
   );

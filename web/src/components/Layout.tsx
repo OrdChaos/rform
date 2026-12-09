@@ -14,7 +14,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 
 export function Layout() {
-  const { session, logout, toasts } = useAuth();
+  const { session, logout, toasts, authError, refreshSession } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
@@ -148,6 +148,18 @@ export function Layout() {
         </header>
 
         <main className="page-container">
+          {authError && (
+            <div className="alert alert-warn" role="alert">
+              <span>会话状态同步失败：{authError}（当前会话未被清除）</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void refreshSession()}
+              >
+                重试
+              </button>
+            </div>
+          )}
           <Outlet />
         </main>
       </div>

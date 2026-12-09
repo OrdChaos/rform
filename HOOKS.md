@@ -143,12 +143,17 @@ Authorization: Bearer <value>
   "model": "gpt-4o-mini",
   "max_tokens": 256,
   "api_key_ref": "RFORM_HOOK_LLM_API_KEY",
+  "auto_approve": false,
   "system_prompt": "只返回 JSON：{\"decision\":\"approve|reject|review\",\"reason\":\"...\"}"
 }
 ```
 
 服务返回的 `choices[0].message.content` 必须是上面的 Hook 结果 JSON；`max_tokens` 默认为 `256`（范围 `64–1024`），用户提交内容会包裹在 `<untrusted_submission_json>` 标签内发送以降低 Prompt Injection 风险。  
 `api_key_ref` 同样必须以 `RFORM_HOOK_` 开头（可留空用于本地无鉴权服务）。
+
+**自动放行默认关闭（`auto_approve: false`）。** 即使模型返回 `approve`，只要没有显式设置 `"auto_approve": true`，结果都会被降级为 `needs_review` 并附上说明，等待人工审核。这样即使提交内容通过 Prompt Injection 诱导模型返回放行，也不会自动通过、不会触发通知邮件。确定要完全信任某个模型时才开启该开关。
+
+密钥支持文件形式：`RFORM_HOOK_LLM_API_KEY_FILE=/run/secrets/llm_key`（优先于同名环境变量）。
 
 ### URL 安全配置
 

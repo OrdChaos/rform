@@ -96,7 +96,15 @@ fn default_honeypot() -> String {
 
 impl FormSettings {
     pub fn from_value(value: &Value) -> Self {
-        serde_json::from_value(value.clone()).unwrap_or_default()
+        match serde_json::from_value(value.clone()) {
+            Ok(settings) => settings,
+            Err(e) => {
+                // Failing silently would quietly disable hooks/notifications and
+                // reset the honeypot; make the fallback visible in the logs.
+                tracing::error!(error = %e, "invalid form settings; falling back to defaults");
+                Self::default()
+            }
+        }
     }
 
     pub fn to_value(&self) -> Value {
@@ -383,6 +391,11 @@ pub fn validate_hooks(hooks: &mut [HookSettings]) -> Result<(), String> {
                             "Hook {} 的 max_tokens 必须在 64 到 1024 之间",
                             hook.id
                         ));
+                    }
+                }
+                if let Some(auto_approve) = config.get("auto_approve") {
+                    if !auto_approve.is_boolean() {
+                        return Err(format!("Hook {} 的 auto_approve 必须为布尔值", hook.id));
                     }
                 }
             }

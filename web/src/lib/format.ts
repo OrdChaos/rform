@@ -111,10 +111,96 @@ export function outboxBadgeClass(status: string): string {
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {
+  // Prefer the async Clipboard API when available (requires a secure context).
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to the legacy path (permissions, iframe, insecure context).
+    }
+  }
+  return legacyCopy(text);
+}
+
+function legacyCopy(text: string): boolean {
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '0';
+  textarea.style.left = '0';
+  textarea.style.width = '1px';
+  textarea.style.height = '1px';
+  textarea.style.padding = '0';
+  textarea.style.border = 'none';
+  textarea.style.opacity = '0';
+  const selection = document.getSelection();
+  const previousRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+  document.body.appendChild(textarea);
   try {
-    await navigator.clipboard.writeText(text);
-    return true;
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    document.body.removeChild(textarea);
+    if (previousRange && selection) {
+      selection.removeAllRanges();
+      selection.addRange(previousRange);
+    }
   }
+}
+
+/** Parse a `?page=` query value, truncating to an integer and clamping to >= 1. */
+export function parsePageParam(raw: string | null | undefined): number {
+  const parsed = Math.trunc(Number(raw ?? '1'));
+  if (!Number.isFinite(parsed) || parsed < 1) return 1;
+  return parsed;
+}
+
+/** Clamp a page number to `[1, totalPages]`. */
+export function clampPage(page: number, totalPages: number): number {
+  const max = Math.max(1, Math.trunc(totalPages) || 1);
+  return Math.min(Math.max(1, Math.trunc(page) || 1), max);
+}
+
+/**
+ * Only allow post-login redirects to same-origin admin paths. Rejects protocol
+ * relative (`//evil`) and backslash (`/\evil`) tricks.
+ */
+export function safeAdminRedirect(value: unknown): string {
+  if (typeof value !== 'string') return '/admin/forms';
+  if (!value.startsWith('/admin/')) return '/admin/forms';
+  if (value.startsWith('//') || value.startsWith('/\\')) return '/admin/forms';
+  if (value === '/admin/login' || value.startsWith('/admin/login?')) return '/admin/forms';
+  return value;
+}
+
+/** Trigger a browser download for an in-memory Blob. */
+export function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    document.body.removeChild(anchor);
+    // Revoke asynchronously so the click has a chance to start the download.
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+}
+
+/** Filesystem-safe filename fragment. */
+export function safeFilenamePart(value: string, fallback: string): string {
+  const cleaned = value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return cleaned || fallback;
 }

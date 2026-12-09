@@ -45,6 +45,8 @@ export interface FieldItem {
   max_length: number;
   options: string[];
   admin_only: boolean;
+  /** Include this field in anonymous public results (ignored when admin_only). */
+  public: boolean;
 }
 
 export interface HookConfig {
@@ -246,4 +248,10 @@ export interface ApiTokenRecord {
 export interface ApiTokensResponse {
   tokens: ApiTokenRecord[];
   available_scopes: string[];
+}
+
+export interface PasswordChangeResponse {
+  ok: true;
+  csrf: string;
+  active_sessions: number;
 }

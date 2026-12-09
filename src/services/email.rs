@@ -15,7 +15,9 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::models::email_outbox;
+use crate::services::html::escape_html;
 use crate::services::schema::FormSchema;
+use crate::services::secret;
 
 use super::cap::env_bool;
 
@@ -372,15 +374,6 @@ fn fallback_html(plain: &str) -> String {
     )
 }
 
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
 async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> Result<(), String> {
     let host = std::env::var("SMTP_HOST").map_err(|_| "SMTP_HOST missing".to_string())?;
     let port = std::env::var("SMTP_PORT")
@@ -389,7 +382,7 @@ async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> 
         .unwrap_or(587);
     let from = std::env::var("SMTP_FROM").map_err(|_| "SMTP_FROM missing".to_string())?;
     let username = std::env::var("SMTP_USERNAME").unwrap_or_default();
-    let password = std::env::var("SMTP_PASSWORD").unwrap_or_default();
+    let password = secret::read_secret("SMTP_PASSWORD").unwrap_or_default();
 
     let mut builder = Message::builder()
         .from(
@@ -444,7 +437,8 @@ async fn send_mail(recipients: &str, subject: &str, plain: &str, html: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{build_bodies, escape_html, validate_recipients};
+    use super::{build_bodies, validate_recipients};
+    use crate::services::html::escape_html;
     use serde_json::{Map, Value};
 
     #[test]

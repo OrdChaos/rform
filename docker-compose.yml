@@ -4,58 +4,88 @@
 # The app is published only on loopback, for a host nginx. Never map 5150 to
 # 0.0.0.0. See deploy/nginx/README.md.
 #
-# Compose reads .env automatically for ${...} interpolation. Actual secrets
-# stay in .env (mode 0600) or a secret manager; this file only references them.
+# Requires Docker Compose >= 2.24 for the optional `env_file.required` syntax.
+#
+# Compose reads .env automatically for ${...} interpolation. Actual secrets stay
+# in .env (mode 0600), a secret manager, or the optional Docker-secrets override
+# in deploy/compose-secrets.yml. Do not commit .env.
+#
+# RFORM_IMAGE and DATABASE_URL are required on purpose: there is no sqlite
+# fallback and no mutable `:latest` default in production.
 services:
   app:
-    image: ${RFORM_IMAGE:-ghcr.io/ordchaos/rform:latest}
+    image: ${RFORM_IMAGE:?set RFORM_IMAGE to an immutable tag or digest}
     restart: unless-stopped
+    init: true
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+    stop_grace_period: 30s
     tmpfs:
-      - /tmp
-    # Pass through optional RFORM_HOOK_* secrets from a dedicated file so
-    # database/bootstrap secrets in .env (e.g. POSTGRES_PASSWORD) are never
-    # injected into the app container.
+      - /tmp:size=64m,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Optional RFORM_HOOK_* secrets (including RFORM_HOOK_*_FILE) live in a
+    # dedicated ./hooks.env (mode 0600) so database/bootstrap secrets in .env
+    # are never injected into the app container.
     env_file:
       - path: ./hooks.env
         required: false
     environment:
       TZ: ${TZ:-UTC}
-      # If POSTGRES_PASSWORD contains URL-reserved characters (@:/#?), set DATABASE_URL directly with percent-encoding.
-      DATABASE_URL: ${DATABASE_URL:-postgres://rform:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/rform}
+      # Explicit PostgreSQL URL required; percent-encode URL-reserved characters
+      # (@:/#?) in the password.
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to postgres://...}
+      # Set DATABASE_URL_FILE to a path (e.g. /run/secrets/database_url) to load
+      # the URL from a file; it takes precedence over DATABASE_URL. Empty = off.
+      # (This base file still requires a non-empty DATABASE_URL for compose
+      # interpolation; deploy/compose-secrets.yml supplies a placeholder and
+      # then empties it.)
+      DATABASE_URL_FILE: ${DATABASE_URL_FILE:-}
       BINDING: 0.0.0.0
       PORT: 5150
       APP_URL: ${APP_URL:-https://forms.example.com}
       ADMIN_STATIC_DIR: /app/web/dist
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:?set CORS_ALLOW_ORIGINS}
       COOKIE_SECURE: "true"
+      # Only true when nginx is the sole ingress and overwrites X-Forwarded-For
+      # (the snippets in deploy/nginx/ do). Set false for direct exposure.
       TRUST_PROXY: ${TRUST_PROXY:-true}
-      # Initial admin bootstrap only. After the first start creates the admin,
-      # you may remove ADMIN_PASSWORD from .env.
+      # Initial admin bootstrap only. Prefer ADMIN_PASSWORD_FILE over
+      # ADMIN_PASSWORD. After the first start creates the admin, remove both.
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_FILE: ${ADMIN_PASSWORD_FILE:-}
       CAP_ENABLED: ${CAP_ENABLED:-false}
       CAP_SITEKEY: ${CAP_SITEKEY:-}
       CAP_VERIFY_URL: ${CAP_VERIFY_URL:-}
       CAP_SECRET: ${CAP_SECRET:-}
+      CAP_SECRET_FILE: ${CAP_SECRET_FILE:-}
       EMAIL_ENABLED: ${EMAIL_ENABLED:-false}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USERNAME: ${SMTP_USERNAME:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_PASSWORD_FILE: ${SMTP_PASSWORD_FILE:-}
       SMTP_FROM: ${SMTP_FROM:-}
       NOTIFY_EMAIL: ${NOTIFY_EMAIL:-}
       OUTBOX_RETENTION_DAYS: ${OUTBOX_RETENTION_DAYS:-30}
+      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-180}
+      SUBMISSION_RETENTION_DAYS: ${SUBMISSION_RETENTION_DAYS:-0}
+      LOGIN_GLOBAL_PER_MIN: ${LOGIN_GLOBAL_PER_MIN:-300}
       HOOK_ALLOWED_HOSTS: ${HOOK_ALLOWED_HOSTS:-}
       HOOK_JOB_RETENTION_DAYS: ${HOOK_JOB_RETENTION_DAYS:-30}
     ports:
       - "127.0.0.1:8090:5150"
-    expose:
-      - "5150"
     depends_on:
       db:
         condition: service_healthy
@@ -64,15 +94,41 @@ services:
       interval: 30s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 30s
+    networks:
+      - edge
+      - db_net
 
   db:
     image: postgres:18-alpine
     restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 2.0
+    shm_size: 256mb
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_DB: rform
       POSTGRES_USER: rform
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      # Set exactly one of POSTGRES_PASSWORD or POSTGRES_PASSWORD_FILE. The
+      # optional deploy/compose-secrets.yml override uses the file variant.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD_FILE: ${POSTGRES_PASSWORD_FILE:-}
     volumes:
       # PostgreSQL 18+ official images store cluster data under /var/lib/postgresql.
       - rform_db:/var/lib/postgresql
@@ -81,6 +137,16 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    networks:
+      - db_net
 
 volumes:
   rform_db:
+
+networks:
+  # Public-facing side. A containerized nginx would attach here; with a host
+  # nginx the app is reached through 127.0.0.1:8090 instead.
+  edge:
+  # Private database network. No route from outside the Compose project.
+  db_net:
+    internal: true

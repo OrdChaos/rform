@@ -1,10 +1,14 @@
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Check, Copy, KeyRound, LogOut, Plus, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { ApiError, apiFetch } from '../lib/api';
+import { ApiError, apiFetch, setCsrfToken } from '../lib/api';
 import { copyToClipboard, formatTime } from '../lib/format';
-import type { ApiTokenRecord, ApiTokensResponse } from '../lib/types';
+import type {
+  ApiTokenRecord,
+  ApiTokensResponse,
+  PasswordChangeResponse,
+} from '../lib/types';
 
 export function AccountPage() {
   const { session, setSession, logoutAll, notify } = useAuth();
@@ -26,6 +30,13 @@ export function AccountPage() {
   const [tokenBusy, setTokenBusy] = useState(false);
   const [revokingId, setRevokingId] = useState('');
   const [tokenError, setTokenError] = useState('');
+  const copyTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
 
   const loadTokens = async () => {
     try {
@@ -62,9 +73,17 @@ export function AccountPage() {
   const handleCreateToken = async (e: FormEvent) => {
     e.preventDefault();
     setTokenError('');
+    const parsedDays = expiresDays === '' ? null : Number(expiresDays);
+    if (
+      parsedDays === null &&
+      !window.confirm(
+        '该 Token 将永不过期。一旦泄露会长期有效，且无法自动失效。确定继续创建吗？'
+      )
+    ) {
+      return;
+    }
     setTokenBusy(true);
     try {
-      const parsedDays = expiresDays === '' ? null : Number(expiresDays);
       const res = await apiFetch<{ token: string; record: ApiTokenRecord }>('/api/admin/tokens', {
         method: 'POST',
         body: {
@@ -90,7 +109,13 @@ export function AccountPage() {
     if (await copyToClipboard(newToken)) {
       setTokenCopied(true);
       notify('Token 已复制到剪贴板');
-      window.setTimeout(() => setTokenCopied(false), 1800);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => {
+        copyTimer.current = null;
+        setTokenCopied(false);
+      }, 1800);
+    } else {
+      notify('复制失败，请手动选择 Token 文本复制', 'danger');
     }
   };
 
@@ -98,7 +123,7 @@ export function AccountPage() {
     if (!window.confirm('确定吊销这个 API Token？外部客户端将立即失去访问权限。')) return;
     setRevokingId(id);
     try {
-      await apiFetch(`/api/admin/tokens/${id}`, { method: 'DELETE' });
+      await apiFetch(`/api/admin/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
       await loadTokens();
       notify('Token 已吊销');
     } catch (err) {
@@ -113,24 +138,23 @@ export function AccountPage() {
     setError('');
     setSaving(true);
     try {
-      const res = await apiFetch<{ ok: boolean; active_sessions: number }>(
-        '/api/admin/account/password',
-        {
-          method: 'POST',
-          body: {
-            current_password: currentPassword,
-            new_password: newPassword,
-            confirm_password: confirmPassword,
-          },
-        }
-      );
+      const res = await apiFetch<PasswordChangeResponse>('/api/admin/account/password', {
+        method: 'POST',
+        body: {
+          current_password: currentPassword,
+          new_password: newPassword,
+          confirm_password: confirmPassword,
+        },
+      });
+      // The server rotates both the session cookie and the CSRF token.
+      setCsrfToken(res.csrf);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
       if (session) {
-        setSession({ ...session, active_sessions: res.active_sessions });
+        setSession({ ...session, csrf: res.csrf, active_sessions: res.active_sessions });
       }
-      notify('密码已更新，其他设备会话已吊销');
+      notify(`密码已更新，活跃会话数：${res.active_sessions}`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '修改密码失败');
     } finally {
@@ -279,6 +303,7 @@ export function AccountPage() {
                   className="input"
                   required
                   maxLength={100}
+                  autoComplete="off"
                   value={tokenName}
                   placeholder="例如：官网展示墙 / 内部同步脚本"
                   onChange={(e) => setTokenName(e.target.value)}
@@ -320,6 +345,11 @@ export function AccountPage() {
                 </div>
               </div>
             </div>
+            {expiresDays === '' && (
+              <div className="alert alert-warn" role="alert">
+                你选择了「永不过期」：该 Token 一旦泄露将长期有效，请仅在受控环境使用，并在泄露时手动吊销。
+              </div>
+            )}
             <div>
               <button
                 type="submit"
@@ -382,7 +412,12 @@ export function AccountPage() {
                             有效 · 至 {formatTime(token.expires_at).slice(0, 10)}
                           </span>
                         ) : (
-                          <span className="badge badge-success">永久有效</span>
+                          <span
+                            className="badge badge-warn"
+                            title="此 Token 永不过期，泄露后长期有效，请定期轮换或吊销"
+                          >
+                            永不过期
+                          </span>
                         )}
                       </td>
                       <td className="col-actions">
