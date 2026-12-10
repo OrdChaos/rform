@@ -295,7 +295,7 @@ chmod 600 .env
 # 2. 拉取固定镜像（或本地构建）
 docker compose pull app
 
-# 3. 重建并启动容器（启动时会自动运行数据库迁移，本次无破坏性表结构变更）
+# 3. 重建并启动容器（启动时会自动运行数据库迁移；000016 会删除旧 `hook_jobs` 表与 `submissions.hook_status` 列，请务必先完成第一节备份）
 docker compose up -d app
 
 # 4. 查看启动日志确认无报错
@@ -350,7 +350,7 @@ for i in $(seq 1 130); do curl -s -o /dev/null -w '%{http_code}\n' \
 
 ## 六、回滚方案
 
-本次升级未引入破坏性数据库表结构变更，如需回滚：
+由于迁移 `000016` 会删除旧 `hook_jobs` 表与 `submissions.hook_status` 列，如需从本版本回滚到旧版本，请使用第一节的 `pg_dump` 备份恢复数据库后再切回旧镜像：
 
 ```bash
 BACKUP_DIR="$HOME/rform-backups"

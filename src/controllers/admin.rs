@@ -793,9 +793,15 @@ pub fn routes() -> Routes {
         .get("/api/admin/submissions", api_submission_lookup)
         .get("/api/admin/submissions/{id}", api_submission_show)
         .patch("/api/admin/submissions/{id}", api_submission_update)
-        .post("/api/admin/submissions/{id}/archive", api_submission_archive)
+        .post(
+            "/api/admin/submissions/{id}/archive",
+            api_submission_archive,
+        )
         .delete("/api/admin/submissions/{id}", api_submission_delete)
-        .post("/api/admin/submissions/{id}/restore", api_submission_restore)
+        .post(
+            "/api/admin/submissions/{id}/restore",
+            api_submission_restore,
+        )
         .delete("/api/admin/submissions/{id}/purge", api_submission_purge)
         .get("/api/admin/outbox", api_outbox_index)
         .post("/api/admin/outbox/{id}/retry", api_outbox_retry)
@@ -1388,7 +1394,10 @@ async fn api_forms_index(
             .all(&ctx.db)
             .await?
             .into_iter()
-            .filter_map(|row| row.form_id.map(|fid| (fid, std::cmp::max(row.webhook_count, 0))))
+            .filter_map(|row| {
+                row.form_id
+                    .map(|fid| (fid, std::cmp::max(row.webhook_count, 0)))
+            })
             .collect()
     };
 
@@ -1735,7 +1744,11 @@ async fn api_form_archive(
     audit(
         &ctx,
         &admin.id,
-        if body.archived { "archive" } else { "unarchive" },
+        if body.archived {
+            "archive"
+        } else {
+            "unarchive"
+        },
         "form",
         Some(&id),
         Some(&format!("slug={}", existing.slug)),
@@ -1928,7 +1941,8 @@ async fn api_submissions_index(
         .unwrap_or("")
         .to_string();
     let search_query = query.q.unwrap_or_default().trim().to_string();
-    let mut base_query = submission_filter(&id, &settings, &status_filter, &search_query, deleted_only);
+    let mut base_query =
+        submission_filter(&id, &settings, &status_filter, &search_query, deleted_only);
     let cursor_raw = query
         .cursor
         .as_deref()
@@ -3151,7 +3165,10 @@ async fn api_submission_archive(
             .exec(&tx)
             .await?;
         if res.rows_affected == 0 {
-            return Ok(api_error(StatusCode::CONFLICT, "记录已被并发修改，请刷新后重试"));
+            return Ok(api_error(
+                StatusCode::CONFLICT,
+                "记录已被并发修改，请刷新后重试",
+            ));
         }
         let delta = -i64::from(old_status == statuses::UNREAD);
         form_counters::adjust_pending(&tx, &existing.form_id, delta).await;
@@ -3213,7 +3230,9 @@ async fn api_submission_delete(
     };
     let form_id = existing.form_id.clone();
     if existing.deleted_at.is_some() {
-        return Ok(api_ok(json!({ "ok": true, "form_id": form_id, "soft_deleted": true })));
+        return Ok(api_ok(
+            json!({ "ok": true, "form_id": form_id, "soft_deleted": true }),
+        ));
     }
     let form = forms::Entity::find_by_id(form_id.clone())
         .one(&ctx.db)
@@ -3231,7 +3250,10 @@ async fn api_submission_delete(
         .exec(&tx)
         .await?;
     if res.rows_affected == 0 {
-        return Ok(api_error(StatusCode::CONFLICT, "记录已被并发修改，请刷新后重试"));
+        return Ok(api_error(
+            StatusCode::CONFLICT,
+            "记录已被并发修改，请刷新后重试",
+        ));
     }
     form_counters::on_submission_deleted(&tx, &form_id, existing.status == statuses::UNREAD).await;
     if let Some(form_model) = form.as_ref() {
@@ -3266,7 +3288,9 @@ async fn api_submission_delete(
         Some(&format!("form_id={form_id}")),
     )
     .await;
-    Ok(api_ok(json!({ "ok": true, "form_id": form_id, "soft_deleted": true })))
+    Ok(api_ok(
+        json!({ "ok": true, "form_id": form_id, "soft_deleted": true }),
+    ))
 }
 
 async fn api_submission_restore(
@@ -3308,7 +3332,10 @@ async fn api_submission_restore(
             .exec(&tx)
             .await?;
         if res.rows_affected == 0 {
-            return Ok(api_error(StatusCode::CONFLICT, "记录已被并发修改，请刷新后重试"));
+            return Ok(api_error(
+                StatusCode::CONFLICT,
+                "记录已被并发修改，请刷新后重试",
+            ));
         }
         form_counters::on_submission_restored(
             &tx,
@@ -3383,10 +3410,15 @@ async fn api_submission_purge(
         "purge",
         "submission",
         Some(&id),
-        Some(&format!("tombstone: form_id={form_id}, status={}", existing.status)),
+        Some(&format!(
+            "tombstone: form_id={form_id}, status={}",
+            existing.status
+        )),
     )
     .await;
-    Ok(api_ok(json!({ "ok": true, "form_id": form_id, "purged": true })))
+    Ok(api_ok(
+        json!({ "ok": true, "form_id": form_id, "purged": true }),
+    ))
 }
 
 // ---------------------------------------------------------------------------

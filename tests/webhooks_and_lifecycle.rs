@@ -152,8 +152,12 @@ async fn built_in_templates_seeded_without_llm_or_role_templates() {
     assert!(keys.contains(&"http_request".to_string()));
     assert!(keys.contains(&"conditional_webhook".to_string()));
     assert!(keys.contains(&"read_and_act".to_string()));
-    assert!(!keys.iter().any(|k| k.contains("llm") || k.contains("openai")));
-    assert!(!keys.iter().any(|k| k.contains("blogger") || k.contains("author")));
+    assert!(!keys
+        .iter()
+        .any(|k| k.contains("llm") || k.contains("openai")));
+    assert!(!keys
+        .iter()
+        .any(|k| k.contains("blogger") || k.contains("author")));
 }
 
 #[tokio::test]
@@ -476,9 +480,11 @@ async fn webhook_rejects_undefined_status_and_cross_form_access_and_unreadable_s
     assert!(deliveries
         .iter()
         .any(|d| d.last_error.as_deref().unwrap_or("").contains("跨表单")));
-    assert!(deliveries
-        .iter()
-        .any(|d| d.last_error.as_deref().unwrap_or("").contains("不允许 Webhook 读取")));
+    assert!(deliveries.iter().any(|d| d
+        .last_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("不允许 Webhook 读取")));
 }
 
 #[tokio::test]
@@ -546,9 +552,13 @@ async fn loop_prevention_idempotency_circuit_breaker_and_retry() {
     assert_eq!(deliveries[0].status, "succeeded");
 
     // Manual retry re-queues delivery
-    assert!(webhooks::retry_delivery(&db, &deliveries[0].id).await.unwrap());
+    assert!(webhooks::retry_delivery(&db, &deliveries[0].id)
+        .await
+        .unwrap());
     // Circuit breaker immediately pauses pending deliveries
-    assert!(webhooks::set_circuit_breaker(&db, &ep.id, true).await.unwrap());
+    assert!(webhooks::set_circuit_breaker(&db, &ep.id, true)
+        .await
+        .unwrap());
     let after_trip = webhook_deliveries::Entity::find_by_id(deliveries[0].id.clone())
         .one(&db)
         .await
@@ -667,7 +677,12 @@ async fn query_submissions_and_field_permissions_and_soft_delete_purge_counters(
     assert_eq!(webhooks::process_all_due_once(&db, None).await.unwrap(), 1);
     let deliveries = webhook_deliveries::Entity::find().all(&db).await.unwrap();
     assert_eq!(deliveries[0].status, "succeeded");
-    let log = deliveries[0].execution_log.as_ref().unwrap().as_array().unwrap();
+    let log = deliveries[0]
+        .execution_log
+        .as_ref()
+        .unwrap()
+        .as_array()
+        .unwrap();
     assert_eq!(log[0]["count"], json!(1));
 
     // Recompute counters matches live rows (2 total, 0 pending because c1 became read)
@@ -768,8 +783,62 @@ async fn legacy_migration_000016_preserves_hook_status_hooks_and_notify_emails()
         .unwrap();
     }
 
+    // Seed a legacy row into `hook_jobs` to verify migration 000016 cleanly drops the table.
+    db.execute_raw(Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Sqlite,
+        "INSERT INTO hook_jobs (id, form_id, submission_id, hook_id, hook_type, status, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, 'h_http', 'http_json', 'approved', 1, ?, ?, ?)",
+        vec![
+            Uuid::new_v4().to_string().into(),
+            form_id.clone().into(),
+            sub_approved.clone().into(),
+            now.clone().into(),
+            now.clone().into(),
+            now.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
     // Now run migration 000016!
     Migrator::up(&db, None).await.unwrap();
+
+    // 0. Legacy `hook_jobs` table, legacy hook indexes, and `submissions.hook_status` column were dropped
+    let hook_jobs_exists = db
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='hook_jobs'".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        hook_jobs_exists.is_none(),
+        "legacy hook_jobs table must be dropped by migration 000016"
+    );
+    let legacy_indexes = db
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_submissions_review_form', 'idx_hook_jobs_status_updated', 'idx_hook_jobs_updated', 'idx_hook_jobs_due', 'idx_hook_jobs_submission')".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        legacy_indexes.is_empty(),
+        "legacy hook indexes must be dropped by migration 000016"
+    );
+    let submission_cols = db
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA table_info(submissions)".to_string(),
+        ))
+        .await
+        .unwrap();
+    let has_hook_status_col = submission_cols
+        .iter()
+        .any(|row| row.try_get::<String>("", "name").ok().as_deref() == Some("hook_status"));
+    assert!(
+        !has_hook_status_col,
+        "submissions.hook_status column must be dropped by migration 000016"
+    );
 
     // 1. Legacy hook_status was mapped into business status before hook_status was dropped
     let s1 = submissions::Entity::find_by_id(sub_approved)

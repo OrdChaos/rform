@@ -173,23 +173,8 @@ fn sanitize_basic_html(raw: &str) -> String {
         .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
         .collect();
     for needle in [
-        "<script",
-        "</script",
-        "<iframe",
-        "</iframe",
-        "<object",
-        "</object",
-        "<embed",
-        "<form",
-        "</form",
-        "<svg",
-        "</svg",
-        "<style",
-        "</style",
-        "<link",
-        "<meta",
-        "<base",
-        "<applet",
+        "<script", "</script", "<iframe", "</iframe", "<object", "</object", "<embed", "<form",
+        "</form", "<svg", "</svg", "<style", "</style", "<link", "<meta", "<base", "<applet",
         "<math",
     ] {
         if lower.contains(needle) {
@@ -538,11 +523,17 @@ async fn send_mail_with_transport(
 
 #[cfg(test)]
 mod tests {
-    use super::{render_generic_html, sanitize_basic_html, sanitize_header_text, validate_recipients};
+    use super::{
+        render_generic_html, sanitize_basic_html, sanitize_header_text, validate_recipients,
+    };
 
     #[test]
     fn generic_html_escapes_text_content_and_subject() {
-        let html = render_generic_html("主题 <测试>", "<b>hello</b>\n<script>alert(1)</script>", false);
+        let html = render_generic_html(
+            "主题 <测试>",
+            "<b>hello</b>\n<script>alert(1)</script>",
+            false,
+        );
         assert!(html.contains("主题 &lt;测试&gt;"));
         assert!(html.contains("&lt;b&gt;hello&lt;/b&gt;"));
         assert!(!html.contains("<script>"));

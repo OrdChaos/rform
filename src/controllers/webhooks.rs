@@ -120,10 +120,7 @@ async fn api_webhooks_index(
     let items: Vec<Value> = endpoints
         .iter()
         .map(|ep| {
-            let acts = actions_by_ep
-                .get(&ep.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let acts = actions_by_ep.get(&ep.id).map(Vec::as_slice).unwrap_or(&[]);
             webhooks::endpoint_public_json(ep, acts)
         })
         .collect();
@@ -220,10 +217,7 @@ async fn api_webhook_create(
 
     let now = Utc::now();
     let endpoint_id = format!("wh_{}", Uuid::new_v4().simple());
-    let has_http = body
-        .actions
-        .iter()
-        .any(|a| a.action_type == "http_request");
+    let has_http = body.actions.iter().any(|a| a.action_type == "http_request");
     let (secret_to_store, returned_secret) = match body.secret.as_deref() {
         Some(s) if !s.is_empty() => (Some(s.to_string()), None),
         Some(_) => (None, None),
@@ -416,7 +410,10 @@ async fn api_webhook_update(
         "update",
         "webhook",
         Some(&id),
-        Some(&format!("name={}, enabled={}", updated.name, updated.enabled)),
+        Some(&format!(
+            "name={}, enabled={}",
+            updated.name, updated.enabled
+        )),
     )
     .await;
 
@@ -505,15 +502,7 @@ async fn api_webhook_rotate_secret(
     active.updated_at = Set(now);
     active.update(&ctx.db).await?;
 
-    audit(
-        &ctx,
-        &admin.id,
-        "rotate_secret",
-        "webhook",
-        Some(&id),
-        None,
-    )
-    .await;
+    audit(&ctx, &admin.id, "rotate_secret", "webhook", Some(&id), None).await;
     Ok(api_ok(json!({
         "ok": true,
         "secret": new_secret,
@@ -562,7 +551,10 @@ async fn api_webhook_circuit_break(
         Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "Webhook 不存在")),
         Err(e) => {
             tracing::warn!(error = %e, webhook_id = %id, "circuit breaker update failed");
-            Ok(api_error(StatusCode::INTERNAL_SERVER_ERROR, "更新熔断状态失败"))
+            Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "更新熔断状态失败",
+            ))
         }
     }
 }
@@ -685,8 +677,7 @@ async fn api_deliveries_index(
             rows.truncate(PAGE_SIZE as usize);
         }
         let next = if has_more {
-            rows.last()
-                .map(|r| cursor::encode(r.updated_at, &r.id))
+            rows.last().map(|r| cursor::encode(r.updated_at, &r.id))
         } else {
             None
         };
@@ -705,8 +696,7 @@ async fn api_deliveries_index(
                 .await?
         };
         let next = if page < total_pages {
-            rows.last()
-                .map(|r| cursor::encode(r.updated_at, &r.id))
+            rows.last().map(|r| cursor::encode(r.updated_at, &r.id))
         } else {
             None
         };

@@ -257,10 +257,7 @@ async fn migrate_legacy_hooks_and_notify(
                 .get("timeout_ms")
                 .and_then(Value::as_i64)
                 .unwrap_or(5000) as i32;
-            let max_attempts = obj
-                .get("max_attempts")
-                .and_then(Value::as_i64)
-                .unwrap_or(5) as i32;
+            let max_attempts = obj.get("max_attempts").and_then(Value::as_i64).unwrap_or(5) as i32;
             let cfg = obj
                 .get("config")
                 .and_then(Value::as_object)
@@ -306,10 +303,7 @@ async fn migrate_legacy_hooks_and_notify(
                         timeout_ms,
                         secret_ref,
                         json!(["fields:private"]),
-                        vec![
-                            ("read_submission", json!({})),
-                            ("http_request", action_cfg),
-                        ],
+                        vec![("read_submission", json!({})), ("http_request", action_cfg)],
                     )
                     .await?;
                 }
@@ -365,10 +359,7 @@ async fn migrate_legacy_hooks_and_notify(
                         timeout_ms,
                         None,
                         json!(["fields:private"]),
-                        vec![
-                            ("read_submission", json!({})),
-                            ("http_request", action_cfg),
-                        ],
+                        vec![("read_submission", json!({})), ("http_request", action_cfg)],
                     )
                     .await?;
                 }
@@ -399,10 +390,7 @@ async fn migrate_legacy_hooks_and_notify(
             5000,
             None,
             json!(["fields:private"]),
-            vec![
-                ("read_submission", json!({})),
-                ("send_email", email_cfg),
-            ],
+            vec![("read_submission", json!({})), ("send_email", email_cfg)],
         )
         .await?;
     }
@@ -648,7 +636,11 @@ impl MigrationTrait for Migration {
                             .string_len(36)
                             .not_null(),
                     )
-                    .col(ColumnDef::new(SubmissionEvents::GroupId).string_len(36).null())
+                    .col(
+                        ColumnDef::new(SubmissionEvents::GroupId)
+                            .string_len(36)
+                            .null(),
+                    )
                     .col(
                         ColumnDef::new(SubmissionEvents::SubmissionId)
                             .string_len(36)
@@ -659,7 +651,11 @@ impl MigrationTrait for Migration {
                             .string_len(32)
                             .not_null(),
                     )
-                    .col(ColumnDef::new(SubmissionEvents::ActorId).string_len(64).null())
+                    .col(
+                        ColumnDef::new(SubmissionEvents::ActorId)
+                            .string_len(64)
+                            .null(),
+                    )
                     .col(
                         ColumnDef::new(SubmissionEvents::ChainDepth)
                             .integer()
@@ -698,8 +694,16 @@ impl MigrationTrait for Migration {
                             .string_len(200)
                             .not_null(),
                     )
-                    .col(ColumnDef::new(WebhookEndpoints::FormId).string_len(36).null())
-                    .col(ColumnDef::new(WebhookEndpoints::GroupId).string_len(36).null())
+                    .col(
+                        ColumnDef::new(WebhookEndpoints::FormId)
+                            .string_len(36)
+                            .null(),
+                    )
+                    .col(
+                        ColumnDef::new(WebhookEndpoints::GroupId)
+                            .string_len(36)
+                            .null(),
+                    )
                     .col(
                         ColumnDef::new(WebhookEndpoints::EventTypes)
                             .json()
@@ -1091,9 +1095,11 @@ impl MigrationTrait for Migration {
             db.execute_unprepared(drop_sql).await?;
         }
 
-        manager
-            .drop_table(Table::drop().table(HookJobs::Table).if_exists().to_owned())
-            .await?;
+        let mut drop_hook_jobs = Table::drop().table(HookJobs::Table).if_exists().to_owned();
+        if backend == DatabaseBackend::Postgres {
+            drop_hook_jobs.cascade();
+        }
+        manager.drop_table(drop_hook_jobs).await?;
 
         manager
             .alter_table(
@@ -1150,19 +1156,44 @@ impl MigrationTrait for Migration {
             db.execute_unprepared(sql).await?;
         }
         manager
-            .drop_table(Table::drop().table(WebhookTemplates::Table).if_exists().to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(WebhookTemplates::Table)
+                    .if_exists()
+                    .to_owned(),
+            )
             .await?;
         manager
-            .drop_table(Table::drop().table(WebhookDeliveries::Table).if_exists().to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(WebhookDeliveries::Table)
+                    .if_exists()
+                    .to_owned(),
+            )
             .await?;
         manager
-            .drop_table(Table::drop().table(WebhookActions::Table).if_exists().to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(WebhookActions::Table)
+                    .if_exists()
+                    .to_owned(),
+            )
             .await?;
         manager
-            .drop_table(Table::drop().table(WebhookEndpoints::Table).if_exists().to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(WebhookEndpoints::Table)
+                    .if_exists()
+                    .to_owned(),
+            )
             .await?;
         manager
-            .drop_table(Table::drop().table(SubmissionEvents::Table).if_exists().to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(SubmissionEvents::Table)
+                    .if_exists()
+                    .to_owned(),
+            )
             .await?;
         manager
             .alter_table(

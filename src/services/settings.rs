@@ -370,9 +370,10 @@ mod tests {
 
     #[test]
     fn status_definition_migrates_legacy_public_alias() {
-        let parsed: StatusDefinition =
-            serde_json::from_value(serde_json::json!({"key": "approved", "label": "已通过", "public": true}))
-                .unwrap();
+        let parsed: StatusDefinition = serde_json::from_value(
+            serde_json::json!({"key": "approved", "label": "已通过", "public": true}),
+        )
+        .unwrap();
         assert!(parsed.public_read);
         assert!(parsed.author_read);
         assert!(parsed.admin_read);

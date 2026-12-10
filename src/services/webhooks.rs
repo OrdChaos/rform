@@ -390,7 +390,11 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
     for (idx, action) in input.actions.iter_mut().enumerate() {
         action.action_type = action.action_type.trim().to_string();
         if !ALL_ACTION_TYPES.contains(&action.action_type.as_str()) {
-            return Err(format!("第 {} 步动作类型不支持: {}", idx + 1, action.action_type));
+            return Err(format!(
+                "第 {} 步动作类型不支持: {}",
+                idx + 1,
+                action.action_type
+            ));
         }
         let Some(cfg) = action.config.as_object() else {
             return Err(format!("第 {} 步动作的 config 必须是 JSON 对象", idx + 1));
@@ -416,7 +420,9 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
             }
             "send_email" => {
                 if cfg.contains_key("from") {
-                    return Err("send_email 动作禁止指定 From，发件人固定为系统 SMTP_FROM".to_string());
+                    return Err(
+                        "send_email 动作禁止指定 From，发件人固定为系统 SMTP_FROM".to_string()
+                    );
                 }
                 let to = cfg
                     .get("to")
@@ -438,10 +444,16 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                 }
                 validate_email_to_config(to, &perms)?;
                 if subject.is_empty() || subject.chars().count() > 500 {
-                    return Err(format!("第 {} 步 send_email 的 subject 必填且不能过长", idx + 1));
+                    return Err(format!(
+                        "第 {} 步 send_email 的 subject 必填且不能过长",
+                        idx + 1
+                    ));
                 }
                 if content.is_empty() || content.chars().count() > 32_000 {
-                    return Err(format!("第 {} 步 send_email 的 content 必填且不能过长", idx + 1));
+                    return Err(format!(
+                        "第 {} 步 send_email 的 content 必填且不能过长",
+                        idx + 1
+                    ));
                 }
                 if let Some(fmt) = cfg.get("format").and_then(Value::as_str) {
                     if !matches!(fmt.trim(), "" | "text" | "html") {
@@ -511,7 +523,14 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                 }
                 if !matches!(
                     op,
-                    "exists" | "not_exists" | "equals" | "not_equals" | "contains" | "in" | "gt" | "lt"
+                    "exists"
+                        | "not_exists"
+                        | "equals"
+                        | "not_equals"
+                        | "contains"
+                        | "in"
+                        | "gt"
+                        | "lt"
                 ) {
                     return Err(format!("第 {} 步 condition 不支持操作符: {op}", idx + 1));
                 }
@@ -544,7 +563,10 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 {
-                    return Err(format!("第 {} 步 render_template 的 output 变量名无效", idx + 1));
+                    return Err(format!(
+                        "第 {} 步 render_template 的 output 变量名无效",
+                        idx + 1
+                    ));
                 }
             }
             _ => {}
@@ -636,7 +658,11 @@ fn event_matches_filters(event: &submission_events::Model, filters: &Value) -> b
         let actual = data
             .and_then(|d| d.get("to_status"))
             .and_then(Value::as_str)
-            .or_else(|| snapshot.and_then(|s| s.get("status")).and_then(Value::as_str))
+            .or_else(|| {
+                snapshot
+                    .and_then(|s| s.get("status"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("");
         if actual != expected_status {
             return false;
@@ -898,7 +924,8 @@ async fn claim_and_spawn_due(
         let cache = cache.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = execute_claimed_delivery(&db, Some(&cache), &delivery, lease_until).await
+            if let Err(e) =
+                execute_claimed_delivery(&db, Some(&cache), &delivery, lease_until).await
             {
                 tracing::warn!(error = %e, delivery = %delivery.id, "webhook delivery failed");
             }
@@ -1231,7 +1258,11 @@ fn format_payload_text(schema: Option<&FormSchema>, filtered: &Map<String, Value
         for field in &schema.fields {
             if let Some(val) = filtered.get(&field.name) {
                 seen.insert(field.name.as_str());
-                lines.push(format!("{}: {}", field.label_or_name(), value_to_string(val)));
+                lines.push(format!(
+                    "{}: {}",
+                    field.label_or_name(),
+                    value_to_string(val)
+                ));
             }
         }
     }
@@ -1413,7 +1444,16 @@ async fn execute_claimed_delivery(
         .await
         .map_err(|e| e.to_string())?
     else {
-        mark_delivery_terminal(db, delivery, lease_token, "skipped", None, Some("Webhook 已删除"), None).await?;
+        mark_delivery_terminal(
+            db,
+            delivery,
+            lease_token,
+            "skipped",
+            None,
+            Some("Webhook 已删除"),
+            None,
+        )
+        .await?;
         return Ok(());
     };
     if endpoint.circuit_broken_at.is_some() {
@@ -1448,7 +1488,16 @@ async fn execute_claimed_delivery(
         .await
         .map_err(|e| e.to_string())?
     else {
-        mark_delivery_terminal(db, delivery, lease_token, "failed", None, Some("事件记录不存在"), None).await?;
+        mark_delivery_terminal(
+            db,
+            delivery,
+            lease_token,
+            "failed",
+            None,
+            Some("事件记录不存在"),
+            None,
+        )
+        .await?;
         return Ok(());
     };
     let Some(form) = forms::Entity::find_by_id(delivery.form_id.clone())
@@ -1456,7 +1505,16 @@ async fn execute_claimed_delivery(
         .await
         .map_err(|e| e.to_string())?
     else {
-        mark_delivery_terminal(db, delivery, lease_token, "failed", None, Some("表单不存在"), None).await?;
+        mark_delivery_terminal(
+            db,
+            delivery,
+            lease_token,
+            "failed",
+            None,
+            Some("表单不存在"),
+            None,
+        )
+        .await?;
         return Ok(());
     };
     if !form_in_endpoint_scope(&endpoint, &form) {
@@ -1483,14 +1541,7 @@ async fn execute_claimed_delivery(
 
     let mut ctx = PipelineContext::new(&event, &form);
     let outcome = run_pipeline(
-        db,
-        cache_opt,
-        &endpoint,
-        &event,
-        delivery,
-        &form,
-        &actions,
-        &mut ctx,
+        db, cache_opt, &endpoint, &event, delivery, &form, &actions, &mut ctx,
     )
     .await;
 
@@ -1517,7 +1568,10 @@ async fn execute_claimed_delivery(
             let (next_status, next_attempt_at) = if attempts >= max_attempts {
                 ("failed", now)
             } else {
-                ("pending", now + ChronoDuration::seconds(backoff * i64::from(attempts)))
+                (
+                    "pending",
+                    now + ChronoDuration::seconds(backoff * i64::from(attempts)),
+                )
             };
             webhook_deliveries::Entity::update_many()
                 .col_expr(webhook_deliveries::Column::Status, Expr::value(next_status))
@@ -1696,12 +1750,19 @@ async fn run_pipeline(
                 {
                     ctx.render_string(explicit, false)?
                 } else {
-                    let current_sub = submissions::Entity::find_by_id(delivery.submission_id.clone())
-                        .one(db)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let current_sub =
+                        submissions::Entity::find_by_id(delivery.submission_id.clone())
+                            .one(db)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     current_sub
-                        .and_then(|s| s.payload.get(parent_field).and_then(Value::as_str).map(str::trim).map(ToString::to_string))
+                        .and_then(|s| {
+                            s.payload
+                                .get(parent_field)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .map(ToString::to_string)
+                        })
                         .unwrap_or_default()
                 };
                 if parent_id.is_empty() {
@@ -1811,7 +1872,11 @@ async fn run_pipeline(
                     Some(tpl) => Some(ctx.render_string(tpl, false)?),
                     None => None,
                 };
-                let limit = cfg.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50);
+                let limit = cfg
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 50);
 
                 let mut query = submissions::Entity::find()
                     .filter(submissions::Column::FormId.eq(&target_form.id))
@@ -1963,9 +2028,7 @@ async fn run_pipeline(
                     };
                     addr
                 } else if to_raw.contains("{{") {
-                    return Err(
-                        "send_email 收件人不允许使用未授权的动态模板变量".to_string(),
-                    );
+                    return Err("send_email 收件人不允许使用未授权的动态模板变量".to_string());
                 } else {
                     to_raw.to_string()
                 };
@@ -1980,10 +2043,7 @@ async fn run_pipeline(
 
                 let subject_tpl = cfg.get("subject").and_then(Value::as_str).unwrap_or("");
                 let content_tpl = cfg.get("content").and_then(Value::as_str).unwrap_or("");
-                let format = cfg
-                    .get("format")
-                    .and_then(Value::as_str)
-                    .unwrap_or("text");
+                let format = cfg.get("format").and_then(Value::as_str).unwrap_or("text");
                 let subject = ctx.render_string(subject_tpl, false)?;
                 // Always HTML-escape interpolated template variables when format == "html"
                 // so untrusted submission data can never inject tags or attributes into emails.
@@ -2011,7 +2071,10 @@ async fn run_pipeline(
                     "send_email",
                     "submission",
                     &delivery.submission_id,
-                    &format!("to={resolved_to}, outbox_id={}", outbox_id.as_deref().unwrap_or("")),
+                    &format!(
+                        "to={resolved_to}, outbox_id={}",
+                        outbox_id.as_deref().unwrap_or("")
+                    ),
                 )
                 .await;
                 ctx.logs.push(json!({
@@ -2080,10 +2143,7 @@ async fn run_pipeline(
                             Expr::value(target_status.clone()),
                         )
                         .col_expr(submissions::Column::Version, Expr::value(next_version))
-                        .col_expr(
-                            submissions::Column::StatusUpdatedAt,
-                            Expr::value(Some(now)),
-                        )
+                        .col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)))
                         .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
                         .filter(submissions::Column::Id.eq(&current.id))
                         .filter(submissions::Column::Version.eq(current.version))
@@ -2260,7 +2320,8 @@ async fn run_pipeline(
                     .header("X-RForm-Timestamp", &timestamp)
                     .header("Idempotency-Key", &delivery.idempotency_key);
 
-                if let Some(secret_raw) = endpoint.secret.as_deref().filter(|s| !s.trim().is_empty())
+                if let Some(secret_raw) =
+                    endpoint.secret.as_deref().filter(|s| !s.trim().is_empty())
                 {
                     let secret = resolve_secret_value(secret_raw)?;
                     let mut sign_input = Vec::with_capacity(timestamp.len() + 1 + body_bytes.len());
@@ -2334,8 +2395,7 @@ async fn run_pipeline(
                     buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
                 }
                 let body_str = String::from_utf8_lossy(&buf).to_string();
-                let parsed_json: Value =
-                    serde_json::from_str(&body_str).unwrap_or(Value::Null);
+                let parsed_json: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
 
                 let out_key = cfg
                     .get("as")
@@ -2654,9 +2714,6 @@ mod tests {
         let escaped = ctx
             .render_string_html_escaped("<p>内容：{{submission.payload.message}}</p>")
             .expect("render");
-        assert_eq!(
-            escaped,
-            "<p>内容：&lt;img src=x onerror=alert(1)&gt;</p>"
-        );
+        assert_eq!(escaped, "<p>内容：&lt;img src=x onerror=alert(1)&gt;</p>");
     }
 }
