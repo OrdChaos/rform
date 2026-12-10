@@ -171,14 +171,64 @@ async fn serve_file(path: PathBuf, cache_control: &'static str, headers: &Header
     }
 }
 
-async fn spa_index(_headers: HeaderMap) -> Response {
+async fn spa_index(
+    State(ctx): State<AppContext>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
     let index_path = static_dir().join("index.html");
+    let cap_status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    // Only the login page ever renders `<cap-widget>`. Scoping the per-response
+    // CSP nonce strictly to `/admin/login` (when login Cap is enabled & configured)
+    // keeps every other admin document completely free of inline scripts and nonces.
+    let needs_cap_nonce =
+        uri.path() == "/admin/login" && cap_status.enabled && cap_status.cap_configured;
+
+    if !needs_cap_nonce {
+        let etag = tokio::fs::metadata(&index_path)
+            .await
+            .ok()
+            .and_then(|meta| etag_from_meta(&meta));
+        if let Some(tag) = etag.as_deref() {
+            if if_none_match_hit(&headers, tag) {
+                let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                if let Ok(val) = HeaderValue::from_str(tag) {
+                    resp.headers_mut().insert(header::ETAG, val);
+                }
+                return resp;
+            }
+        }
+        return match tokio::fs::read(&index_path).await {
+            Ok(bytes) => {
+                let mut resp = (StatusCode::OK, bytes).into_response();
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                if let Some(tag) = etag.as_deref().and_then(|t| HeaderValue::from_str(t).ok()) {
+                    resp.headers_mut().insert(header::ETAG, tag);
+                }
+                resp
+            }
+            Err(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Admin frontend assets are not built yet. Run `npm run build` in `web/`.",
+            )
+                .into_response(),
+        };
+    }
+
     match tokio::fs::read(&index_path).await {
         Ok(bytes) => {
             // Cap's instrumentation frame is a `srcdoc` iframe. Its inline
-            // script inherits this document's CSP, so the nonce must be fresh
-            // for every response and present both in the HTML and the header.
-            let nonce = Uuid::new_v4().simple().to_string();
+            // script inherits this document's CSP, so emit a fresh 192-bit
+            // CSPRNG nonce only for unauthenticated admin pages when login Cap
+            // is enabled and configured.
+            let nonce = random_hex(24);
             let html = inject_cap_nonce(&bytes, &nonce);
             let mut resp = (StatusCode::OK, html).into_response();
             resp.headers_mut().insert(

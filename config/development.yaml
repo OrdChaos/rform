@@ -15,6 +15,11 @@ server:
       enable: true
       preset: empty
       overrides:
+        "X-Content-Type-Options": "nosniff"
+        "X-Frame-Options": "DENY"
+        "X-Download-Options": "noopen"
+        "X-Permitted-Cross-Domain-Policies": "none"
+        "X-Xss-Protection": "0"
         "Referrer-Policy": "same-origin"
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
     remote_ip:

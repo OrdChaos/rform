@@ -26,7 +26,22 @@ export function LoginPage() {
       .then((cfg) => {
         if (!active) return;
         setLoginConfig(cfg);
-        if (cfg.cap_enabled) setNeedCaptcha(true);
+        if (cfg.cap_enabled) {
+          setNeedCaptcha(true);
+          // If the user navigated here client-side after logout from an
+          // authenticated page (which intentionally omits the CSP nonce),
+          // reload once to obtain a fresh nonce-bearing document for Cap.
+          if (cfg.cap_configured && !window.CAP_SCRIPT_NONCE) {
+            const guardKey = 'rform_cap_nonce_reloaded';
+            if (!sessionStorage.getItem(guardKey)) {
+              sessionStorage.setItem(guardKey, '1');
+              window.location.reload();
+              return;
+            }
+          } else {
+            sessionStorage.removeItem('rform_cap_nonce_reloaded');
+          }
+        }
       })
       .catch(() => {
         // Non-fatal: login endpoint still enforces server-side Cap policy.
@@ -63,6 +78,11 @@ export function LoginPage() {
         body: payload,
         skipAuthRedirect: true,
       });
+      // Clear login-only Cap CSP nonce globals immediately upon entering the
+      // authenticated admin session so they do not linger in `window`.
+      delete window.CAP_SCRIPT_NONCE;
+      delete window.CAP_CSS_NONCE;
+      sessionStorage.removeItem('rform_cap_nonce_reloaded');
       setSession(data);
       const dest = safeAdminRedirect((location.state as { from?: unknown } | null)?.from);
       navigate(dest, { replace: true });

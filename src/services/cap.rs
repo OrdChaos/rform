@@ -88,56 +88,17 @@ pub fn public_origin() -> Option<String> {
     Some(origin)
 }
 
-/// Safely appends a validated Cap origin to a CSP header's `connect-src` directive.
-pub fn append_csp_connect_src(csp: &str, origin: &str) -> String {
-    let origin = origin.trim();
-    if origin.is_empty()
-        || origin
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
-    {
-        return csp.to_string();
-    }
-    let mut directives: Vec<String> = csp
-        .split(';')
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    let mut updated = false;
-    for dir in &mut directives {
-        if dir
-            .split_whitespace()
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("connect-src"))
-        {
-            if !dir.split_whitespace().skip(1).any(|tok| tok == origin) {
-                dir.push(' ');
-                dir.push_str(origin);
-            }
-            updated = true;
-            break;
-        }
-    }
-    if !updated {
-        directives.push(format!("connect-src 'self' {origin}"));
-    }
-    directives.join("; ")
-}
-
 /// Builds the application Content-Security-Policy.
 ///
-/// `nonce` is set only for the admin HTML document. It lets the Cap widget's
-/// `srcdoc` instrumentation frame run its nonce-marked inline script while
-/// keeping `script-src` free of `'unsafe-inline'`.
+/// `nonce` is set only for unauthenticated admin HTML documents when admin
+/// login Cap is active. It lets the Cap widget's `srcdoc` instrumentation
+/// iframe run its nonce-marked inline script while keeping `script-src` free
+/// of `'unsafe-inline'`.
 pub fn csp_policy(nonce: Option<&str>) -> String {
     let mut connect_src = "'self'".to_string();
-    let mut frame_src = "'self'".to_string();
     if let Some(origin) = public_origin() {
         connect_src.push(' ');
         connect_src.push_str(&origin);
-        frame_src.push(' ');
-        frame_src.push_str(&origin);
     }
 
     let valid_nonce =
@@ -153,7 +114,7 @@ pub fn csp_policy(nonce: Option<&str>) -> String {
          script-src 'self' 'wasm-unsafe-eval'{script_nonce}; \
          worker-src 'self' blob:; \
          style-src 'self' 'sha256-/LPaC0EvLjMDBG5fklnTrRLANUtULJJw4EpAfdyynYo='{style_nonce}; \
-         form-action 'self'; frame-src {frame_src}; frame-ancestors 'none'; base-uri 'self'"
+         form-action 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'"
     )
 }
 
@@ -334,7 +295,7 @@ pub fn env_bool(name: &str, default: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_csp_connect_src, csp_policy, extract_sitekey_from_url};
+    use super::{csp_policy, extract_sitekey_from_url};
 
     #[test]
     fn sitekey_extracted_from_standard_and_prefixed_urls() {
@@ -361,30 +322,5 @@ mod tests {
         assert!(policy.contains("connect-src 'self'"));
         assert!(!policy.contains("'unsafe-inline'"));
         assert!(!csp_policy(Some("bad nonce")).contains("nonce-"));
-    }
-
-    #[test]
-    fn append_csp_connect_src_updates_safely_and_blocks_injection() {
-        let base = "default-src 'self'; connect-src 'self'; script-src 'self'";
-        let updated = append_csp_connect_src(base, "https://cap.example.com");
-        assert_eq!(
-            updated,
-            "default-src 'self'; connect-src 'self' https://cap.example.com; script-src 'self'"
-        );
-        // Idempotent when already present
-        assert_eq!(
-            append_csp_connect_src(&updated, "https://cap.example.com"),
-            updated
-        );
-        // Rejects CSP directive injection attempts
-        assert_eq!(
-            append_csp_connect_src(base, "https://cap.example.com; script-src *"),
-            base
-        );
-        // Appends new directive if connect-src was absent
-        assert_eq!(
-            append_csp_connect_src("default-src 'self'", "https://cap.example.com"),
-            "default-src 'self'; connect-src 'self' https://cap.example.com"
-        );
     }
 }

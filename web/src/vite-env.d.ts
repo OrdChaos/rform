@@ -6,6 +6,8 @@ declare global {
   interface Window {
     CAP_CUSTOM_WASM_URL?: string;
     CAP_CUSTOM_HASHWX_URL?: string;
+    CAP_SCRIPT_NONCE?: string;
+    CAP_CSS_NONCE?: string;
   }
 
   namespace JSX {

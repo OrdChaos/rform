@@ -1384,6 +1384,49 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
     assert_eq!(cfg_body["cap_configured"], json!(true));
     assert!(!cfg_body.to_string().contains("test-cap-secret"));
 
+    // 1a. Verify CSP nonce is injected ONLY on `/admin/login` when login Cap is enabled,
+    //     and NEVER on other admin SPA routes (`/admin/forms`).
+    let login_html_resp = client
+        .get(format!("{base_url}/admin/login"))
+        .send()
+        .await
+        .unwrap();
+    if login_html_resp.status() == StatusCode::OK {
+        let login_csp = login_html_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let login_cc = login_html_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let login_html = login_html_resp.text().await.unwrap();
+        assert_eq!(login_cc, "no-store");
+        assert!(login_csp.contains("'nonce-"));
+        assert!(login_csp.contains(&format!("http://{cap_addr}")));
+        assert!(login_csp.contains("frame-src 'self';"));
+        assert!(login_html.contains("window.CAP_SCRIPT_NONCE=\""));
+
+        let forms_html_resp = client
+            .get(format!("{base_url}/admin/forms"))
+            .send()
+            .await
+            .unwrap();
+        let forms_csp = forms_html_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let forms_html = forms_html_resp.text().await.unwrap();
+        assert!(!forms_csp.contains("'nonce-"));
+        assert!(!forms_html.contains("CAP_SCRIPT_NONCE"));
+    }
+
     // 1b. No backend proxy routes exist; browser connects directly to public Cap endpoint.
     let r_no_proxy = client
         .post(format!("{base_url}/api/admin/login-cap/challenge"))
@@ -1489,6 +1532,24 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
         .unwrap();
     assert_eq!(cfg_off["cap_enabled"], json!(false));
     assert_eq!(cfg_off["cap_endpoint"], json!(""));
+
+    // When disabled, even `/admin/login` omits the CSP nonce & inline script.
+    let login_off_resp = client
+        .get(format!("{base_url}/admin/login"))
+        .send()
+        .await
+        .unwrap();
+    if login_off_resp.status() == StatusCode::OK {
+        let off_csp = login_off_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let off_html = login_off_resp.text().await.unwrap();
+        assert!(!off_csp.contains("'nonce-"));
+        assert!(!off_html.contains("CAP_SCRIPT_NONCE"));
+    }
 
     // Cleanup env vars
     std::env::remove_var("CAP_ALLOW_INSECURE");

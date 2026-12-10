@@ -15,6 +15,12 @@ server:
       enable: true
       preset: empty
       overrides:
+        "Strict-Transport-Security": "max-age=63072000; includeSubDomains"
+        "X-Content-Type-Options": "nosniff"
+        "X-Frame-Options": "DENY"
+        "X-Download-Options": "noopen"
+        "X-Permitted-Cross-Domain-Policies": "none"
+        "X-Xss-Protection": "0"
         "Referrer-Policy": "same-origin"
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
     remote_ip:
