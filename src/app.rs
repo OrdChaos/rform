@@ -39,8 +39,23 @@ impl Hooks for App {
     async fn boot(
         mode: StartMode,
         environment: &Environment,
-        config: Config,
+        mut config: Config,
     ) -> Result<BootResult> {
+        let cache_disabled = std::env::var("CACHE_ENABLED")
+            .ok()
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
+            .unwrap_or(false);
+        let empty_redis_url = std::env::var("REDIS_URL")
+            .ok()
+            .is_some_and(|v| v.trim().is_empty());
+        if cache_disabled || empty_redis_url {
+            config.cache = loco_rs::config::CacheConfig::Null;
+        }
         create_app::<Self, Migrator>(mode, environment, config).await
     }
 
@@ -67,7 +82,11 @@ impl Hooks for App {
 
     async fn before_run(ctx: &AppContext) -> Result<()> {
         email::spawn_worker(ctx.db.clone());
-        hooks::spawn_worker(ctx.db.clone(), ctx.config.server.host.clone());
+        hooks::spawn_worker(
+            ctx.db.clone(),
+            ctx.cache.clone(),
+            ctx.config.server.host.clone(),
+        );
         maintenance::spawn_worker(ctx.db.clone());
         form_group_apply::spawn_worker(ctx.db.clone());
         form_counters::spawn_reconciler(ctx.db.clone());

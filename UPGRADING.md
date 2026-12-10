@@ -222,6 +222,13 @@ LOGIN_GLOBAL_PER_MIN=300
 - **多副本安全队列租约**：`hook_jobs`（`running` 状态，90s 租约）与 `email_outbox`（`sending` 状态，60s 租约）以及表单组模板任务现使用数据库原子认领与租约 fenced 更新，多副本共享同一 PostgreSQL 时不会重复触发 Webhook/LLM/邮件；单副本部署零额外配置。
 - **数据保留补齐**：后台每小时维护任务现在会按 `OUTBOX_RETENTION_DAYS` 同时清理已过期 `sent` 与 `failed` 邮件队列记录，并清理吊销或过期超过 90 天的历史 `admin_api_tokens` 记录。
 
+### 14. 可选 Redis / Valkey 缓存与游标分页（新增）
+
+- **Docker Compose 新增 `redis`（Valkey 9）服务**：`docker-compose.yml` 新增仅挂在内网 `db_net` 的 `valkey/valkey:9-alpine` 容器（只读根文件系统、`64mb` `allkeys-lru`、关闭持久化），用于缓存匿名公开结果首页（前 3 页、`limit` 为 `10`/`20`/`50`、15s TTL）。认证响应、管理员字段、提交详情与导出永不入缓存。
+- **不部署 Redis/Valkey 的平滑升级**：若存量部署暂不引入 Redis/Valkey，可在 `.env` 中设置 `CACHE_ENABLED=false` 或 `REDIS_URL=""`，应用启动时会自动回退到 `Null` 驱动；即使运行中 Redis 临时不可达，客户端也带有 `150ms` 超时与 `10s` 熔断降级，不会拖慢业务请求。
+- **配置与限制**：新增 `CACHE_ENABLED`（默认 `true`）、`REDIS_URL`（或 `REDIS_URL_FILE`）与 `REDIS_POOL_SIZE`（默认 `16`）。请使用独立 Redis DB（勿与 Cap 共用）；当前 `redis` 客户端未启用 TLS，仅适用于内网 `redis://` 连接。
+- **游标分页**：公开 `results`、`mine` 及管理端全部列表接口现均兼容 `?cursor=<next_cursor>` 游标翻页并返回 `next_cursor` 与 `has_more`（游标模式下 `pagination` 为 `null`），原有 `page` 分页保持不变。
+
 ## 三、Nginx 配置升级
 
 将仓库 `deploy/nginx/` 下的最新片段同步到服务器：

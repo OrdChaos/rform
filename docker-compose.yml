@@ -51,7 +51,9 @@ services:
       # interpolation; deploy/compose-secrets.yml supplies a placeholder and
       # then empties it.)
       DATABASE_URL_FILE: ${DATABASE_URL_FILE:-}
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_URL_FILE: ${REDIS_URL_FILE:-}
       REDIS_POOL_SIZE: ${REDIS_POOL_SIZE:-16}
       BINDING: 0.0.0.0
       PORT: 5150
@@ -147,10 +149,15 @@ services:
   redis:
     image: valkey/valkey:9-alpine
     restart: unless-stopped
+    init: true
+    read_only: true
     command: ["valkey-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    pids_limit: 128
     mem_limit: 128m
     memswap_limit: 128m
     cpus: 0.5
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop:

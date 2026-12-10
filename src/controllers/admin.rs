@@ -1465,6 +1465,7 @@ async fn api_forms_index(
         "forms": display_forms,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
         "summary": {
             "total_forms": total_count,
             "total_submissions": summary_row.total_submissions.unwrap_or(0),
@@ -2037,6 +2038,7 @@ async fn api_submissions_index(
         "submissions": display_rows,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
     })))
 }
 
@@ -3250,6 +3252,7 @@ async fn api_hooks_index(
         "status_filter": status_filter,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
     })))
 }
 
@@ -3373,6 +3376,7 @@ async fn api_outbox_index(
         "rows": display_rows,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
     })))
 }
 
@@ -3532,6 +3536,7 @@ async fn api_audit_index(
         "logs": display_logs,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
     })))
 }
 

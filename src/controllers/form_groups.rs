@@ -244,18 +244,66 @@ async fn api_groups_index(
     if current_admin(&ctx, &jar).await.is_none() {
         return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     }
-    let base = form_groups::Entity::find().filter(form_groups::Column::DeletedAt.is_null());
-    let total_count = base.clone().count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let rows = if total_count == 0 {
-        Vec::new()
-    } else {
-        base.order_by_desc(form_groups::Column::CreatedAt)
+    let mut base = form_groups::Entity::find().filter(form_groups::Column::DeletedAt.is_null());
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = cursor::decode(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        base = base.filter(
+            Condition::any()
+                .add(form_groups::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(form_groups::Column::CreatedAt.eq(created_at))
+                        .add(form_groups::Column::Id.lt(id)),
+                ),
+        );
+    }
+
+    let (rows, pagination, next_cursor) = if cursor_mode {
+        let mut rows = base
+            .order_by_desc(form_groups::Column::CreatedAt)
             .order_by_desc(form_groups::Column::Id)
-            .offset(offset)
-            .limit(50)
+            .limit(LIST_PAGE_SIZE + 1)
             .all(&ctx.db)
-            .await?
+            .await?;
+        let has_more = rows.len() as u64 > LIST_PAGE_SIZE;
+        if has_more {
+            rows.truncate(LIST_PAGE_SIZE as usize);
+        }
+        let next = if has_more {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, Value::Null, next)
+    } else {
+        let total_count = base.clone().count(&ctx.db).await?;
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+        let rows = if total_count == 0 {
+            Vec::new()
+        } else {
+            base.order_by_desc(form_groups::Column::CreatedAt)
+                .order_by_desc(form_groups::Column::Id)
+                .offset(offset)
+                .limit(LIST_PAGE_SIZE)
+                .all(&ctx.db)
+                .await?
+        };
+        let next = if page < total_pages {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, pagination_json(page, total_pages, total_count), next)
     };
 
     let group_ids: Vec<String> = rows.iter().map(|group| group.id.clone()).collect();
@@ -268,9 +316,12 @@ async fn api_groups_index(
         })
         .collect();
 
+    let has_more = next_cursor.is_some();
     Ok(api_ok(json!({
         "groups": groups,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
     })))
 }
 
@@ -651,6 +702,7 @@ async fn api_group_template_jobs(
         "jobs": jobs,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
     })))
 }
 
@@ -814,6 +866,7 @@ async fn api_group_forms_index(
         "forms": forms_json,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
     })))
 }
 
@@ -1208,5 +1261,6 @@ async fn api_group_submissions_index(
         "submissions": items,
         "pagination": pagination,
         "next_cursor": next_cursor,
+        "has_more": next_cursor.is_some(),
     })))
 }
