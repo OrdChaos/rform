@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::models::{form_group_template_versions, form_groups, forms};
 use crate::services::schema::{parse_schema, Field, FormSchema};
-use crate::services::settings::{validate_hooks, validate_redirect_url, FormSettings};
+use crate::services::settings::{validate_redirect_url, FormSettings};
 
 pub const SYNC_FOLLOW: &str = "follow";
 pub const SYNC_SEEDONCE: &str = "seedonce";
@@ -85,10 +85,6 @@ pub fn validate_template_settings(settings: &mut FormSettings) -> Result<(), Str
         return Err("不支持的验证方式".to_string());
     }
     settings.cap_enabled = settings.challenge_provider_id() == "cap";
-    settings.notify_emails = settings.notify_emails.trim().to_string();
-    if !settings.notify_emails.is_empty() {
-        crate::services::email::validate_recipients(&settings.notify_emails)?;
-    }
     settings.honeypot = settings.honeypot.trim().to_string();
     if settings.honeypot.chars().count() > 64
         || !settings
@@ -102,12 +98,11 @@ pub fn validate_template_settings(settings: &mut FormSettings) -> Result<(), Str
     }
     settings.success_redirect_url = settings.success_redirect_url.trim().to_string();
     settings.success_redirect_url = validate_redirect_url(&settings.success_redirect_url)?;
-    validate_hooks(&mut settings.hooks)?;
     crate::services::statuses::validate_and_normalize(settings)?;
     if settings.public_results
         && !crate::services::statuses::views(settings)
             .iter()
-            .any(|status| status.public)
+            .any(|status| status.public_read)
     {
         return Err("启用公开结果时至少需要一个公开状态".to_string());
     }

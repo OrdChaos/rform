@@ -12,7 +12,7 @@ export function FormsPage() {
     total_forms: 0,
     total_submissions: 0,
     total_unread: 0,
-    total_review: 0,
+    total_webhooks: 0,
   });
   const [pagination, setPagination] = useState<FormsIndexResponse['pagination']>({
     page: 1,
@@ -92,7 +92,7 @@ export function FormsPage() {
       <div className="page-header">
         <div className="page-header-left">
           <h1 className="page-title">表单</h1>
-          <p className="page-subtitle">管理站点公开表单、字段校验与异步审核规则</p>
+          <p className="page-subtitle">管理站点公开表单、字段校验、业务状态与 Webhook 自动化</p>
         </div>
         <div className="page-actions">
           <button
@@ -124,8 +124,10 @@ export function FormsPage() {
             </div>
           </div>
           <div className="stat-card">
-            <div className="stat-label">{query ? '筛选待复核 / 异常' : '待人工复核 / 异常'}</div>
-            <div className="stat-value">{summary.total_review}</div>
+            <div className="stat-label">启用的 Webhook 流水线</div>
+            <div className="stat-value">
+              <Link to="/admin/webhooks">{summary.total_webhooks}</Link>
+            </div>
           </div>
         </div>
       )}
@@ -198,7 +200,7 @@ export function FormsPage() {
                     <th>表单</th>
                     <th>状态</th>
                     <th>提交 / 未读</th>
-                    <th>待复核</th>
+                    <th>Webhook</th>
                     <th>创建时间</th>
                     <th className="col-actions">操作</th>
                   </tr>
@@ -214,12 +216,7 @@ export function FormsPage() {
                             {form.name}
                           </Link>
                         </div>
-                        <div className="cell-sub mono">
-                          /api/forms/{form.slug}/submit
-                          {form.enabled_hooks_count > 0
-                            ? ` · ${form.enabled_hooks_count} Hooks`
-                            : ''}
-                        </div>
+                        <div className="cell-sub mono">/api/forms/{form.slug}/submit</div>
                       </td>
                       <td>
                         <span className={form.is_active ? 'badge badge-success' : 'badge'}>
@@ -238,12 +235,12 @@ export function FormsPage() {
                         )}
                       </td>
                       <td>
-                        {form.review_count > 0 ? (
+                        {form.webhook_count > 0 ? (
                           <Link
-                            to={`/admin/forms/${encodeURIComponent(form.id)}/submissions?hook_status=needs_review`}
-                            className="badge badge-warn"
+                            to={`/admin/webhooks?form_id=${encodeURIComponent(form.id)}`}
+                            className="badge"
                           >
-                            {form.review_count} 待处理
+                            {form.webhook_count} 条流水线
                           </Link>
                         ) : (
                           <span className="text-muted">0</span>

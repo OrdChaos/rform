@@ -32,9 +32,9 @@ React + TypeScript + Vite single-page admin UI for the rform server.
   new CSRF token (`{ ok, csrf, active_sessions }`). The client must adopt
   `csrf` from that response.
 - `GET /api/admin/forms/{id}/submissions/export` is a cookie-authenticated GET
-  that accepts `format=csv|json`, `status`, `hook_status` and `q` (search terms
-  are truncated server-side to 200 characters). The SPA downloads it via
-  `fetch` (not an `<a href>`) so failures stay in-app.
+  that accepts `format=csv|json`, `status`, and `q` (excluding soft-deleted
+  submissions; search terms are truncated server-side to 200 characters). The
+  SPA downloads it via `fetch` (not an `<a href>`) so failures stay in-app.
 
 ## Local development
 

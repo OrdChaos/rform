@@ -229,6 +229,26 @@ LOGIN_GLOBAL_PER_MIN=300
 - **配置与限制**：新增 `CACHE_ENABLED`（默认 `true`）、`REDIS_URL`（或 `REDIS_URL_FILE`）与 `REDIS_POOL_SIZE`（默认 `16`）。请使用独立 Redis DB（勿与 Cap 共用）；当前 `redis` 客户端未启用 TLS，仅适用于内网 `redis://` 连接。
 - **游标分页**：公开 `results`、`mine` 及管理端全部列表接口现均兼容 `?cursor=<next_cursor>` 游标翻页并返回 `next_cursor` 与 `has_more`（游标模式下 `pagination` 为 `null`），原有 `page` 分页保持不变。
 
+### 15. 事件驱动 Webhook 管道、状态读权限与两阶段生命周期（重大架构升级）
+
+本版本正式移除旧版「审核 Hook（`hook_status` / `hook_jobs` / `openai_compatible`）」与「表单内置自动邮件通知（`notify_emails`）」，升级为「单一状态模型 + 事务性事件 Outbox + 内部 Webhook 自动化管道 + 归档/软删除/彻底删除两阶段生命周期」。详见 [WEBHOOKS.md](WEBHOOKS.md)。
+
+- **破坏性变更与自动无损迁移（`m20261210_000016_webhooks_and_lifecycle`）**：
+  - **升级前务必做好数据库完整备份！** 本迁移会删除 `hook_jobs` 表与 `submissions.hook_status` 列，并新增 `submissions.deleted_at`、`submissions.version` 以及 `submission_events`、`webhook_endpoints`、`webhook_actions`、`webhook_deliveries`、`webhook_templates` 五张表。
+  - **自动历史数据转换**：
+    - `submissions.hook_status` 会在删列前按表单旧的 `hook_on_approve_status` / `hook_on_reject_status` 映射回填到业务状态 `submissions.status`；
+    - 表单 `settings.hooks` 中的 `http_json` 与 `openai_compatible` 会自动转换为对应表单的 `webhook_endpoints` + `http_request` 动作；
+    - 表单 `settings.notify_emails` 会自动转换为对应表单的 `send_email` Webhook；
+    - 状态配置中的旧 `"public": true` 会自动升级为 `public_read / author_read / admin_read / webhook_read` 四维读权限。
+- **管理端与 API 变更**：
+  - 移除 `/admin/hooks` 与 `/api/admin/hooks*`、`/api/admin/submissions/{id}/hook`，新增 `/admin/webhooks` 与 `/api/admin/webhooks*`、`/api/admin/webhook-templates`、`/api/admin/webhook-deliveries*`、`/api/admin/events`。
+  - 删除提交改为两阶段：`DELETE /api/admin/submissions/{id}` 执行软删除（进入回收站 `?deleted_only=true`，支持 `POST .../restore` 恢复）；物理删除必须显式调用 `DELETE /api/admin/submissions/{id}/purge?confirm=true`（或等待宽限期自动清理）。
+  - 表单与提交新增归档接口：`POST /api/admin/forms/{id}/archive`、`POST /api/admin/submissions/{id}/archive`；表单组删除 `DELETE /api/admin/form-groups/{id}` 默认归档，仅 `?purge=true&confirm=true` 才级联彻底删除。
+- **新增 / 变更环境变量**：
+  - `WEBHOOK_ALLOWED_HOSTS`（兼容 `HOOK_ALLOWED_HOSTS`）、`WEBHOOK_ALLOW_INSECURE`（兼容 `HOOK_ALLOW_INSECURE`）、`WEBHOOK_MAX_CHAIN_DEPTH`（默认 `5`）、`WEBHOOK_DELIVERY_RETENTION_DAYS`（默认 `30`）、`DELETED_SUBMISSION_GRACE_DAYS`（默认 `30`）。
+  - Webhook 密钥环境变量前缀升级为 `RFORM_WEBHOOK_*`（继续兼容历史 `RFORM_HOOK_*` 及 `*_FILE` 变体），Docker Compose 同时支持挂载 `./webhooks.env` 与 `./hooks.env`。
+  - 邮件发件人固定为 `SMTP_FROM`，移除 `NOTIFY_EMAIL` 内置通知语义，改由 Webhook `send_email` 动作配置收件人与通用模板内容。
+
 ## 三、Nginx 配置升级
 
 将仓库 `deploy/nginx/` 下的最新片段同步到服务器：

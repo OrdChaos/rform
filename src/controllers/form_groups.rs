@@ -27,13 +27,16 @@ use crate::controllers::admin::{
     search_condition,
 };
 use crate::models::{
-    form_group_template_applies, form_group_template_versions, form_groups, forms, submissions,
+    email_outbox, form_group_template_applies, form_group_template_versions, form_groups, forms,
+    submissions,
 };
+use crate::services::cache;
 use crate::services::cursor;
 use crate::services::form_group_apply;
 use crate::services::form_groups::{self as groups, GroupTemplate};
 use crate::services::ratelimit;
 use crate::services::settings::FormSettings;
+use crate::services::webhooks;
 
 const GROUP_MAX_BODY: usize = 128 * 1024;
 const MAX_BATCH_FORMS: usize = 100;
@@ -47,6 +50,7 @@ pub fn routes() -> Routes {
         .post("/api/admin/form-groups", api_group_create)
         .get("/api/admin/form-groups/{id}", api_group_show)
         .put("/api/admin/form-groups/{id}", api_group_update)
+        .delete("/api/admin/form-groups/{id}", api_group_delete)
         .put(
             "/api/admin/form-groups/{id}/template",
             api_group_template_update,
@@ -98,9 +102,14 @@ struct FormsQuery {
 struct GroupSubmissionsQuery {
     page: Option<u64>,
     status: Option<String>,
-    hook_status: Option<String>,
     q: Option<String>,
     cursor: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct GroupDeleteQuery {
+    purge: Option<bool>,
+    confirm: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -482,6 +491,119 @@ async fn api_group_update(
     Ok(api_ok(
         json!({ "ok": true, "group": group_json(&updated, count) }),
     ))
+}
+
+async fn api_group_delete(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<GroupDeleteQuery>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(group) = form_groups::Entity::find_by_id(id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单组不存在"));
+    };
+
+    let purge = query.purge.unwrap_or(false);
+    if purge {
+        if !query.confirm.unwrap_or(false) {
+            return Ok(api_error(
+                StatusCode::BAD_REQUEST,
+                "彻底删除表单组必须显式二次确认（confirm=true）",
+            ));
+        }
+        let tx = ctx.db.begin().await?;
+        let group_form_ids: Vec<String> = forms::Entity::find()
+            .select_only()
+            .column(forms::Column::Id)
+            .filter(forms::Column::GroupId.eq(&id))
+            .into_tuple::<String>()
+            .all(&tx)
+            .await?;
+        for fid in &group_form_ids {
+            webhooks::delete_for_form(&tx, fid).await?;
+            email_outbox::Entity::delete_many()
+                .filter(email_outbox::Column::FormId.eq(fid))
+                .exec(&tx)
+                .await?;
+            submissions::Entity::delete_many()
+                .filter(submissions::Column::FormId.eq(fid))
+                .exec(&tx)
+                .await?;
+        }
+        webhooks::delete_for_group(&tx, &id).await?;
+        forms::Entity::delete_many()
+            .filter(forms::Column::GroupId.eq(&id))
+            .exec(&tx)
+            .await?;
+        form_group_template_applies::Entity::delete_many()
+            .filter(form_group_template_applies::Column::GroupId.eq(&id))
+            .exec(&tx)
+            .await?;
+        form_group_template_versions::Entity::delete_many()
+            .filter(form_group_template_versions::Column::GroupId.eq(&id))
+            .exec(&tx)
+            .await?;
+        form_groups::Entity::delete_by_id(id.clone())
+            .exec(&tx)
+            .await?;
+        tx.commit().await?;
+
+        for fid in &group_form_ids {
+            cache::bump_form_results(&ctx, fid).await;
+        }
+        audit(
+            &ctx,
+            &admin.id,
+            "purge",
+            "form_group",
+            Some(&id),
+            Some(&format!(
+                "slug={}, forms_deleted={}",
+                group.slug,
+                group_form_ids.len()
+            )),
+        )
+        .await;
+        return Ok(api_ok(json!({ "ok": true, "purged": true })));
+    }
+
+    if group.deleted_at.is_some() {
+        return Ok(api_ok(json!({ "ok": true, "archived": true })));
+    }
+    let now = Utc::now();
+    let tx = ctx.db.begin().await?;
+    let mut active: form_groups::ActiveModel = group.clone().into();
+    active.deleted_at = Set(Some(now));
+    active.updated_at = Set(now);
+    active.update(&tx).await?;
+    forms::Entity::update_many()
+        .col_expr(forms::Column::ArchivedAt, Expr::value(Some(now)))
+        .col_expr(forms::Column::IsActive, Expr::value(false))
+        .col_expr(forms::Column::UpdatedAt, Expr::value(now))
+        .filter(forms::Column::GroupId.eq(&id))
+        .filter(forms::Column::ArchivedAt.is_null())
+        .exec(&tx)
+        .await?;
+    tx.commit().await?;
+
+    audit(
+        &ctx,
+        &admin.id,
+        "archive",
+        "form_group",
+        Some(&id),
+        Some(&format!("slug={}", group.slug)),
+    )
+    .await;
+    Ok(api_ok(json!({ "ok": true, "archived": true })))
 }
 
 async fn api_group_template_update(
@@ -1125,23 +1247,41 @@ async fn api_group_submissions_index(
         Err(resp) => return Ok(resp),
     };
 
-    let mut base =
-        submissions::Entity::find().filter(submissions::Column::GroupId.eq(group.id.clone()));
+    let group_settings = GroupTemplate::from_value(&group.template)
+        .map(|t| t.settings)
+        .unwrap_or_default();
+    let readable_statuses: Vec<String> = crate::services::statuses::views(&group_settings)
+        .into_iter()
+        .filter(|s| s.admin_read)
+        .map(|s| s.key)
+        .collect();
+
+    let mut base = submissions::Entity::find()
+        .filter(submissions::Column::GroupId.eq(group.id.clone()))
+        .filter(submissions::Column::DeletedAt.is_null());
     if let Some(status) = query
         .status
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        base = base.filter(submissions::Column::Status.eq(status));
-    }
-    if let Some(hook_status) = query
-        .hook_status
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        base = base.filter(submissions::Column::HookStatus.eq(hook_status));
+        if crate::services::statuses::can_admin_read(&group_settings, status) {
+            base = base.filter(submissions::Column::Status.eq(status));
+        } else {
+            return Ok(api_ok(json!({
+                "group": {
+                    "id": group.id,
+                    "slug": group.slug,
+                    "name": group.name,
+                },
+                "submissions": [],
+                "pagination": pagination_json(1, 1, 0),
+                "next_cursor": Value::Null,
+                "has_more": false,
+            })));
+        }
+    } else if !readable_statuses.is_empty() {
+        base = base.filter(submissions::Column::Status.is_in(readable_statuses));
     }
     let q_filter = query
         .q
@@ -1244,7 +1384,6 @@ async fn api_group_submissions_index(
                 "form_name": form.map(|form| form.name.clone()),
                 "status": row.status,
                 "status_label": crate::services::statuses::label(settings, &row.status),
-                "hook_status": row.hook_status,
                 "ip": row.ip,
                 "summary": summarize_payload(&row.payload),
                 "created_at": row.created_at,

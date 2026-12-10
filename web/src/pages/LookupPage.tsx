@@ -2,13 +2,7 @@ import { FormEvent, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import { ApiError, apiFetch } from '../lib/api';
-import {
-  formatTime,
-  hookStatusBadgeClass,
-  hookStatusLabel,
-  statusBadgeClass,
-  statusLabel,
-} from '../lib/format';
+import { formatTime, statusBadgeClass, statusLabel } from '../lib/format';
 import type { LookupMatch } from '../lib/types';
 
 export function LookupPage() {
@@ -86,7 +80,6 @@ export function LookupPage() {
                 <tr>
                   <th>提交 ID</th>
                   <th>状态</th>
-                  <th>Hook 审核</th>
                   <th>提交时间</th>
                   <th className="col-actions">操作</th>
                 </tr>
@@ -101,11 +94,12 @@ export function LookupPage() {
                       <span className={statusBadgeClass(item.status)}>
                         {statusLabel(item.status)}
                       </span>
-                    </td>
-                    <td>
-                      <span className={hookStatusBadgeClass(item.hook_status)}>
-                        {hookStatusLabel(item.hook_status)}
-                      </span>
+                      {item.deleted_at && (
+                        <>
+                          {' '}
+                          <span className="badge badge-danger">已软删除</span>
+                        </>
+                      )}
                     </td>
                     <td className="mono text-muted">{formatTime(item.created_at)}</td>
                     <td className="col-actions">

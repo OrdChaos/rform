@@ -9,7 +9,10 @@ pub const ARCHIVED: &str = "archived";
 pub struct StatusView {
     pub key: String,
     pub label: String,
-    pub public: bool,
+    pub public_read: bool,
+    pub author_read: bool,
+    pub admin_read: bool,
+    pub webhook_read: bool,
     pub builtin: bool,
 }
 
@@ -18,13 +21,19 @@ pub fn views(settings: &FormSettings) -> Vec<StatusView> {
         StatusView {
             key: UNREAD.to_string(),
             label: "未读".to_string(),
-            public: false,
+            public_read: false,
+            author_read: true,
+            admin_read: true,
+            webhook_read: true,
             builtin: true,
         },
         StatusView {
             key: ARCHIVED.to_string(),
             label: "已归档".to_string(),
-            public: false,
+            public_read: false,
+            author_read: false,
+            admin_read: true,
+            webhook_read: true,
             builtin: true,
         },
     ];
@@ -32,7 +41,10 @@ pub fn views(settings: &FormSettings) -> Vec<StatusView> {
         result.push(StatusView {
             key: status.key.clone(),
             label: status.label.clone(),
-            public: status.public,
+            public_read: status.public_read,
+            author_read: status.author_read,
+            admin_read: status.admin_read,
+            webhook_read: status.webhook_read,
             builtin: false,
         });
     }
@@ -43,8 +55,46 @@ pub fn allowed(settings: &FormSettings, key: &str) -> bool {
     key == UNREAD || key == ARCHIVED || settings.statuses.iter().any(|s| s.key == key)
 }
 
-pub fn is_public(settings: &FormSettings, key: &str) -> bool {
-    settings.statuses.iter().any(|s| s.key == key && s.public)
+pub fn can_public_read(settings: &FormSettings, key: &str) -> bool {
+    // Built-in statuses (`new`, `archived`) are never publicly readable.
+    if key == UNREAD || key == ARCHIVED {
+        return false;
+    }
+    settings
+        .statuses
+        .iter()
+        .any(|s| s.key == key && s.public_read)
+}
+
+pub fn can_author_read(settings: &FormSettings, key: &str) -> bool {
+    match key {
+        UNREAD => true,
+        ARCHIVED => false,
+        _ => settings
+            .statuses
+            .iter()
+            .any(|s| s.key == key && s.author_read),
+    }
+}
+
+pub fn can_admin_read(settings: &FormSettings, key: &str) -> bool {
+    match key {
+        UNREAD | ARCHIVED => true,
+        _ => settings
+            .statuses
+            .iter()
+            .any(|s| s.key == key && s.admin_read),
+    }
+}
+
+pub fn can_webhook_read(settings: &FormSettings, key: &str) -> bool {
+    match key {
+        UNREAD | ARCHIVED => true,
+        _ => settings
+            .statuses
+            .iter()
+            .any(|s| s.key == key && s.webhook_read),
+    }
 }
 
 pub fn label(settings: &FormSettings, key: &str) -> String {
@@ -74,7 +124,16 @@ pub fn validate_and_normalize(settings: &mut FormSettings) -> Result<(), String>
         }
         if matches!(
             key,
-            UNREAD | ARCHIVED | "delete" | "hook_approve" | "hook_reject" | "hook_retry"
+            UNREAD
+                | ARCHIVED
+                | "delete"
+                | "deleted"
+                | "soft_delete"
+                | "restore"
+                | "purge"
+                | "hook_approve"
+                | "hook_reject"
+                | "hook_retry"
         ) {
             return Err("该状态 key 为内置或保留名称，不能使用".to_string());
         }
@@ -94,16 +153,6 @@ pub fn validate_and_normalize(settings: &mut FormSettings) -> Result<(), String>
             return Err(format!("状态 key 重复: {key}"));
         }
     }
-    settings.hook_on_approve_status = settings.hook_on_approve_status.trim().to_string();
-    settings.hook_on_reject_status = settings.hook_on_reject_status.trim().to_string();
-    for key in [
-        settings.hook_on_approve_status.as_str(),
-        settings.hook_on_reject_status.as_str(),
-    ] {
-        if !key.is_empty() && !allowed(settings, key) {
-            return Err(format!("Hook 状态映射引用了不存在的状态: {key}"));
-        }
-    }
     Ok(())
 }
 
@@ -112,12 +161,18 @@ pub fn default_definitions() -> Vec<StatusDefinition> {
         StatusDefinition {
             key: "read".to_string(),
             label: "已读".to_string(),
-            public: false,
+            public_read: false,
+            author_read: true,
+            admin_read: true,
+            webhook_read: true,
         },
         StatusDefinition {
             key: "handled".to_string(),
             label: "已处理".to_string(),
-            public: false,
+            public_read: false,
+            author_read: true,
+            admin_read: true,
+            webhook_read: true,
         },
     ]
 }
@@ -128,50 +183,87 @@ mod tests {
     use crate::services::settings::StatusDefinition;
 
     #[test]
-    fn builtins_are_forced_and_custom_are_listed() {
+    fn builtins_are_immutable_and_custom_permissions_apply() {
         let settings = FormSettings {
-            statuses: vec![StatusDefinition {
-                key: "published".to_string(),
-                label: "已公开".to_string(),
-                public: true,
-            }],
+            statuses: vec![
+                StatusDefinition {
+                    key: "approved".to_string(),
+                    label: "已通过".to_string(),
+                    public_read: true,
+                    author_read: true,
+                    admin_read: true,
+                    webhook_read: true,
+                },
+                StatusDefinition {
+                    key: "spam".to_string(),
+                    label: "垃圾信息".to_string(),
+                    public_read: false,
+                    author_read: false,
+                    admin_read: true,
+                    webhook_read: false,
+                },
+            ],
             ..FormSettings::default()
         };
-        let views = views(&settings);
-        assert_eq!(views[0].key, UNREAD);
-        assert_eq!(views[1].key, ARCHIVED);
-        assert!(views.iter().any(|s| s.key == "published" && s.public));
-        assert!(!views[0].public);
-        assert!(!views[1].public);
+        let list = views(&settings);
+        assert_eq!(list[0].key, UNREAD);
+        assert!(list[0].builtin);
+        assert!(!list[0].public_read);
+        assert!(list[0].author_read);
+        assert!(list[0].admin_read);
+        assert!(list[0].webhook_read);
+
+        assert_eq!(list[1].key, ARCHIVED);
+        assert!(list[1].builtin);
+        assert!(!list[1].public_read);
+        assert!(!list[1].author_read);
+        assert!(list[1].admin_read);
+        assert!(list[1].webhook_read);
+
+        assert!(can_public_read(&settings, "approved"));
+        assert!(!can_public_read(&settings, "spam"));
+        assert!(!can_author_read(&settings, "spam"));
+        assert!(!can_webhook_read(&settings, "spam"));
+        assert!(can_admin_read(&settings, "spam"));
     }
 
     #[test]
-    fn custom_status_validation_normalizes_and_rejects_invalid_keys() {
+    fn rejects_redefining_builtins_and_deleted_status() {
+        for forbidden in [UNREAD, ARCHIVED, "deleted", "delete", "purge"] {
+            let mut settings = FormSettings {
+                statuses: vec![StatusDefinition {
+                    key: forbidden.to_string(),
+                    label: "invalid".to_string(),
+                    public_read: false,
+                    author_read: true,
+                    admin_read: true,
+                    webhook_read: true,
+                }],
+                ..FormSettings::default()
+            };
+            assert!(
+                validate_and_normalize(&mut settings).is_err(),
+                "expected forbidden status key to fail: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_status_validation_normalizes_keys_and_labels() {
         let mut settings = FormSettings {
             statuses: vec![StatusDefinition {
-                key: UNREAD.to_string(),
-                label: "duplicate".to_string(),
-                public: false,
+                key: " approved ".to_string(),
+                label: " 已通过 ".to_string(),
+                public_read: true,
+                author_read: true,
+                admin_read: true,
+                webhook_read: true,
             }],
             ..FormSettings::default()
         };
-        assert!(validate_and_normalize(&mut settings).is_err());
-        settings.statuses[0].key = "bad key".to_string();
-        assert!(validate_and_normalize(&mut settings).is_err());
-        settings.statuses[0].key = " published ".to_string();
-        settings.statuses[0].label = " 已公开 ".to_string();
         assert!(validate_and_normalize(&mut settings).is_ok());
-        assert_eq!(settings.statuses[0].key, "published");
-        assert_eq!(settings.statuses[0].label, "已公开");
-        assert!(allowed(&settings, "published"));
-    }
-
-    #[test]
-    fn hook_status_mapping_must_reference_a_defined_status() {
-        let mut settings = FormSettings {
-            hook_on_approve_status: "missing".to_string(),
-            ..FormSettings::default()
-        };
-        assert!(validate_and_normalize(&mut settings).is_err());
+        assert_eq!(settings.statuses[0].key, "approved");
+        assert_eq!(settings.statuses[0].label, "已通过");
+        assert!(allowed(&settings, "approved"));
     }
 }

@@ -3,6 +3,7 @@
 /rform_test.sqlite
 /.env
 /hooks.env
+/webhooks.env
 /web/node_modules
 /web/dist
 *.tsbuildinfo

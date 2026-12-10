@@ -9,7 +9,9 @@ const FormEditorPage = lazy(() => import('./pages/FormEditorPage').then((m) => (
 const FormGroupPage = lazy(() => import('./pages/FormGroupPage').then((m) => ({ default: m.FormGroupPage })));
 const FormGroupsPage = lazy(() => import('./pages/FormGroupsPage').then((m) => ({ default: m.FormGroupsPage })));
 const FormsPage = lazy(() => import('./pages/FormsPage').then((m) => ({ default: m.FormsPage })));
-const HooksPage = lazy(() => import('./pages/HooksPage').then((m) => ({ default: m.HooksPage })));
+const WebhooksPage = lazy(() =>
+  import('./pages/WebhooksPage').then((m) => ({ default: m.WebhooksPage })),
+);
 const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
 const LookupPage = lazy(() => import('./pages/LookupPage').then((m) => ({ default: m.LookupPage })));
 const OutboxPage = lazy(() => import('./pages/OutboxPage').then((m) => ({ default: m.OutboxPage })));
@@ -109,7 +111,7 @@ export function App() {
               <Route path="form-groups/:id" element={<FormGroupPage />} />
               <Route path="submissions" element={<LookupPage />} />
               <Route path="submissions/:id" element={<SubmissionDetailPage />} />
-              <Route path="hooks" element={<HooksPage />} />
+              <Route path="webhooks" element={<WebhooksPage />} />
               <Route path="outbox" element={<OutboxPage />} />
               <Route path="audit" element={<AuditPage />} />
               <Route path="account" element={<AccountPage />} />

@@ -1,6 +1,6 @@
 import type { GroupTemplate, StatusDefinition } from './types';
 
-/** Comment-template example used by the create dialog and the empty editor. */
+/** Example group template using the new 4-permission status model. */
 export const GROUP_TEMPLATE_EXAMPLE: GroupTemplate = {
   fields: [
     {
@@ -32,7 +32,7 @@ export const GROUP_TEMPLATE_EXAMPLE: GroupTemplate = {
     },
     {
       name: 'parent_id',
-      label: '父评论',
+      label: '父提交 ID',
       type: 'text',
       required: false,
       max_length: 64,
@@ -57,13 +57,32 @@ export const GROUP_TEMPLATE_EXAMPLE: GroupTemplate = {
   ],
   settings: {
     statuses: [
-      { key: 'approved', label: '已通过', public: true },
-      { key: 'pinned', label: '置顶', public: true },
-      { key: 'rejected', label: '未通过', public: false },
+      {
+        key: 'approved',
+        label: '已通过',
+        public_read: true,
+        author_read: true,
+        admin_read: true,
+        webhook_read: true,
+      },
+      {
+        key: 'pinned',
+        label: '置顶',
+        public_read: true,
+        author_read: true,
+        admin_read: true,
+        webhook_read: true,
+      },
+      {
+        key: 'rejected',
+        label: '未通过',
+        public_read: false,
+        author_read: true,
+        admin_read: true,
+        webhook_read: true,
+      },
     ],
     public_results: true,
-    hook_on_approve_status: 'approved',
-    hook_on_reject_status: 'rejected',
   },
 };
 
@@ -84,11 +103,6 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
-/**
- * Parse and locally validate a template before sending it to the server. The
- * server remains the source of truth for field/settings semantics; this just
- * catches JSON syntax errors, missing `sync` modes and malformed statuses.
- */
 export function parseGroupTemplate(text: string): GroupTemplate {
   let parsed: unknown;
   try {
@@ -153,8 +167,10 @@ export function parseGroupTemplate(text: string): GroupTemplate {
         if (status.label !== undefined && typeof status.label !== 'string') {
           fail(`状态 ${key} 的 label 必须是字符串`);
         }
-        if (status.public !== undefined && typeof status.public !== 'boolean') {
-          fail(`状态 ${key} 的 public 必须是布尔值`);
+        for (const perm of ['public_read', 'author_read', 'admin_read', 'webhook_read']) {
+          if (status[perm] !== undefined && typeof status[perm] !== 'boolean') {
+            fail(`状态 ${key} 的 ${perm} 必须是布尔值`);
+          }
         }
       });
     }
@@ -163,7 +179,6 @@ export function parseGroupTemplate(text: string): GroupTemplate {
   return record as GroupTemplate;
 }
 
-/** Defensive extraction of `template.settings.statuses` from dynamic JSON. */
 export function templateStatuses(template: unknown): StatusDefinition[] {
   const record = asRecord(template);
   if (!record) return [];
@@ -181,14 +196,16 @@ export function templateStatuses(template: unknown): StatusDefinition[] {
     statuses.push({
       key,
       label: typeof status.label === 'string' && status.label !== '' ? status.label : key,
-      public: status.public === true,
+      public_read: status.public_read === true || status.public === true,
+      author_read: status.author_read !== false,
+      admin_read: status.admin_read !== false,
+      webhook_read: status.webhook_read !== false,
       builtin: status.builtin === true || key === 'new' || key === 'archived',
     });
   }
   return statuses;
 }
 
-/** Built-in statuses plus group-template statuses, de-duplicated by key. */
 export function groupStatusOptions(template: unknown): StatusDefinition[] {
   const options: StatusDefinition[] = [];
   const seen = new Set<string>();
@@ -198,9 +215,25 @@ export function groupStatusOptions(template: unknown): StatusDefinition[] {
     options.push(status);
   };
 
-  push({ key: 'new', label: '未读', public: false, builtin: true });
+  push({
+    key: 'new',
+    label: '未读',
+    public_read: false,
+    author_read: true,
+    admin_read: true,
+    webhook_read: true,
+    builtin: true,
+  });
   for (const status of templateStatuses(template)) push(status);
-  push({ key: 'archived', label: '已归档', public: false, builtin: true });
+  push({
+    key: 'archived',
+    label: '已归档',
+    public_read: false,
+    author_read: false,
+    admin_read: true,
+    webhook_read: true,
+    builtin: true,
+  });
   return options;
 }
 
@@ -208,10 +241,9 @@ export function statusByKey(template: unknown, key: string): StatusDefinition | 
   return templateStatuses(template).find((status) => status.key === key);
 }
 
-/** First public, non-pinned template status, or `null` when none exists. */
 export function firstApproveStatus(template: unknown): string | null {
   const status = templateStatuses(template).find(
-    (item) => item.public && item.key !== 'pinned'
+    (item) => item.public_read && item.key !== 'pinned'
   );
   return status?.key ?? null;
 }

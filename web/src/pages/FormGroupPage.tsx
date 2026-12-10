@@ -1,16 +1,9 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { FolderTree, Pencil, Plus, RefreshCw, Save, Search, X } from 'lucide-react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Archive, FolderTree, Pencil, Plus, RefreshCw, Save, Search, Trash2, Webhook, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, invalidateCache } from '../lib/api';
-import {
-  formatTime,
-  HOOK_STATUS_OPTIONS,
-  hookStatusBadgeClass,
-  hookStatusLabel,
-  statusBadgeClass,
-  statusLabel,
-} from '../lib/format';
+import { formatTime, statusBadgeClass, statusLabel } from '../lib/format';
 import {
   GROUP_TEMPLATE_EXAMPLE,
   firstApproveStatus,
@@ -78,10 +71,6 @@ function groupStatusBadgeClass(status: string): string {
       return statusBadgeClass(status);
   }
 }
-
-const INBOX_HOOK_STATUS_OPTIONS = HOOK_STATUS_OPTIONS.filter(
-  (option) => option.value !== 'skipped' && option.value !== 'running'
-);
 
 function jobStatusLabel(status: TemplateApplyJob['status']): string {
   switch (status) {
@@ -217,7 +206,9 @@ export function FormGroupPage() {
 }
 
 function FormGroupDetail({ id }: { id: string | undefined }) {
+  const navigate = useNavigate();
   const { notify } = useAuth();
+  const [groupBusy, setGroupBusy] = useState(false);
 
   const [group, setGroup] = useState<FormGroup | null>(null);
   const [loading, setLoading] = useState(true);
@@ -290,7 +281,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const [inboxRefreshing, setInboxRefreshing] = useState(false);
   const [inboxError, setInboxError] = useState('');
   const [inboxStatus, setInboxStatus] = useState('');
-  const [inboxHookStatus, setInboxHookStatus] = useState('');
   const [inboxQuery, setInboxQuery] = useState('');
   const [inboxInput, setInboxInput] = useState('');
   const [inboxBusy, setInboxBusy] = useState('');
@@ -859,10 +849,9 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
   const inboxFilterString = useMemo(() => {
     const params = new URLSearchParams();
     if (inboxStatus) params.set('status', inboxStatus);
-    if (inboxHookStatus) params.set('hook_status', inboxHookStatus);
     if (inboxQuery) params.set('q', inboxQuery);
     return params.toString();
-  }, [inboxStatus, inboxHookStatus, inboxQuery]);
+  }, [inboxStatus, inboxQuery]);
 
   const loadInbox = useCallback(
     async (background = false, signal?: AbortSignal, cursor?: string) => {
@@ -977,6 +966,46 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
     setInboxQuery(inboxInput.trim());
   };
 
+  const handleArchiveGroup = async () => {
+    if (!id || !group || groupBusy) return;
+    if (!window.confirm(`确定归档表单组「${group.name}」？组内表单将停止接收新提交并保留数据。`)) {
+      return;
+    }
+    setGroupBusy(true);
+    try {
+      await apiFetch(`/api/admin/form-groups/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      notify('表单组已归档');
+      navigate('/admin/form-groups', { replace: true });
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : '归档表单组失败', 'danger');
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  const handlePurgeGroup = async () => {
+    if (!id || !group || groupBusy) return;
+    const entered = window.prompt(
+      `危险操作：彻底删除表单组「${group.name}」及其所有组内表单、提交记录、Webhook、事件与邮件队列，不可恢复。\n请输入表单组 slug「${group.slug}」以二次确认：`
+    );
+    if (entered !== group.slug) {
+      if (entered !== null) notify('输入不匹配，已取消删除', 'info');
+      return;
+    }
+    setGroupBusy(true);
+    try {
+      await apiFetch(`/api/admin/form-groups/${encodeURIComponent(id)}?purge=true&confirm=true`, {
+        method: 'DELETE',
+      });
+      notify('表单组已彻底删除');
+      navigate('/admin/form-groups', { replace: true });
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : '删除表单组失败', 'danger');
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
   /* ---------------- Render ---------------- */
 
   if (!id) {
@@ -1051,6 +1080,10 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
           </p>
         </div>
         <div className="page-actions">
+          <Link to={`/admin/webhooks?group_id=${encodeURIComponent(group.id)}`} className="btn">
+            <Webhook size={14} />
+            <span>组 Webhook</span>
+          </Link>
           <button
             type="button"
             className="btn"
@@ -1063,6 +1096,24 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
           <button type="button" className="btn" onClick={startEdit}>
             <Pencil size={14} />
             <span>编辑</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={groupBusy}
+            onClick={() => void handleArchiveGroup()}
+          >
+            <Archive size={14} />
+            <span>归档</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={groupBusy}
+            onClick={() => void handlePurgeGroup()}
+          >
+            <Trash2 size={14} />
+            <span>彻底删除</span>
           </button>
         </div>
       </div>
@@ -1681,7 +1732,7 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
           <div className="card-header">
             <div>
               <h2 className="card-title">组内收件箱</h2>
-              <p className="card-desc">跨组内所有表单查看提交，并直接修改审核状态</p>
+              <p className="card-desc">跨组内所有表单查看提交并直接更新业务状态</p>
             </div>
             <button
               type="button"
@@ -1713,23 +1764,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   ))}
                 </select>
 
-                <select
-                  className="select select-sm select-compact"
-                  aria-label="审核状态筛选"
-                  value={inboxHookStatus}
-                  onChange={(e) => {
-                    setInboxHookStatus(e.target.value);
-                  }}
-                >
-                  <option value="">全部审核状态</option>
-                  <option value="none">未配置 Hook</option>
-                  {INBOX_HOOK_STATUS_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-
                 <div className="input-action-row">
                   <input
                     className="input input-sm input-search"
@@ -1744,13 +1778,12 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                     <Search size={13} />
                     <span>筛选</span>
                   </button>
-                  {(inboxStatus || inboxHookStatus || inboxQuery || inboxInput.trim() !== '') && (
+                  {(inboxStatus || inboxQuery || inboxInput.trim() !== '') && (
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
                       onClick={() => {
                         setInboxStatus('');
-                        setInboxHookStatus('');
                         setInboxInput('');
                         setInboxQuery('');
                       }}
@@ -1776,13 +1809,12 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
             <div className="empty-state">
               <p className="empty-title">暂无匹配的提交记录</p>
               <p className="empty-desc">尝试切换筛选条件，或等待组内表单产生新提交。</p>
-              {(inboxStatus || inboxHookStatus || inboxQuery) && (
+              {(inboxStatus || inboxQuery) && (
                 <button
                   type="button"
                   className="btn btn-sm"
                   onClick={() => {
                     setInboxStatus('');
-                    setInboxHookStatus('');
                     setInboxInput('');
                     setInboxQuery('');
                   }}
@@ -1798,7 +1830,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                   <tr>
                     <th>表单</th>
                     <th>状态</th>
-                    <th>Hook 审核</th>
                     <th>摘要</th>
                     <th>来源 IP</th>
                     <th>提交时间</th>
@@ -1817,11 +1848,6 @@ function FormGroupDetail({ id }: { id: string | undefined }) {
                       <td>
                         <span className={groupStatusBadgeClass(row.status)}>
                           {row.status_label || statusLabel(row.status)}
-                        </span>
-                      </td>
-                      <td>
-                        <span className={hookStatusBadgeClass(row.hook_status)}>
-                          {hookStatusLabel(row.hook_status)}
                         </span>
                       </td>
                       <td>

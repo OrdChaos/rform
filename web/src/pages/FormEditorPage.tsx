@@ -1,11 +1,22 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AlertTriangle, ArrowDown, ArrowUp, Check, Copy, Inbox, Plus, Save, Trash2 } from 'lucide-react';
-import { HookBuilder } from '../components/HookBuilder';
+import {
+  AlertTriangle,
+  Archive,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Copy,
+  Inbox,
+  Plus,
+  Save,
+  Trash2,
+  Webhook,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, getCached, invalidateCache, setCached } from '../lib/api';
 import { copyToClipboard } from '../lib/format';
-import type { FieldItem, FormDetailResponse, FormSnippets, HookConfig, StatusDefinition } from '../lib/types';
+import type { FieldItem, FormDetailResponse, FormSnippets, StatusDefinition } from '../lib/types';
 
 type EditableField = FieldItem & {
   uid: string;
@@ -41,14 +52,30 @@ const DEFAULT_FIELDS: FieldItem[] = [
 ];
 
 const DEFAULT_STATUSES: StatusDefinition[] = [
-  { key: 'read', label: '已读', public: false },
-  { key: 'handled', label: '已处理', public: false },
+  { key: 'read', label: '已读', public_read: false, author_read: true, admin_read: true, webhook_read: true },
+  { key: 'handled', label: '已处理', public_read: false, author_read: true, admin_read: true, webhook_read: true },
 ];
 
-const BUILTIN_STATUSES = [
-  { key: 'new', label: '未读' },
-  { key: 'archived', label: '已归档' },
-] as const;
+const BUILTIN_STATUSES: StatusDefinition[] = [
+  {
+    key: 'new',
+    label: '未读',
+    public_read: false,
+    author_read: true,
+    admin_read: true,
+    webhook_read: true,
+    builtin: true,
+  },
+  {
+    key: 'archived',
+    label: '已归档',
+    public_read: false,
+    author_read: false,
+    admin_read: true,
+    webhook_read: true,
+    builtin: true,
+  },
+];
 
 function toEditableFields(fields: FieldItem[]): EditableField[] {
   return fields.map((field) => ({
@@ -63,7 +90,14 @@ function toEditableFields(fields: FieldItem[]): EditableField[] {
 function toEditableStatuses(statuses: StatusDefinition[]): EditableStatus[] {
   return statuses
     .filter((status) => !status.builtin && !['new', 'archived'].includes(status.key))
-    .map((status) => ({ ...status, uid: nextEditorUid('status') }));
+    .map((status) => ({
+      ...status,
+      public_read: Boolean(status.public_read),
+      author_read: status.author_read !== false,
+      admin_read: status.admin_read !== false,
+      webhook_read: status.webhook_read !== false,
+      uid: nextEditorUid('status'),
+    }));
 }
 
 /**
@@ -89,6 +123,7 @@ function FormEditor({ id }: { id: string | undefined }) {
   const [loadFailed, setLoadFailed] = useState(false);
   const [loadedId, setLoadedId] = useState<string | null>(cached?.form.id ?? null);
   const [saving, setSaving] = useState(false);
+  const [archiving, setArchiving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
 
@@ -96,26 +131,19 @@ function FormEditor({ id }: { id: string | undefined }) {
   const [slug, setSlug] = useState(cached?.form.slug ?? '');
   const [description, setDescription] = useState(cached?.form.description ?? '');
   const [isActive, setIsActive] = useState(cached?.form.is_active ?? true);
+  const [archivedAt, setArchivedAt] = useState<string | null>(cached?.form.archived_at ?? null);
   const [fields, setFields] = useState<EditableField[]>(() =>
     toEditableFields(isNew ? DEFAULT_FIELDS : cached?.form.fields ?? [])
   );
   const [challengeProvider, setChallengeProvider] = useState(
     cached?.form.settings.challenge_provider ?? ''
   );
-  const [notifyEmails, setNotifyEmails] = useState(cached?.form.settings.notify_emails ?? '');
   const [honeypot, setHoneypot] = useState(cached?.form.settings.honeypot ?? '_gotcha');
   const [redirectUrl, setRedirectUrl] = useState(cached?.form.settings.success_redirect_url ?? '');
-  const [hooks, setHooks] = useState<HookConfig[]>(cached?.form.settings.hooks ?? []);
   const [statuses, setStatuses] = useState<EditableStatus[]>(() =>
     toEditableStatuses(isNew ? DEFAULT_STATUSES : cached?.form.settings.statuses ?? [])
   );
   const [publicResults, setPublicResults] = useState(cached?.form.settings.public_results ?? false);
-  const [hookOnApprove, setHookOnApprove] = useState(
-    cached?.form.settings.hook_on_approve_status ?? ''
-  );
-  const [hookOnReject, setHookOnReject] = useState(
-    cached?.form.settings.hook_on_reject_status ?? ''
-  );
   const [snippets, setSnippets] = useState<FormSnippets | null>(cached?.snippets ?? null);
   const [snippetTab, setSnippetTab] = useState<'fetch' | 'html' | 'meta' | 'results'>('fetch');
   const [copiedKey, setCopiedKey] = useState('');
@@ -126,16 +154,13 @@ function FormEditor({ id }: { id: string | undefined }) {
     setSlug(res.form.slug);
     setDescription(res.form.description);
     setIsActive(res.form.is_active);
+    setArchivedAt(res.form.archived_at);
     setFields(toEditableFields(res.form.fields));
     setChallengeProvider(res.form.settings.challenge_provider);
-    setNotifyEmails(res.form.settings.notify_emails);
     setHoneypot(res.form.settings.honeypot);
     setRedirectUrl(res.form.settings.success_redirect_url);
-    setHooks(res.form.settings.hooks);
     setStatuses(toEditableStatuses(res.form.settings.statuses ?? DEFAULT_STATUSES));
     setPublicResults(res.form.settings.public_results);
-    setHookOnApprove(res.form.settings.hook_on_approve_status);
-    setHookOnReject(res.form.settings.hook_on_reject_status);
     setSnippets(res.snippets);
     setGroupId(res.form.group_id);
   }, []);
@@ -261,18 +286,17 @@ function FormEditor({ id }: { id: string | undefined }) {
       })),
       settings: {
         challenge_provider: challengeProvider,
-        notify_emails: notifyEmails,
         honeypot,
         success_redirect_url: redirectUrl,
-        hooks,
         statuses: statuses.map((status) => ({
           key: status.key,
           label: status.label,
-          public: status.public,
+          public_read: status.public_read,
+          author_read: status.author_read,
+          admin_read: status.admin_read,
+          webhook_read: status.webhook_read,
         })),
         public_results: publicResults,
-        hook_on_approve_status: hookOnApprove,
-        hook_on_reject_status: hookOnReject,
       },
     };
     try {
@@ -303,17 +327,50 @@ function FormEditor({ id }: { id: string | undefined }) {
     }
   };
 
+  const handleArchiveToggle = async () => {
+    if (!id || !ready || groupId) return;
+    const nextArchived = !archivedAt;
+    if (
+      nextArchived &&
+      !window.confirm(`确定归档表单「${name || slug}」？归档后将停止接收公开提交并保留历史记录。`)
+    ) {
+      return;
+    }
+    setArchiving(true);
+    try {
+      const res = await apiFetch<FormDetailResponse>(
+        `/api/admin/forms/${encodeURIComponent(id)}/archive`,
+        { method: 'POST', body: { archived: nextArchived } }
+      );
+      invalidateCache('forms:');
+      setCached(`form:${id}`, res);
+      applyResponse(res);
+      notify(nextArchived ? '表单已归档' : '表单已取消归档');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '操作失败');
+    } finally {
+      setArchiving(false);
+    }
+  };
+
   const handleDelete = async () => {
     if (!id || !ready || groupId) return;
-    if (!window.confirm(`确定彻底删除表单「${name || slug}」及其所有提交记录和队列任务？此操作不可恢复。`)) {
+    const expected = slug || name;
+    const entered = window.prompt(
+      `危险操作：彻底删除表单「${name || slug}」及其所有提交记录、Webhook、事件与邮件队列，不可恢复。\n\n请输入表单 slug「${expected}」以二次确认：`
+    );
+    if (entered !== expected) {
+      if (entered !== null) notify('输入不匹配，已取消删除', 'info');
       return;
     }
     setDeleting(true);
     try {
-      await apiFetch(`/api/admin/forms/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await apiFetch(`/api/admin/forms/${encodeURIComponent(id)}?confirm=true`, {
+        method: 'DELETE',
+      });
       invalidateCache('forms:');
       invalidateCache(`form:${id}`);
-      notify('表单已删除');
+      notify('表单已彻底删除');
       navigate('/admin/forms', { replace: true });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '删除失败');
@@ -336,8 +393,7 @@ function FormEditor({ id }: { id: string | undefined }) {
     }
   };
 
-  const validStatusOptions = statuses.filter((s) => s.key.trim().length > 0);
-  const hasPublicStatus = statuses.some((s) => s.public && s.key.trim().length > 0);
+  const hasPublicStatus = statuses.some((s) => s.public_read && s.key.trim().length > 0);
 
   if (loading) {
     return (
@@ -382,6 +438,10 @@ function FormEditor({ id }: { id: string | undefined }) {
         </div>
         {!isNew && id && (
           <div className="page-actions">
+            <Link to={`/admin/webhooks?form_id=${encodeURIComponent(id)}`} className="btn">
+              <Webhook size={14} />
+              <span>Webhook 流水线</span>
+            </Link>
             <Link to={`/admin/forms/${encodeURIComponent(id)}/submissions`} className="btn">
               <Inbox size={14} />
               <span>查看收件箱</span>
@@ -395,7 +455,7 @@ function FormEditor({ id }: { id: string | undefined }) {
         <div className="alert alert-warn">
           <AlertTriangle size={16} />
           <span>
-            该表单由表单组模板管理：字段、状态、Hook/Cap/通知等设置请在表单组的「模板」中修改；此处仅可查看。{' '}
+            该表单由表单组模板管理：字段、状态与验证设置请在表单组的「模板」中修改；此处仅可查看。{' '}
             <Link to={`/admin/form-groups/${encodeURIComponent(groupId)}`}>前往表单组</Link>
           </span>
         </div>
@@ -672,9 +732,9 @@ function FormEditor({ id }: { id: string | undefined }) {
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">提交状态与公开结果</h2>
+              <h2 className="card-title">提交状态与读取权限</h2>
               <p className="card-desc">
-                「未读」「已归档」为固定内置状态（不可公开）；其余状态按表单自定义，仅勾选「公开可见」的状态会出现在匿名公开结果中
+                「new（未读）」「archived（已归档）」为不可变内置状态；其余状态可自定义四类读取权限（匿名公开 / 提交者本人 / 管理员 / Webhook）
               </p>
             </div>
             <button
@@ -687,7 +747,10 @@ function FormEditor({ id }: { id: string | undefined }) {
                   {
                     key: `status_${prev.length + 1}`,
                     label: '',
-                    public: false,
+                    public_read: false,
+                    author_read: true,
+                    admin_read: true,
+                    webhook_read: true,
                     uid: nextEditorUid('status'),
                   },
                 ])
@@ -704,7 +767,10 @@ function FormEditor({ id }: { id: string | undefined }) {
                   <tr>
                     <th>状态 key</th>
                     <th>显示名称</th>
-                    <th className="col-admin">公开可见</th>
+                    <th className="col-admin">匿名公开</th>
+                    <th className="col-admin">提交者可见</th>
+                    <th className="col-admin">管理员可见</th>
+                    <th className="col-admin">Webhook 可读</th>
                     <th className="col-row-ops">操作</th>
                   </tr>
                 </thead>
@@ -713,10 +779,19 @@ function FormEditor({ id }: { id: string | undefined }) {
                     <tr key={b.key}>
                       <td className="mono text-muted">{b.key}</td>
                       <td className="text-muted">
-                        {b.label} <span className="badge">内置</span>
+                        {b.label} <span className="badge">内置不可变</span>
                       </td>
                       <td className="col-admin">
-                        <span className="text-muted">—</span>
+                        <span className="text-muted">{b.public_read ? '✓' : '—'}</span>
+                      </td>
+                      <td className="col-admin">
+                        <span className="text-muted">{b.author_read ? '✓' : '—'}</span>
+                      </td>
+                      <td className="col-admin">
+                        <span className="text-muted">{b.admin_read ? '✓' : '—'}</span>
+                      </td>
+                      <td className="col-admin">
+                        <span className="text-muted">{b.webhook_read ? '✓' : '—'}</span>
                       </td>
                       <td className="col-row-ops">
                         <span className="text-muted">—</span>
@@ -730,7 +805,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                           className="input input-sm mono"
                           aria-label={`第 ${index + 1} 行状态 key`}
                           value={status.key}
-                          placeholder="published"
+                          placeholder="approved"
                           onChange={(e) =>
                             setStatuses((prev) =>
                               prev.map((s, i) => (i === index ? { ...s, key: e.target.value } : s))
@@ -743,7 +818,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                           className="input input-sm"
                           aria-label={`状态 ${status.key || `#${index + 1}`} 显示名称`}
                           value={status.label}
-                          placeholder="已公开"
+                          placeholder="已通过"
                           onChange={(e) =>
                             setStatuses((prev) =>
                               prev.map((s, i) => (i === index ? { ...s, label: e.target.value } : s))
@@ -754,12 +829,54 @@ function FormEditor({ id }: { id: string | undefined }) {
                       <td className="col-admin">
                         <input
                           type="checkbox"
-                          checked={status.public}
-                          aria-label={`状态 ${status.key || '(未命名)'} 公开可见`}
+                          checked={status.public_read}
+                          aria-label={`状态 ${status.key || '(未命名)'} 匿名公开可见`}
                           onChange={(e) =>
                             setStatuses((prev) =>
                               prev.map((s, i) =>
-                                i === index ? { ...s, public: e.target.checked } : s
+                                i === index ? { ...s, public_read: e.target.checked } : s
+                              )
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="col-admin">
+                        <input
+                          type="checkbox"
+                          checked={status.author_read}
+                          aria-label={`状态 ${status.key || '(未命名)'} 提交者本人可见`}
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) =>
+                                i === index ? { ...s, author_read: e.target.checked } : s
+                              )
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="col-admin">
+                        <input
+                          type="checkbox"
+                          checked={status.admin_read}
+                          aria-label={`状态 ${status.key || '(未命名)'} 管理员可见`}
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) =>
+                                i === index ? { ...s, admin_read: e.target.checked } : s
+                              )
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="col-admin">
+                        <input
+                          type="checkbox"
+                          checked={status.webhook_read}
+                          aria-label={`状态 ${status.key || '(未命名)'} Webhook 可读`}
+                          onChange={(e) =>
+                            setStatuses((prev) =>
+                              prev.map((s, i) =>
+                                i === index ? { ...s, webhook_read: e.target.checked } : s
                               )
                             )
                           }
@@ -794,7 +911,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                   </span>
                 </label>
                 <span className="field-hint">
-                  匿名访问仅返回标记为「公开可见」的状态及公开字段；携带管理员 API Token 可读取全部状态或管理员字段。
+                  匿名访问仅返回勾选「匿名公开」的状态及公开字段；提交者 mine 接口返回勾选「提交者可见」的状态。
                 </span>
               </div>
 
@@ -803,7 +920,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                   <div className="alert alert-warn">
                     <AlertTriangle size={16} />
                     <span>
-                      已开启公开结果 API，但当前没有任何状态勾选「公开可见」——匿名调用将始终返回空列表。请至少勾选一个自定义状态为公开可见。
+                      已开启公开结果 API，但当前没有任何状态勾选「匿名公开」——匿名调用将始终返回空列表。
                     </span>
                   </div>
                 </div>
@@ -815,46 +932,11 @@ function FormEditor({ id }: { id: string | undefined }) {
                     <div className="alert alert-warn">
                       <AlertTriangle size={16} />
                       <span>
-                        已开启公开结果 API，但当前没有任何字段勾选「在公开结果中显示」——匿名结果中的 <code>fields</code> 将为空对象。请在上方「字段 Schema」中显式勾选允许公开的字段。
+                        已开启公开结果 API，但当前没有任何字段勾选「在公开结果中显示」——匿名结果中的 <code>fields</code> 将为空对象。
                       </span>
                     </div>
                   </div>
                 )}
-
-              <div className="field">
-                <label htmlFor="hook-approve-status">Hook 审核通过后自动设为状态</label>
-                <select
-                  id="hook-approve-status"
-                  className="select"
-                  value={hookOnApprove}
-                  onChange={(e) => setHookOnApprove(e.target.value)}
-                >
-                  <option value="">不修改</option>
-                  <option value="archived">已归档</option>
-                  {validStatusOptions.map((s) => (
-                    <option key={s.key} value={s.key}>
-                      {s.label || s.key}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="hook-reject-status">Hook 审核拒绝后自动设为状态</label>
-                <select
-                  id="hook-reject-status"
-                  className="select"
-                  value={hookOnReject}
-                  onChange={(e) => setHookOnReject(e.target.value)}
-                >
-                  <option value="">不修改</option>
-                  <option value="archived">已归档</option>
-                  {validStatusOptions.map((s) => (
-                    <option key={s.key} value={s.key}>
-                      {s.label || s.key}
-                    </option>
-                  ))}
-                </select>
-              </div>
             </div>
           </div>
         </section>
@@ -862,8 +944,8 @@ function FormEditor({ id }: { id: string | undefined }) {
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">通知、防护与跳转</h2>
-              <p className="card-desc">人机验证、蜜罐字段、邮件通知与提交后跳转</p>
+              <h2 className="card-title">防护与跳转</h2>
+              <p className="card-desc">人机验证、蜜罐字段与提交后跳转（邮件通知与外部调用统一在 Webhook 流水线中配置）</p>
             </div>
           </div>
           <div className="card-body">
@@ -895,17 +977,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                   onChange={(e) => setHoneypot(e.target.value)}
                 />
               </div>
-              <div className="field">
-                <label htmlFor="notify-emails">邮件通知收件人（逗号分隔）</label>
-                <input
-                  id="notify-emails"
-                  className="input"
-                  value={notifyEmails}
-                  placeholder="ops@example.com, team@example.com"
-                  onChange={(e) => setNotifyEmails(e.target.value)}
-                />
-              </div>
-              <div className="field">
+              <div className="field field-full">
                 <label htmlFor="redirect-url">传统表单提交成功跳转地址（可选）</label>
                 <input
                   id="redirect-url"
@@ -916,23 +988,6 @@ function FormEditor({ id }: { id: string | undefined }) {
                 />
               </div>
             </div>
-          </div>
-        </section>
-
-        <section className="card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">异步 Hooks（审核与 Webhook）</h2>
-              <p className="card-desc">提交落库后由后台队列异步执行，不阻塞前端提交响应</p>
-            </div>
-          </div>
-          <div className="card-body">
-            <HookBuilder
-              hooks={hooks}
-              onChange={setHooks}
-              challengeProvider={challengeProvider}
-              allowedHosts={session?.server.hook_allowed_hosts ?? []}
-            />
           </div>
         </section>
         </fieldset>
@@ -1058,19 +1113,32 @@ function FormEditor({ id }: { id: string | undefined }) {
         <section className="card card-danger">
           <div className="card-header">
             <div>
-              <h2 className="card-title">危险操作</h2>
-              <p className="card-desc">删除表单会一并清空关联的提交记录、邮件队列与 Hook 任务</p>
+              <h2 className="card-title">归档与危险操作</h2>
+              <p className="card-desc">
+                建议优先归档以保留历史与审计；彻底删除会级联清空提交、Webhook、事件与邮件队列且需二次确认
+              </p>
             </div>
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={deleting || Boolean(groupId)}
-              title={groupId ? '组内表单请使用归档，不直接删除' : undefined}
-              onClick={() => void handleDelete()}
-            >
-              <Trash2 size={14} />
-              <span>{deleting ? '删除中...' : '删除此表单'}</span>
-            </button>
+            <div className="page-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={archiving || Boolean(groupId)}
+                onClick={() => void handleArchiveToggle()}
+              >
+                <Archive size={14} />
+                <span>{archiving ? '处理中...' : archivedAt ? '取消归档' : '归档表单'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={deleting || Boolean(groupId)}
+                title={groupId ? '组内表单请使用归档，不直接删除' : undefined}
+                onClick={() => void handleDelete()}
+              >
+                <Trash2 size={14} />
+                <span>{deleting ? '删除中...' : '彻底删除表单'}</span>
+              </button>
+            </div>
           </div>
         </section>
       )}

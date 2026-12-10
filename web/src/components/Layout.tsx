@@ -90,13 +90,13 @@ export function Layout() {
           </div>
 
           <div className="nav-group">
-            <div className="nav-group-label">异步队列与日志</div>
+            <div className="nav-group-label">自动化与日志</div>
             <NavLink
-              to="/admin/hooks"
+              to="/admin/webhooks"
               className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}
             >
               <Webhook size={16} />
-              <span>Hook 任务</span>
+              <span>Webhook 流水线</span>
             </NavLink>
             <NavLink
               to="/admin/outbox"

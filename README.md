@@ -23,8 +23,8 @@ Static site / Astro / App
 nginx (required ingress) ──▶ rform (Rust + static SPA) ──▶ PostgreSQL
                                 │
                                 ├── Cap challenge verification (HTTPS)
-                                ├── Async Hooks (HTTP JSON / OpenAI-compatible LLM)
-                                └── Retrying SMTP email outbox
+                                ├── Transactional Event Outbox & Webhook Pipelines
+                                └── Retrying SMTP email outbox (generic template)
 ```
 
 ### Production topology
@@ -41,12 +41,13 @@ Client ─▶ [CDN / ESA (optional)] ─▶ nginx (required) ─▶ rform contai
 - **Form Groups & Templates**: A form group owns exactly one template and any number of template-derived forms. Template fields are explicitly `follow` (updates apply to existing forms) or `seedonce` (copied at creation, then frozen); group settings always follow. Forms are created from the template by an idempotent API using a caller-chosen group-unique `form_key`, and a group-wide inbox moderates submissions across all of its forms.
 - **Submitter Tracking**: Forms accept an optional `X-Submitter-Token` header (client-generated bearer, stored only as SHA-256) and expose `GET /api/forms/{slug}/submissions/mine` so anonymous submitters can see their own pending/approved submissions.
 - **Derived Fields**: Template fields can be computed server-side from another field (e.g. Gravatar `avatar_hash` = MD5 of the lowercased email), with fixed `digest` (`md5`/`sha256`) and `encoding` (`hex`/`base32`/`base64`) enums instead of client-supplied values.
-- **Per-form custom statuses**: Built-in `new` (unread) and `archived` statuses plus up to 20 custom statuses per form with explicit `public` opt-in.
-- **Opt-in Public Results API & Scoped Tokens**: `GET /api/forms/{slug}/results` stays disabled unless explicitly enabled per form. Anonymous callers see only `public` statuses and `public` fields; read-only Personal Access Tokens (`rform_pat_*`) with `results:read` / `results:admin_fields` unlock restricted statuses and admin fields.
-- **Async Submission Hooks**: Non-blocking background queue for HTTPS JSON webhooks (`http_json`) and OpenAI-compatible LLM moderation (`openai_compatible`, with prompt-injection guards, SSRF + DNS-pinning protection, `RFORM_HOOK_*` secret isolation, and opt-in `auto_approve`). See [HOOKS.md](HOOKS.md).
+- **Per-form custom statuses & 4-axis read permissions**: Immutable built-in `new` and `archived` statuses plus up to 20 custom business statuses per form, each with independent `public_read`, `author_read`, `admin_read`, and `webhook_read` permissions.
+- **Two-stage archive, soft-delete & purge lifecycle**: Archive is a normal business status (`archived`), while deletion is tracked separately via `deleted_at` (soft-delete trash with restore, followed by explicit confirmed purge or grace-period auto-purge via `DELETED_SUBMISSION_GRACE_DAYS`).
+- **Opt-in Public Results API & Scoped Tokens**: `GET /api/forms/{slug}/results` stays disabled unless explicitly enabled per form. Anonymous callers see only `public_read` statuses and `public` fields; read-only Personal Access Tokens (`rform_pat_*`) with `results:read` / `results:admin_fields` unlock `admin_read` statuses and admin fields.
+- **Event Outbox & Internal Webhook Automation Pipelines**: Transactional `submission_events` (`submission.created`, `submission.status_changed`, `submission.archived`, `submission.deleted`) feed internal ordered Webhook pipelines (`read_submission`, `read_parent_submission`, `query_submissions`, `condition`, `render_template`, `send_email`, `set_status`, `archive`, `delete`, `http_request`) with granular per-endpoint permissions, SSRF + DNS-pinning protection, HMAC-SHA256 signing & secret rotation, `RFORM_WEBHOOK_*` secret isolation, loop/chain-depth prevention, and manual circuit breaking. See [WEBHOOKS.md](WEBHOOKS.md).
 - **Challenge & anti-spam**: Per-form honeypot fields and pluggable server-side challenge verification (Cap, HTTPS-enforced, fail-closed).
-- **Static SPA Admin Panel**: Fast React + Vite + TypeScript SPA served without cookies on `/admin` and immutable `/assets/*` (CDN-cacheable), backed by `/api/admin/*` with `HttpOnly; SameSite=Lax; Path=/api/admin` session cookies, constant-time CSRF headers, streaming CSV/JSON exports, DB-side search, bulk actions, audit logs, and Hook/Email retry queues. See [web/README.md](web/README.md).
-- **Retrying Email Outbox & Retention Workers**: Non-blocking SMTP notifications via `email_outbox` plus built-in periodic cleanup for expired sessions, audit logs, outbox rows, hook jobs, and optional submission retention.
+- **Static SPA Admin Panel**: Fast React + Vite + TypeScript SPA served without cookies on `/admin` and immutable `/assets/*` (CDN-cacheable), backed by `/api/admin/*` with `HttpOnly; SameSite=Lax; Path=/api/admin` session cookies, constant-time CSRF headers, streaming CSV/JSON exports, DB-side search, trash/restore/purge bulk actions, audit logs, and Webhook/Email retry queues. See [web/README.md](web/README.md).
+- **Retrying Email Outbox & Retention Workers**: Single generic-template SMTP delivery (`email_outbox`, fixed `SMTP_FROM`) driven by Webhook `send_email` actions, plus built-in periodic cleanup for expired sessions, audit logs, outbox rows, webhook deliveries/events, soft-deleted submissions past grace period, and optional submission retention.
 
 ## Quick Start (Local Development)
 
@@ -90,8 +91,8 @@ install -m 0600 .env.production.example .env
 # Fill in RFORM_IMAGE, DATABASE_URL, POSTGRES_PASSWORD, APP_URL,
 # CORS_ALLOW_ORIGINS, TRUST_PROXY, COOKIE_SECURE, and bootstrap admin credentials
 
-# Optional: put RFORM_HOOK_* secrets in a separate mode-0600 file
-touch hooks.env && chmod 600 hooks.env
+# Optional: put RFORM_WEBHOOK_* secrets in a separate mode-0600 file
+touch webhooks.env && chmod 600 webhooks.env
 
 docker compose up -d
 ```
@@ -107,7 +108,7 @@ DATABASE_URL_FILE        Full postgres:// connection URL
 ADMIN_PASSWORD_FILE      Initial admin bootstrap password
 CAP_SECRET_FILE          Cap siteverify secret
 SMTP_PASSWORD_FILE       SMTP password
-RFORM_HOOK_<NAME>_FILE   Any hook secret (e.g. RFORM_HOOK_LLM_API_KEY_FILE)
+RFORM_WEBHOOK_<NAME>_FILE Any webhook secret (e.g. RFORM_WEBHOOK_API_KEY_FILE; legacy RFORM_HOOK_*_FILE also works)
 POSTGRES_PASSWORD_FILE   PostgreSQL container init password
 ```
 
@@ -186,7 +187,7 @@ curl -s "https://forms.example.com/api/forms/feedback/results?limit=20"
 curl -s "https://forms.example.com/api/forms/feedback/results?limit=20&cursor=<next_cursor>"
 ```
 
-Cursor mode returns `pagination: null`, `next_cursor`, and `has_more`. The same `page`/`cursor` pair is supported by public `results` and `mine`, admin `forms`, `submissions`, `hooks`, `outbox`, `audit`, `form-groups`, group `forms`/`submissions`, and `template/jobs`.
+Cursor mode returns `pagination: null`, `next_cursor`, and `has_more`. The same `page`/`cursor` pair is supported by public `results` and `mine`, admin `forms`, `submissions`, `webhooks`, `webhook-deliveries`, `events`, `outbox`, `audit`, `form-groups`, group `forms`/`submissions`, and `template/jobs`.
 
 ## Form Groups & Templates
 
@@ -224,7 +225,8 @@ PUT  /api/admin/form-groups/{id}/template      { template, dry_run? }
 GET  /api/admin/form-groups/{id}/forms         ?page=&cursor=&q=&include_archived=
 POST /api/admin/form-groups/{id}/forms         { id, name?, slug? }   // id = form_key
 POST /api/admin/form-groups/{id}/forms/batch   { forms: [{ id, name? }] } // max 100
-GET  /api/admin/form-groups/{id}/submissions   ?status=&hook_status=&q=&page=&cursor=
+GET  /api/admin/form-groups/{id}/submissions   ?status=&deleted_only=&q=&page=&cursor=
+DELETE /api/admin/form-groups/{id}             (archives forms; ?purge=true&confirm=true hard deletes)
 ```
 
 - `PUT .../template` with `dry_run: true` returns the diff/count without writing. Without it, the template version is bumped and `follow` fields/settings are applied to every form in the group. Groups with up to 100 forms are applied synchronously (`mode: "sync"`); larger groups enqueue a background job (`mode: "async"`, HTTP 202) and return `job` with `forms_total/forms_done`; poll `GET /api/admin/form-groups/{id}/template/jobs/{job_id}`. Failed jobs retry up to 3 times with exponential backoff; admins can also retry a failed job from the UI (`POST .../template/jobs/{job_id}/retry`). Completed/failed records are purged after 30 days.
@@ -272,8 +274,10 @@ Pinning is a normal custom status (`pinned`, `public: true`) rather than a paylo
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `OUTBOX_RETENTION_DAYS` | `30` | Keep sent email outbox rows (`0` disables cleanup) |
-| `HOOK_JOB_RETENTION_DAYS` | `30` | Keep completed hook jobs (`0` disables cleanup) |
+| `OUTBOX_RETENTION_DAYS` | `30` | Keep sent/failed email outbox rows (`0` disables cleanup) |
+| `WEBHOOK_DELIVERY_RETENTION_DAYS` | `30` | Keep completed/failed webhook deliveries & events (`0` disables cleanup) |
+| `WEBHOOK_MAX_CHAIN_DEPTH` | `5` | Max chained event depth for Webhook loop prevention |
+| `DELETED_SUBMISSION_GRACE_DAYS` | `30` | Days before soft-deleted submissions are auto-purged (`0` disables) |
 | `AUDIT_RETENTION_DAYS` | `180` | Keep audit logs (`0` disables cleanup) |
 | `SUBMISSION_RETENTION_DAYS` | `0` | Keep submissions (`0` keeps forever) |
 | `FORM_COUNTER_RECONCILE_HOURS` | `24` | Recompute per-form submission/pending counters (`0` disables); manual repair via `POST /api/admin/forms/{id}/reconcile-counters`. |
@@ -282,8 +286,8 @@ Pinning is a normal custom status (`pinned`, `public: true`) rather than a paylo
 ### Optional Integrations
 
 - **Cap Challenge**: `CAP_ENABLED=true`, `CAP_VERIFY_URL=https://.../<sitekey>/siteverify`, `CAP_SECRET` (or `CAP_SECRET_FILE`), optional `CAP_SITEKEY`.
-- **SMTP Email**: `EMAIL_ENABLED=true`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` (or `SMTP_PASSWORD_FILE`), `SMTP_FROM`, `NOTIFY_EMAIL`.
-- **Async Hooks**: `HOOK_ALLOWED_HOSTS` (recommended allow-list) and `RFORM_HOOK_*` secrets in `./hooks.env` — see [HOOKS.md](HOOKS.md).
+- **SMTP Email**: `EMAIL_ENABLED=true`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` (or `SMTP_PASSWORD_FILE`), `SMTP_FROM` (used by Webhook `send_email` actions).
+- **Webhook Pipelines**: `WEBHOOK_ALLOWED_HOSTS` (recommended allow-list) and `RFORM_WEBHOOK_*` secrets in `./webhooks.env` (or `./hooks.env`) — see [WEBHOOKS.md](WEBHOOKS.md).
 - **Redis / Valkey Cache**: `CACHE_ENABLED=true` (set `false` or empty `REDIS_URL` to disable), `REDIS_URL` (or `REDIS_URL_FILE`), `REDIS_POOL_SIZE` (default `16`).
 
 ## Cache
@@ -312,7 +316,7 @@ Use a dedicated Redis database. Loco's Redis cache has no key prefix and `clear(
 - **Strict Headers & CSP**: No `unsafe-inline` in `script-src` or `style-src`; `Permissions-Policy` and CSP pass through from rform, while HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options` and `Referrer-Policy` are emitted by the provided Nginx server block (`rform-security-headers.conf`). The app itself sends `X-Frame-Options: sameorigin` plus CSP `frame-ancestors 'none'` when accessed directly; Nginx upgrades that to `DENY`.
 - **Session & CSRF**: `HttpOnly; SameSite=Lax; Path=/api/admin` cookies, constant-time `X-CSRF-Token` validation, `Origin` / `Sec-Fetch-Site` verification pinned to `APP_URL` in production, and full session + CSRF rotation on password change.
 - **Brute-force & DoS Resilience**: Timing-safe Argon2 verification behind a bounded semaphore + capped Tokio blocking pool, sharded bounded sliding-window rate limits (per-IP, per-form, per-account, global login, failed token auth, per-admin export/bulk), and route-level body limits (`16 KiB` public / `64 KiB` admin).
-- **SSRF & Secret Isolation**: Hook URLs require HTTPS on port 443 by default and reject private/loopback/CGNAT/mapped-IPv6/local hosts, pin DNS-resolved IPs per request, cap streamed response bodies, and restrict hook secrets strictly to `RFORM_HOOK_*`. Exceptions must be opted into explicitly: `HOOK_ALLOW_INSECURE=true` (plain HTTP / non-443 for local testing) or `HOOK_ALLOWED_HOSTS` (explicit host allow-list; may include `host:port`).
+- **SSRF & Secret Isolation**: Outbound Webhook URLs require HTTPS on port 443 by default and reject private/loopback/CGNAT/mapped-IPv6/local hosts, pin DNS-resolved IPs per request, disable redirects, cap streamed response bodies, sign outbound requests with HMAC-SHA256, and restrict secrets strictly to `RFORM_WEBHOOK_*` (or legacy `RFORM_HOOK_*`). Exceptions must be opted into explicitly: `WEBHOOK_ALLOW_INSECURE=true` (plain HTTP / non-443 for local testing) or `WEBHOOK_ALLOWED_HOSTS` (explicit host allow-list; may include `host:port`).
 - **Output Safety**: Shared HTML escaping for emails and snippets, CSV formula-injection neutralization (`=`, `+`, `-`, `@`), and query-less Nginx admin access logging.
 
 ## Testing & Verification
@@ -349,7 +353,7 @@ Pin production deployments to an immutable version tag or `@sha256:` digest rath
 
 - **Server upgrades**: Follow [UPGRADING.md](UPGRADING.md) before updating production containers or Nginx snippets.
 - **Known limits**:
-  - Background workers (`hook_jobs`, `email_outbox`, `form_group_apply`) use database leases and fencing tokens safe for multi-replica deployments, while in-process rate limiting is per-instance (use Nginx/edge rate limiting when running multiple replicas).
+  - Background workers (`webhook_deliveries`, `email_outbox`, `form_group_apply`) use database leases/unique idempotency keys safe for multi-replica deployments, while in-process rate limiting is per-instance (use Nginx/edge rate limiting when running multiple replicas).
   - Redis cache uses plain `redis://` (no TLS feature enabled) and is intended for private internal networks.
   - Admin 2FA/WebAuthn is not yet implemented.
   - `chrono` and `unsafe-libyaml` are currently unmaintained transitive dependencies ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543), [RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)); no fixed upstream release exists yet. CI runs `cargo audit` on every push — re-check with `cargo audit` before releases.

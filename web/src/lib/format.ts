@@ -13,14 +13,13 @@ export const SUBMISSION_STATUS_OPTIONS = [
   { value: 'archived', label: '已归档' },
 ] as const;
 
-export const HOOK_STATUS_OPTIONS = [
-  { value: 'needs_review', label: '待人工' },
-  { value: 'error', label: '审核异常' },
-  { value: 'pending', label: '审核中' },
+export const DELIVERY_STATUS_OPTIONS = [
+  { value: 'pending', label: '待投递' },
   { value: 'running', label: '执行中' },
-  { value: 'approved', label: '已通过' },
-  { value: 'rejected', label: '已拒绝' },
-  { value: 'skipped', label: '人工跳过' },
+  { value: 'succeeded', label: '已成功' },
+  { value: 'failed', label: '失败' },
+  { value: 'skipped', label: '已跳过' },
+  { value: 'circuit_open', label: '已熔断' },
 ] as const;
 
 export function statusLabel(status: string): string {
@@ -43,45 +42,46 @@ export function statusBadgeClass(status: string): string {
     case 'new':
       return 'badge badge-accent';
     case 'handled':
+    case 'approved':
       return 'badge badge-success';
+    case 'rejected':
+    case 'spam':
+      return 'badge badge-danger';
+    case 'archived':
+      return 'badge badge-warn';
     default:
       return 'badge';
   }
 }
 
-export function hookStatusLabel(status: string): string {
+export function deliveryStatusLabel(status: string): string {
   switch (status) {
-    case 'none':
-      return '未配置';
     case 'pending':
-      return '审核中';
+      return '待投递';
     case 'running':
       return '执行中';
-    case 'approved':
-      return '已通过';
-    case 'rejected':
-      return '已拒绝';
-    case 'needs_review':
-      return '待人工';
-    case 'error':
-      return '审核异常';
+    case 'succeeded':
+      return '已成功';
+    case 'failed':
+      return '失败';
     case 'skipped':
-      return '人工跳过';
+      return '已跳过';
+    case 'circuit_open':
+      return '已熔断';
     default:
       return status || '未知';
   }
 }
 
-export function hookStatusBadgeClass(status: string): string {
+export function deliveryStatusBadgeClass(status: string): string {
   switch (status) {
-    case 'approved':
+    case 'succeeded':
       return 'badge badge-success';
     case 'running':
       return 'badge badge-accent';
-    case 'rejected':
-    case 'error':
+    case 'failed':
+    case 'circuit_open':
       return 'badge badge-danger';
-    case 'needs_review':
     case 'pending':
       return 'badge badge-warn';
     default:
@@ -120,13 +120,12 @@ export function outboxBadgeClass(status: string): string {
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {
-  // Prefer the async Clipboard API when available (requires a secure context).
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // Fall through to the legacy path (permissions, iframe, insecure context).
+      // Fall through to the legacy path.
     }
   }
   return legacyCopy(text);
@@ -165,23 +164,17 @@ function legacyCopy(text: string): boolean {
   }
 }
 
-/** Parse a `?page=` query value, truncating to an integer and clamping to >= 1. */
 export function parsePageParam(raw: string | null | undefined): number {
   const parsed = Math.trunc(Number(raw ?? '1'));
   if (!Number.isFinite(parsed) || parsed < 1) return 1;
   return parsed;
 }
 
-/** Clamp a page number to `[1, totalPages]`. */
 export function clampPage(page: number, totalPages: number): number {
   const max = Math.max(1, Math.trunc(totalPages) || 1);
   return Math.min(Math.max(1, Math.trunc(page) || 1), max);
 }
 
-/**
- * Only allow post-login redirects to same-origin admin paths. Rejects protocol
- * relative (`//evil`) and backslash (`/\evil`) tricks.
- */
 export function safeAdminRedirect(value: unknown): string {
   if (typeof value !== 'string') return '/admin/forms';
   if (!value.startsWith('/admin/')) return '/admin/forms';
@@ -190,7 +183,6 @@ export function safeAdminRedirect(value: unknown): string {
   return value;
 }
 
-/** Trigger a browser download for an in-memory Blob. */
 export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -203,12 +195,10 @@ export function downloadBlob(blob: Blob, filename: string): void {
     anchor.click();
   } finally {
     document.body.removeChild(anchor);
-    // Revoke asynchronously so the click has a chance to start the download.
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 }
 
-/** Filesystem-safe filename fragment. */
 export function safeFilenamePart(value: string, fallback: string): string {
   const cleaned = value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
   return cleaned || fallback;

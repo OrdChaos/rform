@@ -112,11 +112,17 @@ pub async fn adjust_pending<C: ConnectionTrait>(db: &C, form_id: &str, delta: i6
     }
 }
 
-/// Remove one submission from the counters (admin hard delete), clamping both
-/// counters at zero.
+/// Remove one submission from the counters (soft delete or purge of live row),
+/// clamping both counters at zero.
 pub async fn on_submission_deleted<C: ConnectionTrait>(db: &C, form_id: &str, was_pending: bool) {
     let pending_delta = -i64::from(was_pending);
     adjust_counts(db, form_id, -1, pending_delta).await;
+}
+
+/// Restore one soft-deleted submission back into the live counters.
+pub async fn on_submission_restored<C: ConnectionTrait>(db: &C, form_id: &str, is_pending: bool) {
+    let pending_delta = i64::from(is_pending);
+    adjust_counts(db, form_id, 1, pending_delta).await;
 }
 
 /// Adjust both counters atomically, clamping at zero.
@@ -151,15 +157,17 @@ pub async fn adjust_counts<C: ConnectionTrait>(
     }
 }
 
-/// Recompute one form from `submissions`.
+/// Recompute one form from live (non-deleted) `submissions`.
 pub async fn recompute<C: ConnectionTrait>(db: &C, form_id: &str) -> Result<(), String> {
     let total = submissions::Entity::find()
         .filter(submissions::Column::FormId.eq(form_id.to_string()))
+        .filter(submissions::Column::DeletedAt.is_null())
         .count(db)
         .await
         .map_err(|e| e.to_string())?;
     let pending = submissions::Entity::find()
         .filter(submissions::Column::FormId.eq(form_id.to_string()))
+        .filter(submissions::Column::DeletedAt.is_null())
         .filter(submissions::Column::Status.eq("new"))
         .count(db)
         .await
@@ -171,6 +179,7 @@ pub async fn recompute<C: ConnectionTrait>(db: &C, form_id: &str) -> Result<(), 
             "max_created_at",
         )
         .filter(submissions::Column::FormId.eq(form_id.to_string()))
+        .filter(submissions::Column::DeletedAt.is_null())
         .into_model::<MaxCreatedAt>()
         .one(db)
         .await
@@ -229,6 +238,7 @@ pub async fn reconcile_all(db: &DatabaseConnection) -> Result<u64, String> {
                     "max_created_at",
                 )
                 .filter(submissions::Column::FormId.is_in(batch_ids.clone()))
+                .filter(submissions::Column::DeletedAt.is_null())
                 .group_by(submissions::Column::FormId)
                 .into_model::<BatchAggregateRow>()
                 .all(&tx)

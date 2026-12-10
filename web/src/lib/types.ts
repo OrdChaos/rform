@@ -1,7 +1,7 @@
 export interface ServerMeta {
   app_url: string;
   cap_server_enabled: boolean;
-  hook_allowed_hosts: string[];
+  webhook_allowed_hosts: string[];
 }
 
 export interface AuthSession {
@@ -31,12 +31,11 @@ export interface FormSummary {
   group_id?: string | null;
   archived_at?: string | null;
   challenge_provider: string;
-  enabled_hooks_count: number;
+  webhook_count: number;
   created_at: string;
   updated_at: string;
   total_count: number;
   unread_count: number;
-  review_count: number;
 }
 
 export interface DerivedField {
@@ -60,33 +59,22 @@ export interface FieldItem {
   derived?: DerivedField;
 }
 
-export interface HookConfig {
-  id: string;
-  type: 'openai_compatible' | 'http_json';
-  enabled: boolean;
-  required: boolean;
-  timeout_ms: number;
-  max_attempts: number;
-  config: Record<string, unknown>;
-}
-
 export interface StatusDefinition {
   key: string;
   label: string;
-  public: boolean;
+  public_read: boolean;
+  author_read: boolean;
+  admin_read: boolean;
+  webhook_read: boolean;
   builtin?: boolean;
 }
 
 export interface FormSettingsDto {
   challenge_provider: string;
-  notify_emails: string;
   honeypot: string;
   success_redirect_url: string;
-  hooks: HookConfig[];
   statuses: StatusDefinition[];
   public_results: boolean;
-  hook_on_approve_status: string;
-  hook_on_reject_status: string;
 }
 
 export interface FormDetail {
@@ -126,7 +114,8 @@ export interface SubmissionListItem {
   id: string;
   status: string;
   status_label?: string;
-  hook_status: string;
+  version: number;
+  deleted_at: string | null;
   ip: string | null;
   created_at: string;
   summary: string;
@@ -141,6 +130,8 @@ export interface SubmissionsListResponse {
   };
   submissions: SubmissionListItem[];
   statuses: StatusDefinition[];
+  deleted_only: boolean;
+  deleted_count: number;
   pagination: Pagination;
 }
 
@@ -152,19 +143,20 @@ export interface PayloadRow {
   value: string;
 }
 
-export interface HookJobDetail {
+export interface SubmissionDeliveryItem {
   id: string;
-  hook_id: string;
-  hook_type: string;
+  event_id: string;
+  endpoint_id: string;
+  endpoint_name: string;
   status: string;
-  status_label?: string;
   attempts: number;
+  response_status: number | null;
   last_error: string | null;
-  reason: string;
-  labels: string;
+  execution_log: unknown;
   created_at: string;
   updated_at: string;
   next_attempt_at: string;
+  can_retry: boolean;
 }
 
 export interface AdminFieldItem {
@@ -182,8 +174,9 @@ export interface SubmissionDetailResponse {
     id: string;
     form_id: string;
     status: string;
-  status_label?: string;
-    hook_status: string;
+    status_label?: string;
+    version: number;
+    deleted_at: string | null;
     ip: string | null;
     user_agent: string | null;
     notes: string;
@@ -197,28 +190,9 @@ export interface SubmissionDetailResponse {
     slug: string;
   };
   payload_rows: PayloadRow[];
-  hook_jobs: HookJobDetail[];
-  has_enabled_hooks: boolean;
+  webhook_deliveries: SubmissionDeliveryItem[];
   statuses: StatusDefinition[];
   admin_fields: AdminFieldItem[];
-}
-
-export interface HookQueueRow {
-  id: string;
-  form_id: string;
-  form_name: string;
-  form_slug: string;
-  submission_id: string;
-  hook_id: string;
-  hook_type: string;
-  status: string;
-  status_label?: string;
-  attempts: number;
-  last_error: string | null;
-  reason: string;
-  next_attempt_at: string;
-  updated_at: string;
-  can_retry: boolean;
 }
 
 export interface OutboxRow {
@@ -248,7 +222,7 @@ export interface LookupMatch {
   id: string;
   status: string;
   status_label?: string;
-  hook_status: string;
+  deleted_at: string | null;
   created_at: string;
 }
 
@@ -274,12 +248,89 @@ export interface PasswordChangeResponse {
   active_sessions: number;
 }
 
+/* ---------------- Webhooks ---------------- */
+
+export interface WebhookActionDto {
+  id?: string;
+  position?: number;
+  action_type: string;
+  config: Record<string, unknown>;
+  enabled: boolean;
+}
+
+export interface WebhookEndpointDto {
+  id: string;
+  name: string;
+  form_id: string | null;
+  group_id: string | null;
+  event_types: string[];
+  filters: Record<string, unknown>;
+  secret_mode: string;
+  has_secret: boolean;
+  secret_rotated_at: string | null;
+  permissions: string[];
+  enabled: boolean;
+  circuit_broken_at: string | null;
+  max_attempts: number;
+  backoff_secs: number;
+  timeout_ms: number;
+  allow_self_events: boolean;
+  created_at: string;
+  updated_at: string;
+  actions: WebhookActionDto[];
+}
+
+export interface WebhooksListResponse {
+  webhooks: WebhookEndpointDto[];
+  available_events: string[];
+  available_actions: string[];
+  available_permissions: string[];
+}
+
+export interface WebhookTemplateDto {
+  id: string;
+  key: string;
+  name: string;
+  description: string;
+  category: string;
+  definition: {
+    event_types?: string[];
+    filters?: Record<string, unknown>;
+    permissions?: string[];
+    actions?: WebhookActionDto[];
+  };
+  builtin: boolean;
+}
+
+export interface WebhookDeliveryRow {
+  id: string;
+  event_id: string;
+  endpoint_id: string;
+  endpoint_name: string;
+  form_id: string;
+  form_name: string;
+  form_slug: string;
+  submission_id: string;
+  idempotency_key: string;
+  status: string;
+  attempts: number;
+  response_status: number | null;
+  last_error: string | null;
+  execution_log: unknown;
+  next_attempt_at: string;
+  created_at: string;
+  updated_at: string;
+  can_retry: boolean;
+}
+
+export interface WebhookDeliveriesResponse {
+  deliveries: WebhookDeliveryRow[];
+  status_filter: string;
+  pagination: Pagination;
+}
+
 /* ---------------- Form Groups ---------------- */
 
-/**
- * Template JSON is dynamic and versioned server-side. Only `sync` and the
- * basic field identity are guaranteed; everything else is passed through.
- */
 export interface TemplateField {
   name: string;
   label?: string;
@@ -295,8 +346,6 @@ export interface TemplateField {
 export interface GroupTemplateSettings {
   statuses?: StatusDefinition[];
   public_results?: boolean;
-  hook_on_approve_status?: string;
-  hook_on_reject_status?: string;
   [key: string]: unknown;
 }
 
@@ -357,7 +406,6 @@ export interface GroupSubmission {
   form_name: string | null;
   status: string;
   status_label: string;
-  hook_status: string;
   ip: string | null;
   summary: string;
   created_at: string;
@@ -451,7 +499,6 @@ export interface CreateGroupFormResponse {
   form: GroupForm;
 }
 
-/** Batch responses only identify the affected rows, not the full GroupForm. */
 export interface GroupFormRef {
   form_key: string | null;
   slug: string;
@@ -474,7 +521,7 @@ export interface FormsIndexSummary {
   total_forms: number;
   total_submissions: number;
   total_unread: number;
-  total_review: number;
+  total_webhooks: number;
 }
 
 export interface FormsIndexResponse {

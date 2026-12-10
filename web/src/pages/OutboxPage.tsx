@@ -100,7 +100,7 @@ export function OutboxPage() {
       <div className="page-header">
         <div className="page-header-left">
           <h1 className="page-title">邮件队列</h1>
-          <p className="page-subtitle">查看表单提交通知邮件的投递状态与重试失败任务</p>
+          <p className="page-subtitle">查看 Webhook send_email 动作入队的邮件投递状态与重试失败任务</p>
         </div>
         <div className="page-actions">
           <button
@@ -126,7 +126,7 @@ export function OutboxPage() {
         ) : !data || data.rows.length === 0 ? (
           <div className="empty-state">
             <p className="empty-title">邮件队列为空</p>
-            <p className="empty-desc">配置通知邮箱后，新提交触发的通知邮件会记录在此。</p>
+            <p className="empty-desc">在 Webhook 流水线中配置通用 send_email 动作后，出站邮件会记录在此。</p>
           </div>
         ) : (
           <div className="table-wrap">

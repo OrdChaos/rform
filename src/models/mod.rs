@@ -2,5 +2,6 @@ pub mod entities;
 
 pub use entities::{
     admin_api_tokens, admins, audit_logs, email_outbox, form_group_template_applies,
-    form_group_template_versions, form_groups, forms, hook_jobs, sessions, submissions,
+    form_group_template_versions, form_groups, forms, sessions, submission_events, submissions,
+    webhook_actions, webhook_deliveries, webhook_endpoints, webhook_templates,
 };

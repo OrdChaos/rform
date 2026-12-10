@@ -135,14 +135,12 @@ form_resp=$(curl -fsS -b "$COOKIE" -X POST "$BASE/api/admin/forms" \
     \"settings\": {
       \"honeypot\": \"_gotcha\",
       \"challenge_provider\": \"\",
-      \"notify_emails\": \"\",
       \"success_redirect_url\": \"\",
       \"public_results\": true,
       \"statuses\": [
-        {\"key\": \"published\", \"label\": \"已公开\", \"public\": true},
-        {\"key\": \"hidden\", \"label\": \"已隐藏\", \"public\": false}
-      ],
-      \"hooks\": []
+        {\"key\": \"published\", \"label\": \"已公开\", \"public_read\": true, \"author_read\": true, \"admin_read\": true, \"webhook_read\": true},
+        {\"key\": \"hidden\", \"label\": \"已隐藏\", \"public_read\": false, \"author_read\": true, \"admin_read\": true, \"webhook_read\": true}
+      ]
     }
   }")
 form_id=$(jq -r '.form.id' <<<"$form_resp")
@@ -234,7 +232,9 @@ curl -fsS "$BASE/api/forms/$slug" | grep -q "\"slug\":\"$slug\""
 curl -fsS -b "$COOKIE" "$BASE/api/admin/forms" | grep -q "\"id\":\"$form_id\""
 curl -fsS -b "$COOKIE" "$BASE/api/admin/forms/$form_id/submissions" | grep -q "\"id\":\"$sub_id\""
 curl -fsS -b "$COOKIE" "$BASE/api/admin/submissions/$sub_id" | grep -q '"smoke"'
-curl -fsS -b "$COOKIE" "$BASE/api/admin/hooks" >/dev/null
+curl -fsS -b "$COOKIE" "$BASE/api/admin/webhooks" >/dev/null
+curl -fsS -b "$COOKIE" "$BASE/api/admin/webhook-deliveries" >/dev/null
+curl -fsS -b "$COOKIE" "$BASE/api/admin/events" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/api/admin/audit" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/api/admin/outbox" >/dev/null
 curl -fsS -b "$COOKIE" "$BASE/api/admin/me" | grep -q '"authenticated":true'

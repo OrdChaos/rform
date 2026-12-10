@@ -34,10 +34,12 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    # Optional RFORM_HOOK_* secrets (including RFORM_HOOK_*_FILE) live in a
-    # dedicated ./hooks.env (mode 0600) so database/bootstrap secrets in .env
-    # are never injected into the app container.
+    # Optional RFORM_WEBHOOK_* (and legacy RFORM_HOOK_*) secrets live in a
+    # dedicated ./webhooks.env or ./hooks.env (mode 0600) so database/bootstrap
+    # secrets in .env are never injected into the app container.
     env_file:
+      - path: ./webhooks.env
+        required: false
       - path: ./hooks.env
         required: false
     environment:
@@ -81,13 +83,16 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_PASSWORD_FILE: ${SMTP_PASSWORD_FILE:-}
       SMTP_FROM: ${SMTP_FROM:-}
-      NOTIFY_EMAIL: ${NOTIFY_EMAIL:-}
       OUTBOX_RETENTION_DAYS: ${OUTBOX_RETENTION_DAYS:-30}
       AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-180}
       SUBMISSION_RETENTION_DAYS: ${SUBMISSION_RETENTION_DAYS:-0}
+      DELETED_SUBMISSION_GRACE_DAYS: ${DELETED_SUBMISSION_GRACE_DAYS:-30}
       LOGIN_GLOBAL_PER_MIN: ${LOGIN_GLOBAL_PER_MIN:-300}
+      WEBHOOK_ALLOWED_HOSTS: ${WEBHOOK_ALLOWED_HOSTS:-}
+      WEBHOOK_ALLOW_INSECURE: ${WEBHOOK_ALLOW_INSECURE:-false}
+      WEBHOOK_MAX_CHAIN_DEPTH: ${WEBHOOK_MAX_CHAIN_DEPTH:-5}
+      WEBHOOK_DELIVERY_RETENTION_DAYS: ${WEBHOOK_DELIVERY_RETENTION_DAYS:-30}
       HOOK_ALLOWED_HOSTS: ${HOOK_ALLOWED_HOSTS:-}
-      HOOK_JOB_RETENTION_DAYS: ${HOOK_JOB_RETENTION_DAYS:-30}
     ports:
       - "127.0.0.1:8090:5150"
     depends_on:

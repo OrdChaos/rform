@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::controllers;
 use crate::models::admins;
 use crate::services::auth::hash_password_async;
-use crate::services::{email, form_counters, form_group_apply, hooks, maintenance, secret};
+use crate::services::{email, form_counters, form_group_apply, maintenance, secret, webhooks};
 
 const MIN_PASSWORD_LEN: usize = 12;
 
@@ -62,6 +62,7 @@ impl Hooks for App {
     fn routes(_ctx: &AppContext) -> AppRoutes {
         AppRoutes::with_default_routes()
             .add_route(controllers::form_groups::routes())
+            .add_route(controllers::webhooks::routes())
             .add_route(controllers::admin::routes())
             .add_route(controllers::public::routes())
     }
@@ -82,11 +83,7 @@ impl Hooks for App {
 
     async fn before_run(ctx: &AppContext) -> Result<()> {
         email::spawn_worker(ctx.db.clone());
-        hooks::spawn_worker(
-            ctx.db.clone(),
-            ctx.cache.clone(),
-            ctx.config.server.host.clone(),
-        );
+        webhooks::spawn_worker(ctx.db.clone(), ctx.cache.clone());
         maintenance::spawn_worker(ctx.db.clone());
         form_group_apply::spawn_worker(ctx.db.clone());
         form_counters::spawn_reconciler(ctx.db.clone());

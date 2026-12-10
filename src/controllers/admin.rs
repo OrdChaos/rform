@@ -15,15 +15,17 @@ use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
 use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr};
 use sea_orm::{
-    Condition, DatabaseConnection, FromQueryResult, QuerySelect, QueryTrait, Select,
-    TransactionTrait,
+    Condition, DatabaseConnection, FromQueryResult, QuerySelect, Select, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use time::Duration as CookieDuration;
 use uuid::Uuid;
 
-use crate::models::{admins, audit_logs, email_outbox, forms, hook_jobs, sessions, submissions};
+use crate::models::{
+    admins, audit_logs, email_outbox, forms, sessions, submission_events, submissions,
+    webhook_deliveries, webhook_endpoints,
+};
 use crate::services::api_tokens;
 use crate::services::auth::{
     constant_time_eq, hash_password_async, hash_token, random_hex, verify_password_timing_safe,
@@ -31,14 +33,14 @@ use crate::services::auth::{
 use crate::services::cache;
 use crate::services::cursor;
 use crate::services::email;
+use crate::services::events::{self, EventActor};
 use crate::services::form_counters;
-use crate::services::hooks;
 use crate::services::html::escape_html;
 use crate::services::ratelimit;
 use crate::services::schema::{parse_schema, Field, FormSchema};
-use crate::services::settings::{
-    validate_redirect_url, FormSettings, HookSettings, StatusDefinition,
-};
+use crate::services::settings::{validate_redirect_url, FormSettings, StatusDefinition};
+use crate::services::statuses;
+use crate::services::webhooks;
 
 const SESSION_COOKIE: &str = "rform_session";
 const SESSION_COOKIE_PATH: &str = "/api/admin";
@@ -434,7 +436,7 @@ fn server_meta(ctx: &AppContext) -> Value {
     json!({
         "app_url": app_url(ctx),
         "cap_server_enabled": crate::services::cap::enabled(),
-        "hook_allowed_hosts": crate::services::settings::configured_hook_allowed_hosts(),
+        "webhook_allowed_hosts": crate::services::settings::configured_webhook_allowed_hosts(),
     })
 }
 
@@ -554,33 +556,6 @@ fn validate_fields_dto(
     Ok((value, parsed))
 }
 
-fn validate_hook_send_fields(hooks: &[HookSettings], schema: &FormSchema) -> Option<String> {
-    let valid_names: HashSet<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
-    for hook in hooks {
-        if !hook.enabled {
-            continue;
-        }
-        if let Some(arr) = hook
-            .config
-            .as_object()
-            .and_then(|c| c.get("send_fields"))
-            .and_then(Value::as_array)
-        {
-            for item in arr {
-                if let Some(name) = item.as_str() {
-                    if !valid_names.contains(name) {
-                        return Some(format!(
-                            "Hook {} 的 send_fields 包含未定义字段: {name}",
-                            hook.id
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 fn validate_form_inputs(
     name: &str,
     slug: &str,
@@ -602,14 +577,6 @@ fn validate_form_inputs(
     if description.chars().count() > 2000 {
         return Some("描述过长".to_string());
     }
-    if settings.notify_emails.chars().count() > 1000 {
-        return Some("通知邮箱过长".to_string());
-    }
-    if !settings.notify_emails.is_empty() {
-        if let Err(e) = email::validate_recipients(&settings.notify_emails) {
-            return Some(e);
-        }
-    }
     if settings.honeypot.chars().count() > 64
         || !settings
             .honeypot
@@ -626,9 +593,6 @@ fn validate_form_inputs(
     }
     if !matches!(settings.challenge_provider_id(), "" | "cap") {
         return Some("不支持的验证方式".to_string());
-    }
-    if let Err(e) = crate::services::settings::validate_hooks(&mut settings.hooks) {
-        return Some(e);
     }
     if let Err(e) = crate::services::statuses::validate_and_normalize(settings) {
         return Some(e);
@@ -811,6 +775,7 @@ pub fn routes() -> Routes {
         .post("/api/admin/forms", api_form_create)
         .get("/api/admin/forms/{id}", api_form_show)
         .put("/api/admin/forms/{id}", api_form_update)
+        .post("/api/admin/forms/{id}/archive", api_form_archive)
         .delete("/api/admin/forms/{id}", api_form_delete)
         .post(
             "/api/admin/forms/{id}/reconcile-counters",
@@ -828,13 +793,10 @@ pub fn routes() -> Routes {
         .get("/api/admin/submissions", api_submission_lookup)
         .get("/api/admin/submissions/{id}", api_submission_show)
         .patch("/api/admin/submissions/{id}", api_submission_update)
-        .post(
-            "/api/admin/submissions/{id}/hook",
-            api_submission_hook_action,
-        )
+        .post("/api/admin/submissions/{id}/archive", api_submission_archive)
         .delete("/api/admin/submissions/{id}", api_submission_delete)
-        .get("/api/admin/hooks", api_hooks_index)
-        .post("/api/admin/hooks/{id}/retry", api_hook_job_retry)
+        .post("/api/admin/submissions/{id}/restore", api_submission_restore)
+        .delete("/api/admin/submissions/{id}/purge", api_submission_purge)
         .get("/api/admin/outbox", api_outbox_index)
         .post("/api/admin/outbox/{id}/retry", api_outbox_retry)
         .get("/api/admin/audit", api_audit_index)
@@ -1233,15 +1195,16 @@ async fn api_password_update(
 #[derive(Deserialize, Default)]
 struct FormsIndexQuery {
     include_grouped: Option<bool>,
+    include_archived: Option<bool>,
     page: Option<u64>,
     q: Option<String>,
     cursor: Option<String>,
 }
 
 #[derive(Debug, FromQueryResult)]
-struct FormReviewCountRow {
-    form_id: String,
-    review_count: i64,
+struct FormWebhookCountRow {
+    form_id: Option<String>,
+    webhook_count: i64,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -1275,7 +1238,10 @@ async fn api_forms_index(
         return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     }
 
-    let mut form_query = forms::Entity::find().filter(forms::Column::ArchivedAt.is_null());
+    let mut form_query = forms::Entity::find();
+    if !query.include_archived.unwrap_or(false) {
+        form_query = form_query.filter(forms::Column::ArchivedAt.is_null());
+    }
     if !query.include_grouped.unwrap_or(false) {
         form_query = form_query.filter(forms::Column::GroupId.is_null());
     }
@@ -1374,16 +1340,13 @@ async fn api_forms_index(
         pagination_json(page, total_pages, total_count)
     };
 
-    let (summary_row, total_review) = if total_count == 0 {
-        (
-            FormSummaryTotals {
-                total_submissions: Some(0),
-                total_unread: Some(0),
-            },
-            0u64,
-        )
+    let summary_row = if total_count == 0 {
+        FormSummaryTotals {
+            total_submissions: Some(0),
+            total_unread: Some(0),
+        }
     } else {
-        let summary_row = summary_query
+        summary_query
             .clone()
             .select_only()
             .column_as(
@@ -1404,43 +1367,40 @@ async fn api_forms_index(
             .unwrap_or(FormSummaryTotals {
                 total_submissions: None,
                 total_unread: None,
-            });
-
-        let form_ids_query = summary_query
-            .select_only()
-            .column(forms::Column::Id)
-            .into_query();
-        let total_review = submissions::Entity::find()
-            .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
-            .filter(submissions::Column::FormId.in_subquery(form_ids_query))
-            .count(&ctx.db)
-            .await?;
-        (summary_row, total_review)
+            })
     };
 
     let page_form_ids: Vec<String> = form_list.iter().map(|form| form.id.clone()).collect();
-    let review_map: HashMap<String, i64> = if page_form_ids.is_empty() {
+    let webhook_map: HashMap<String, i64> = if page_form_ids.is_empty() {
         HashMap::new()
     } else {
-        submissions::Entity::find()
+        webhook_endpoints::Entity::find()
             .select_only()
-            .column(submissions::Column::FormId)
-            .column_as(Expr::col(submissions::Column::Id).count(), "review_count")
-            .filter(submissions::Column::FormId.is_in(page_form_ids))
-            .filter(submissions::Column::HookStatus.is_in(["needs_review", "error"]))
-            .group_by(submissions::Column::FormId)
-            .into_model::<FormReviewCountRow>()
+            .column(webhook_endpoints::Column::FormId)
+            .column_as(
+                Expr::col(webhook_endpoints::Column::Id).count(),
+                "webhook_count",
+            )
+            .filter(webhook_endpoints::Column::FormId.is_in(page_form_ids))
+            .filter(webhook_endpoints::Column::Enabled.eq(true))
+            .group_by(webhook_endpoints::Column::FormId)
+            .into_model::<FormWebhookCountRow>()
             .all(&ctx.db)
             .await?
             .into_iter()
-            .map(|row| (row.form_id, std::cmp::max(row.review_count, 0)))
+            .filter_map(|row| row.form_id.map(|fid| (fid, std::cmp::max(row.webhook_count, 0))))
             .collect()
     };
+
+    let total_webhooks = webhook_endpoints::Entity::find()
+        .filter(webhook_endpoints::Column::Enabled.eq(true))
+        .count(&ctx.db)
+        .await?;
 
     let display_forms: Vec<Value> = form_list
         .into_iter()
         .map(|form| {
-            let review_count = review_map.get(&form.id).copied().unwrap_or(0);
+            let webhook_count = webhook_map.get(&form.id).copied().unwrap_or(0);
             let settings = FormSettings::from_value(&form.settings);
             json!({
                 "id": form.id,
@@ -1451,12 +1411,11 @@ async fn api_forms_index(
                 "group_id": form.group_id,
                 "archived_at": form.archived_at,
                 "challenge_provider": settings.challenge_provider_id(),
-                "enabled_hooks_count": settings.enabled_hooks().count(),
+                "webhook_count": webhook_count,
                 "created_at": form.created_at,
                 "updated_at": form.updated_at,
                 "total_count": form.submission_count,
                 "unread_count": form.pending_count,
-                "review_count": review_count,
             })
         })
         .collect();
@@ -1470,7 +1429,7 @@ async fn api_forms_index(
             "total_forms": total_count,
             "total_submissions": summary_row.total_submissions.unwrap_or(0),
             "total_unread": summary_row.total_unread.unwrap_or(0),
-            "total_review": total_review,
+            "total_webhooks": total_webhooks,
         },
     })))
 }
@@ -1498,14 +1457,10 @@ fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {
             "fields": fields,
             "settings": {
                 "challenge_provider": settings.challenge_provider_id(),
-                "notify_emails": settings.notify_emails,
                 "honeypot": settings.honeypot,
                 "success_redirect_url": settings.success_redirect_url,
-                "hooks": settings.hooks,
                 "statuses": settings.statuses,
                 "public_results": settings.public_results,
-                "hook_on_approve_status": settings.hook_on_approve_status,
-                "hook_on_reject_status": settings.hook_on_reject_status,
             },
         },
         "snippets": snippets,
@@ -1532,21 +1487,13 @@ struct FormSettingsInput {
     #[serde(default)]
     challenge_provider: String,
     #[serde(default)]
-    notify_emails: String,
-    #[serde(default)]
     honeypot: String,
     #[serde(default)]
     success_redirect_url: String,
-    #[serde(default)]
-    hooks: Vec<HookSettings>,
     #[serde(default = "crate::services::statuses::default_definitions")]
     statuses: Vec<StatusDefinition>,
     #[serde(default)]
     public_results: bool,
-    #[serde(default)]
-    hook_on_approve_status: String,
-    #[serde(default)]
-    hook_on_reject_status: String,
 }
 
 #[derive(Deserialize)]
@@ -1573,18 +1520,14 @@ fn prepare_form_upsert(
     let mut settings = FormSettings {
         cap_enabled: challenge_provider == "cap",
         challenge_provider,
-        notify_emails: body.settings.notify_emails.trim().to_string(),
         honeypot: if honeypot.is_empty() {
             "_gotcha".to_string()
         } else {
             honeypot
         },
         success_redirect_url: body.settings.success_redirect_url.trim().to_string(),
-        hooks: body.settings.hooks,
         statuses: body.settings.statuses,
         public_results: body.settings.public_results,
-        hook_on_approve_status: body.settings.hook_on_approve_status.trim().to_string(),
-        hook_on_reject_status: body.settings.hook_on_reject_status.trim().to_string(),
     };
 
     if let Some(err) =
@@ -1592,10 +1535,7 @@ fn prepare_form_upsert(
     {
         return Err(err);
     }
-    let (schema_value, parsed_schema) = validate_fields_dto(&body.fields, &settings.honeypot)?;
-    if let Some(sf_err) = validate_hook_send_fields(&settings.hooks, &parsed_schema) {
-        return Err(sf_err);
-    }
+    let (schema_value, _parsed_schema) = validate_fields_dto(&body.fields, &settings.honeypot)?;
 
     Ok((
         body.name.trim().to_string(),
@@ -1763,11 +1703,58 @@ async fn api_form_reconcile_counters(
     })))
 }
 
+#[derive(Deserialize, Default)]
+struct FormArchiveBody {
+    #[serde(default = "default_true")]
+    archived: bool,
+}
+
+async fn api_form_archive(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<FormArchiveBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
+    };
+    let now = Utc::now();
+    let mut active: forms::ActiveModel = existing.clone().into();
+    active.archived_at = Set(if body.archived { Some(now) } else { None });
+    if body.archived {
+        active.is_active = Set(false);
+    }
+    active.updated_at = Set(now);
+    let updated = active.update(&ctx.db).await?;
+    cache::bump_form_results(&ctx, &id).await;
+    audit(
+        &ctx,
+        &admin.id,
+        if body.archived { "archive" } else { "unarchive" },
+        "form",
+        Some(&id),
+        Some(&format!("slug={}", existing.slug)),
+    )
+    .await;
+    Ok(api_ok(form_detail_json(&ctx, &updated)))
+}
+
+#[derive(Deserialize, Default)]
+struct ConfirmQuery {
+    confirm: Option<bool>,
+}
+
 async fn api_form_delete(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<ConfirmQuery>,
 ) -> Result<Response> {
     let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
         Ok(pair) => pair,
@@ -1779,17 +1766,17 @@ async fn api_form_delete(
     if existing.group_id.is_some() {
         return Ok(api_error(
             StatusCode::BAD_REQUEST,
-            "组内表单请使用归档，不直接删除（保留审核与提交记录）",
+            "组内表单请使用归档，不直接删除（保留历史提交记录）",
         ));
+    }
+    if query.confirm == Some(false) {
+        return Ok(api_error(StatusCode::BAD_REQUEST, "删除表单需要二次确认"));
     }
 
     let tx = ctx.db.begin().await?;
+    webhooks::delete_for_form(&tx, &id).await?;
     email_outbox::Entity::delete_many()
         .filter(email_outbox::Column::FormId.eq(&id))
-        .exec(&tx)
-        .await?;
-    hook_jobs::Entity::delete_many()
-        .filter(hook_jobs::Column::FormId.eq(&id))
         .exec(&tx)
         .await?;
     submissions::Entity::delete_many()
@@ -1819,8 +1806,8 @@ async fn api_form_delete(
 #[derive(Deserialize, Default)]
 struct SubmissionsQuery {
     status: Option<String>,
-    hook_status: Option<String>,
     q: Option<String>,
+    deleted_only: Option<bool>,
     page: Option<u64>,
     cursor: Option<String>,
 }
@@ -1890,16 +1877,26 @@ pub(crate) fn search_condition(needle: &str) -> Condition {
 /// Shared filter builder for the submissions list and export endpoints.
 fn submission_filter(
     form_id: &str,
+    settings: &FormSettings,
     status: &str,
-    hook_status: &str,
     q: &str,
+    deleted_only: bool,
 ) -> Select<submissions::Entity> {
     let mut query = submissions::Entity::find().filter(submissions::Column::FormId.eq(form_id));
+    if deleted_only {
+        query = query.filter(submissions::Column::DeletedAt.is_not_null());
+    } else {
+        query = query.filter(submissions::Column::DeletedAt.is_null());
+    }
+    let readable: Vec<String> = statuses::views(settings)
+        .into_iter()
+        .filter(|s| s.admin_read)
+        .map(|s| s.key)
+        .collect();
     if !status.is_empty() {
         query = query.filter(submissions::Column::Status.eq(status));
-    }
-    if !hook_status.is_empty() {
-        query = query.filter(submissions::Column::HookStatus.eq(hook_status));
+    } else if !readable.is_empty() {
+        query = query.filter(submissions::Column::Status.is_in(readable));
     }
     if !q.is_empty() {
         let bounded: String = q.chars().take(200).collect();
@@ -1922,32 +1919,16 @@ async fn api_submissions_index(
     };
 
     let settings = FormSettings::from_value(&form.settings);
+    let deleted_only = query.deleted_only.unwrap_or(false);
     let status_filter = query
         .status
         .as_deref()
         .map(str::trim)
-        .filter(|s| crate::services::statuses::allowed(&settings, s))
-        .unwrap_or("")
-        .to_string();
-    let hook_status_filter = query
-        .hook_status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| {
-            [
-                "none",
-                "pending",
-                "approved",
-                "rejected",
-                "needs_review",
-                "error",
-            ]
-            .contains(s)
-        })
+        .filter(|s| statuses::can_admin_read(&settings, s))
         .unwrap_or("")
         .to_string();
     let search_query = query.q.unwrap_or_default().trim().to_string();
-    let mut base_query = submission_filter(&id, &status_filter, &hook_status_filter, &search_query);
+    let mut base_query = submission_filter(&id, &settings, &status_filter, &search_query, deleted_only);
     let cursor_raw = query
         .cursor
         .as_deref()
@@ -2010,6 +1991,12 @@ async fn api_submissions_index(
         (rows, pagination_json(page, total_pages, total_count), next)
     };
 
+    let deleted_count = submissions::Entity::find()
+        .filter(submissions::Column::FormId.eq(&id))
+        .filter(submissions::Column::DeletedAt.is_not_null())
+        .count(&ctx.db)
+        .await?;
+
     let parsed_schema = parse_schema(&form.schema).ok();
     let display_rows: Vec<Value> = rows
         .into_iter()
@@ -2018,8 +2005,9 @@ async fn api_submissions_index(
             json!({
                 "id": item.id,
                 "status": item.status,
-                "status_label": crate::services::statuses::label(&settings, &item.status),
-                "hook_status": item.hook_status,
+                "status_label": statuses::label(&settings, &item.status),
+                "version": item.version,
+                "deleted_at": item.deleted_at,
                 "ip": item.ip,
                 "created_at": item.created_at,
                 "summary": summary,
@@ -2034,7 +2022,9 @@ async fn api_submissions_index(
             "slug": form.slug,
             "is_active": form.is_active,
         },
-        "statuses": crate::services::statuses::views(&settings),
+        "statuses": statuses::views(&settings),
+        "deleted_only": deleted_only,
+        "deleted_count": deleted_count,
         "submissions": display_rows,
         "pagination": pagination,
         "next_cursor": next_cursor,
@@ -2046,7 +2036,6 @@ async fn api_submissions_index(
 struct ExportQuery {
     format: Option<String>,
     status: Option<String>,
-    hook_status: Option<String>,
     q: Option<String>,
 }
 
@@ -2111,7 +2100,6 @@ fn csv_header_line(fields: &[Field]) -> String {
         "id".to_string(),
         "created_at".to_string(),
         "status".to_string(),
-        "hook_status".to_string(),
         "ip".to_string(),
         "notes".to_string(),
     ];
@@ -2134,7 +2122,6 @@ fn csv_row_line(row: &submissions::Model, fields: &[Field]) -> String {
         row.id.clone(),
         row.created_at.to_rfc3339(),
         row.status.clone(),
-        row.hook_status.clone(),
         row.ip.clone().unwrap_or_default(),
         row.notes.clone().unwrap_or_default(),
     ];
@@ -2334,27 +2321,20 @@ async fn api_submissions_export(
         return Ok(api_error(StatusCode::BAD_REQUEST, "不支持的导出格式"));
     }
 
-    let status_filter = query.status.as_deref().map(str::trim).filter(|s| {
-        crate::services::statuses::allowed(&FormSettings::from_value(&form.settings), s)
-    });
-    let hook_status_filter = query.hook_status.as_deref().map(str::trim).filter(|s| {
-        [
-            "none",
-            "pending",
-            "approved",
-            "rejected",
-            "needs_review",
-            "error",
-        ]
-        .contains(s)
-    });
+    let settings = FormSettings::from_value(&form.settings);
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| statuses::can_admin_read(&settings, s));
     let search_filter = query.q.unwrap_or_default().trim().to_string();
 
     let base = submission_filter(
         &id,
+        &settings,
         status_filter.unwrap_or(""),
-        hook_status_filter.unwrap_or(""),
         &search_filter,
+        false,
     );
     let total_count = base.clone().count(&ctx.db).await?;
     let export_rows = std::cmp::min(total_count, EXPORT_MAX_ROWS);
@@ -2395,6 +2375,8 @@ async fn api_submissions_export(
 struct BulkBody {
     action: String,
     ids: Vec<String>,
+    #[serde(default)]
+    confirm: bool,
 }
 
 async fn api_submissions_bulk(
@@ -2437,119 +2419,232 @@ async fn api_submissions_bulk(
     };
     let settings = FormSettings::from_value(&form.settings);
     let action = body.action.trim();
+    let affected: u64;
     match action {
-        _ if crate::services::statuses::allowed(&settings, action) => {
+        _ if statuses::allowed(&settings, action) => {
             let tx = ctx.db.begin().await?;
             let now = Utc::now();
-            let pending_before = submissions::Entity::find()
+            let targets = submissions::Entity::find()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
-                .filter(submissions::Column::Status.eq("new"))
-                .count(&tx)
-                .await? as i64;
-            let result = submissions::Entity::update_many()
-                .col_expr(submissions::Column::Status, Expr::value(action.to_string()))
-                .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
-                .col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)))
-                .filter(submissions::Column::FormId.eq(&form_id))
-                .filter(submissions::Column::Id.is_in(ids.clone()))
-                .exec(&tx)
+                .filter(submissions::Column::DeletedAt.is_null())
+                .all(&tx)
                 .await?;
-            let pending_after = if action == "new" {
-                result.rows_affected as i64
-            } else {
-                0
-            };
-            form_counters::adjust_pending(&tx, &form_id, pending_after - pending_before).await;
+            let mut pending_delta = 0i64;
+            let mut updated_count = 0u64;
+            for sub in targets {
+                if sub.status == action {
+                    continue;
+                }
+                let old_status = sub.status.clone();
+                let next_ver = sub.version + 1;
+                let res = submissions::Entity::update_many()
+                    .col_expr(submissions::Column::Status, Expr::value(action.to_string()))
+                    .col_expr(submissions::Column::Version, Expr::value(next_ver))
+                    .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+                    .col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)))
+                    .filter(submissions::Column::Id.eq(&sub.id))
+                    .filter(submissions::Column::Version.eq(sub.version))
+                    .filter(submissions::Column::DeletedAt.is_null())
+                    .exec(&tx)
+                    .await?;
+                if res.rows_affected == 1 {
+                    updated_count += 1;
+                    pending_delta += i64::from(action == statuses::UNREAD)
+                        - i64::from(old_status == statuses::UNREAD);
+                    let mut after = sub.clone();
+                    after.status = action.to_string();
+                    after.version = next_ver;
+                    after.updated_at = now;
+                    after.status_updated_at = Some(now);
+                    events::record_status_change(
+                        &tx,
+                        &form,
+                        &after,
+                        &old_status,
+                        action,
+                        EventActor::admin(admin.id.clone()),
+                        None,
+                        0,
+                    )
+                    .await
+                    .map_err(|e| Error::string(&e))?;
+                }
+            }
+            form_counters::adjust_pending(&tx, &form_id, pending_delta).await;
             tx.commit().await?;
+            affected = updated_count;
             audit(
                 &ctx,
                 &admin.id,
                 "bulk_update",
                 "form",
                 Some(&form_id),
-                Some(&format!("status={action}, count={}", ids.len())),
+                Some(&format!("status={action}, count={affected}")),
             )
             .await;
         }
-        "hook_approve" | "hook_reject" | "hook_retry" => {
-            let target_rows = submissions::Entity::find()
+        "soft_delete" | "delete" => {
+            let tx = ctx.db.begin().await?;
+            let now = Utc::now();
+            let targets = submissions::Entity::find()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
-                .all(&ctx.db)
+                .filter(submissions::Column::DeletedAt.is_null())
+                .all(&tx)
                 .await?;
-            for row in target_rows {
-                let res = match action {
-                    "hook_approve" => {
-                        hooks::manual_decision(
-                            &ctx.db,
-                            &form,
-                            &row,
-                            "approved",
-                            &ctx.config.server.host,
-                        )
-                        .await
+            let mut deleted_total = 0i64;
+            let mut deleted_pending = 0i64;
+            for sub in targets {
+                let next_ver = sub.version + 1;
+                let res = submissions::Entity::update_many()
+                    .col_expr(submissions::Column::DeletedAt, Expr::value(Some(now)))
+                    .col_expr(submissions::Column::Version, Expr::value(next_ver))
+                    .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+                    .filter(submissions::Column::Id.eq(&sub.id))
+                    .filter(submissions::Column::Version.eq(sub.version))
+                    .filter(submissions::Column::DeletedAt.is_null())
+                    .exec(&tx)
+                    .await?;
+                if res.rows_affected == 1 {
+                    deleted_total += 1;
+                    if sub.status == statuses::UNREAD {
+                        deleted_pending += 1;
                     }
-                    "hook_reject" => {
-                        hooks::manual_decision(
-                            &ctx.db,
-                            &form,
-                            &row,
-                            "rejected",
-                            &ctx.config.server.host,
-                        )
-                        .await
-                    }
-                    _ => hooks::retry_submission(&ctx.db, &form, &row).await,
-                };
-                if let Err(e) = res {
-                    tracing::warn!(error = %e, submission = %row.id, action = %action, "bulk hook action failed");
+                    let mut after = sub.clone();
+                    after.deleted_at = Some(now);
+                    after.version = next_ver;
+                    after.updated_at = now;
+                    events::record(
+                        &tx,
+                        events::RecordEvent {
+                            event_type: events::EVENT_SUBMISSION_DELETED,
+                            form: &form,
+                            submission: &after,
+                            from_status: Some(&sub.status),
+                            to_status: None,
+                            actor: EventActor::admin(admin.id.clone()),
+                            reason: Some("bulk soft delete"),
+                            chain_depth: 0,
+                        },
+                    )
+                    .await
+                    .map_err(|e| Error::string(&e))?;
                 }
             }
+            form_counters::adjust_counts(&tx, &form_id, -deleted_total, -deleted_pending).await;
+            tx.commit().await?;
+            affected = deleted_total as u64;
             audit(
                 &ctx,
                 &admin.id,
-                action,
+                "bulk_soft_delete",
                 "form",
                 Some(&form_id),
-                Some(&format!("count={}", ids.len())),
+                Some(&format!("count={deleted_total}")),
             )
             .await;
         }
-        "delete" => {
+        "restore" => {
             let tx = ctx.db.begin().await?;
-            let pending_before = submissions::Entity::find()
+            let now = Utc::now();
+            let targets = submissions::Entity::find()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
-                .filter(submissions::Column::Status.eq("new"))
-                .count(&tx)
-                .await? as i64;
-            email_outbox::Entity::delete_many()
-                .filter(email_outbox::Column::FormId.eq(&form_id))
-                .filter(email_outbox::Column::SubmissionId.is_in(ids.clone()))
-                .exec(&tx)
+                .filter(submissions::Column::DeletedAt.is_not_null())
+                .all(&tx)
                 .await?;
-            hook_jobs::Entity::delete_many()
-                .filter(hook_jobs::Column::FormId.eq(&form_id))
-                .filter(hook_jobs::Column::SubmissionId.is_in(ids.clone()))
-                .exec(&tx)
-                .await?;
-            let deleted = submissions::Entity::delete_many()
+            let mut restored_total = 0i64;
+            let mut restored_pending = 0i64;
+            for sub in targets {
+                let next_ver = sub.version + 1;
+                let res = submissions::Entity::update_many()
+                    .col_expr(
+                        submissions::Column::DeletedAt,
+                        Expr::value(Option::<chrono::DateTime<Utc>>::None),
+                    )
+                    .col_expr(submissions::Column::Version, Expr::value(next_ver))
+                    .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+                    .filter(submissions::Column::Id.eq(&sub.id))
+                    .filter(submissions::Column::Version.eq(sub.version))
+                    .filter(submissions::Column::DeletedAt.is_not_null())
+                    .exec(&tx)
+                    .await?;
+                if res.rows_affected == 1 {
+                    restored_total += 1;
+                    if sub.status == statuses::UNREAD {
+                        restored_pending += 1;
+                    }
+                }
+            }
+            form_counters::adjust_counts(&tx, &form_id, restored_total, restored_pending).await;
+            tx.commit().await?;
+            affected = restored_total as u64;
+            audit(
+                &ctx,
+                &admin.id,
+                "bulk_restore",
+                "form",
+                Some(&form_id),
+                Some(&format!("count={restored_total}")),
+            )
+            .await;
+        }
+        "purge" => {
+            if !body.confirm {
+                return Ok(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "物理清理（purge）必须显式确认（confirm=true）",
+                ));
+            }
+            let tx = ctx.db.begin().await?;
+            let targets = submissions::Entity::find()
                 .filter(submissions::Column::FormId.eq(&form_id))
                 .filter(submissions::Column::Id.is_in(ids.clone()))
-                .exec(&tx)
+                .all(&tx)
                 .await?;
-            let deleted_total = deleted.rows_affected as i64;
-            let deleted_pending = std::cmp::min(pending_before, deleted_total);
-            form_counters::adjust_counts(&tx, &form_id, -deleted_total, -deleted_pending).await;
+            let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
+            let live_total = targets.iter().filter(|s| s.deleted_at.is_none()).count() as i64;
+            let live_pending = targets
+                .iter()
+                .filter(|s| s.deleted_at.is_none() && s.status == statuses::UNREAD)
+                .count() as i64;
+            if !target_ids.is_empty() {
+                email_outbox::Entity::delete_many()
+                    .filter(email_outbox::Column::FormId.eq(&form_id))
+                    .filter(email_outbox::Column::SubmissionId.is_in(target_ids.clone()))
+                    .exec(&tx)
+                    .await?;
+                webhook_deliveries::Entity::delete_many()
+                    .filter(webhook_deliveries::Column::FormId.eq(&form_id))
+                    .filter(webhook_deliveries::Column::SubmissionId.is_in(target_ids.clone()))
+                    .exec(&tx)
+                    .await?;
+                submission_events::Entity::delete_many()
+                    .filter(submission_events::Column::FormId.eq(&form_id))
+                    .filter(submission_events::Column::SubmissionId.is_in(target_ids.clone()))
+                    .exec(&tx)
+                    .await?;
+                let purged = submissions::Entity::delete_many()
+                    .filter(submissions::Column::FormId.eq(&form_id))
+                    .filter(submissions::Column::Id.is_in(target_ids))
+                    .exec(&tx)
+                    .await?;
+                affected = purged.rows_affected;
+                if live_total > 0 {
+                    form_counters::adjust_counts(&tx, &form_id, -live_total, -live_pending).await;
+                }
+            } else {
+                affected = 0;
+            }
             tx.commit().await?;
             audit(
                 &ctx,
                 &admin.id,
-                "bulk_delete",
+                "bulk_purge",
                 "form",
                 Some(&form_id),
-                Some(&format!("count={deleted_total}")),
+                Some(&format!("purged={affected}")),
             )
             .await;
         }
@@ -2557,7 +2652,7 @@ async fn api_submissions_bulk(
     }
 
     cache::bump_form_results(&ctx, &form_id).await;
-    Ok(api_ok(json!({ "ok": true, "affected": ids.len() })))
+    Ok(api_ok(json!({ "ok": true, "affected": affected })))
 }
 
 #[derive(Deserialize)]
@@ -2610,7 +2705,7 @@ async fn api_submission_lookup(
             "matches": [{
                 "id": submission.id,
                 "status": submission.status,
-                "hook_status": submission.hook_status,
+                "deleted_at": submission.deleted_at,
                 "created_at": submission.created_at,
             }],
         })));
@@ -2645,7 +2740,7 @@ async fn api_submission_lookup(
             json!({
                 "id": item.id,
                 "status": item.status,
-                "hook_status": item.hook_status,
+                "deleted_at": item.deleted_at,
                 "created_at": item.created_at,
             })
         })
@@ -2732,39 +2827,46 @@ async fn submission_detail_payload(
         .as_object()
         .map(|map| submission_rows(form, map))
         .unwrap_or_default();
-    let jobs = hook_jobs::Entity::find()
-        .filter(hook_jobs::Column::SubmissionId.eq(&submission.id))
-        .order_by_asc(hook_jobs::Column::CreatedAt)
+    let deliveries = webhook_deliveries::Entity::find()
+        .filter(webhook_deliveries::Column::SubmissionId.eq(&submission.id))
+        .order_by_desc(webhook_deliveries::Column::CreatedAt)
+        .limit(50)
         .all(&ctx.db)
         .await?;
-    let job_rows: Vec<Value> = jobs
+    let ep_ids: Vec<String> = deliveries
+        .iter()
+        .map(|d| d.endpoint_id.clone())
+        .collect::<HashSet<_>>()
         .into_iter()
-        .map(|job| {
-            let result = job.result.clone().unwrap_or(Value::Null);
-            let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
-            let labels = result
-                .get("labels")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
+        .collect();
+    let ep_names: HashMap<String, String> = if ep_ids.is_empty() {
+        HashMap::new()
+    } else {
+        webhook_endpoints::Entity::find()
+            .filter(webhook_endpoints::Column::Id.is_in(ep_ids))
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|e| (e.id, e.name))
+            .collect()
+    };
+    let delivery_rows: Vec<Value> = deliveries
+        .into_iter()
+        .map(|d| {
             json!({
-                "id": job.id,
-                "hook_id": job.hook_id,
-                "hook_type": job.hook_type,
-                "status": job.status,
-                "attempts": job.attempts,
-                "last_error": job.last_error,
-                "reason": reason,
-                "labels": labels,
-                "created_at": job.created_at,
-                "updated_at": job.updated_at,
-                "next_attempt_at": job.next_attempt_at,
+                "id": d.id,
+                "event_id": d.event_id,
+                "endpoint_id": d.endpoint_id,
+                "endpoint_name": ep_names.get(&d.endpoint_id).cloned().unwrap_or_else(|| d.endpoint_id.clone()),
+                "status": d.status,
+                "attempts": d.attempts,
+                "response_status": d.response_status,
+                "last_error": d.last_error,
+                "execution_log": d.execution_log,
+                "created_at": d.created_at,
+                "updated_at": d.updated_at,
+                "next_attempt_at": d.next_attempt_at,
+                "can_retry": d.status != "running",
             })
         })
         .collect();
@@ -2791,15 +2893,15 @@ async fn submission_detail_payload(
         .unwrap_or_default();
 
     let form_settings = FormSettings::from_value(&form.settings);
-    let has_enabled_hooks = form_settings.enabled_hooks().next().is_some();
 
     Ok(json!({
         "submission": {
             "id": submission.id,
             "form_id": submission.form_id,
             "status": submission.status,
-            "status_label": crate::services::statuses::label(&form_settings, &submission.status),
-            "hook_status": submission.hook_status,
+            "status_label": statuses::label(&form_settings, &submission.status),
+            "version": submission.version,
+            "deleted_at": submission.deleted_at,
             "ip": submission.ip,
             "user_agent": submission.user_agent,
             "notes": submission.notes.clone().unwrap_or_default(),
@@ -2813,9 +2915,8 @@ async fn submission_detail_payload(
             "slug": form.slug,
         },
         "payload_rows": payload_rows,
-        "hook_jobs": job_rows,
-        "has_enabled_hooks": has_enabled_hooks,
-        "statuses": crate::services::statuses::views(&form_settings),
+        "webhook_deliveries": delivery_rows,
+        "statuses": statuses::views(&form_settings),
         "admin_fields": admin_fields,
     }))
 }
@@ -2847,6 +2948,8 @@ struct SubmissionUpdateBody {
     status: Option<String>,
     notes: Option<String>,
     payload: Option<Map<String, Value>>,
+    version: Option<i64>,
+    reason: Option<String>,
 }
 
 async fn api_submission_update(
@@ -2866,6 +2969,20 @@ async fn api_submission_update(
     else {
         return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
+    if existing.deleted_at.is_some() {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "该记录已在回收站中，请先恢复后再编辑",
+        ));
+    }
+    if let Some(expected_version) = body.version {
+        if expected_version != existing.version {
+            return Ok(api_error(
+                StatusCode::CONFLICT,
+                "记录版本已更新，请刷新后重试",
+            ));
+        }
+    }
     let Some(form) = forms::Entity::find_by_id(existing.form_id.clone())
         .one(&ctx.db)
         .await?
@@ -2874,7 +2991,7 @@ async fn api_submission_update(
     };
     let settings = FormSettings::from_value(&form.settings);
     let status = body.status.unwrap_or_else(|| existing.status.clone());
-    if !crate::services::statuses::allowed(&settings, &status) {
+    if !statuses::allowed(&settings, &status) {
         return Ok(api_error(StatusCode::BAD_REQUEST, "无效状态"));
     }
     let mut payload_value = existing.payload.clone();
@@ -2912,15 +3029,21 @@ async fn api_submission_update(
     let old_status = existing.status.clone();
     let status_changed = old_status != status;
     let now = Utc::now();
+    let next_version = existing.version + 1;
     let clean_notes = Some(notes).filter(|v| !v.trim().is_empty());
     let tx = ctx.db.begin().await?;
     let mut update = submissions::Entity::update_many()
         .col_expr(submissions::Column::Status, Expr::value(status.clone()))
-        .col_expr(submissions::Column::Notes, Expr::value(clean_notes))
-        .col_expr(submissions::Column::Payload, Expr::value(payload_value))
+        .col_expr(submissions::Column::Notes, Expr::value(clean_notes.clone()))
+        .col_expr(
+            submissions::Column::Payload,
+            Expr::value(payload_value.clone()),
+        )
+        .col_expr(submissions::Column::Version, Expr::value(next_version))
         .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
         .filter(submissions::Column::Id.eq(&id))
-        .filter(submissions::Column::Status.eq(&old_status));
+        .filter(submissions::Column::Version.eq(existing.version))
+        .filter(submissions::Column::DeletedAt.is_null());
     if status_changed {
         update = update.col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)));
     }
@@ -2928,12 +3051,32 @@ async fn api_submission_update(
     if res.rows_affected == 0 {
         return Ok(api_error(
             StatusCode::CONFLICT,
-            "记录状态已被其他操作修改，请刷新后重试",
+            "记录已被其他操作并发修改，请刷新后重试",
         ));
     }
     if status_changed {
-        let delta = i64::from(status.as_str() == "new") - i64::from(old_status.as_str() == "new");
+        let delta = i64::from(status.as_str() == statuses::UNREAD)
+            - i64::from(old_status.as_str() == statuses::UNREAD);
         form_counters::adjust_pending(&tx, &existing.form_id, delta).await;
+        let mut after = existing.clone();
+        after.status = status.clone();
+        after.notes = clean_notes;
+        after.payload = payload_value;
+        after.version = next_version;
+        after.updated_at = now;
+        after.status_updated_at = Some(now);
+        events::record_status_change(
+            &tx,
+            &form,
+            &after,
+            &old_status,
+            &status,
+            EventActor::admin(admin.id.clone()),
+            body.reason.as_deref(),
+            0,
+        )
+        .await
+        .map_err(|e| Error::string(&e))?;
     }
     tx.commit().await?;
     cache::bump_form_results(&ctx, &existing.form_id).await;
@@ -2964,79 +3107,94 @@ async fn api_submission_update(
     ))
 }
 
-#[derive(Deserialize)]
-struct HookDecisionBody {
-    decision: String,
-}
-
-async fn api_submission_hook_action(
+async fn api_submission_archive(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<HookDecisionBody>,
 ) -> Result<Response> {
     let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
         Ok(pair) => pair,
         Err(resp) => return Ok(resp),
     };
-    let Some(submission) = submissions::Entity::find_by_id(id.clone())
+    let Some(existing) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
     else {
         return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
-    let Some(form_model) = forms::Entity::find_by_id(submission.form_id.clone())
+    if existing.deleted_at.is_some() {
+        return Ok(api_error(StatusCode::BAD_REQUEST, "已删除的记录无法归档"));
+    }
+    let Some(form) = forms::Entity::find_by_id(existing.form_id.clone())
         .one(&ctx.db)
         .await?
     else {
-        return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
+        return Ok(api_error(StatusCode::NOT_FOUND, "所属表单不存在"));
     };
-
-    let action = body.decision.trim();
-    let result = match action {
-        "approve" => {
-            hooks::manual_decision(
-                &ctx.db,
-                &form_model,
-                &submission,
-                "approved",
-                &ctx.config.server.host,
+    let old_status = existing.status.clone();
+    if old_status != statuses::ARCHIVED {
+        let now = Utc::now();
+        let next_ver = existing.version + 1;
+        let tx = ctx.db.begin().await?;
+        let res = submissions::Entity::update_many()
+            .col_expr(
+                submissions::Column::Status,
+                Expr::value(statuses::ARCHIVED.to_string()),
             )
-            .await
+            .col_expr(submissions::Column::Version, Expr::value(next_ver))
+            .col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)))
+            .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+            .filter(submissions::Column::Id.eq(&id))
+            .filter(submissions::Column::Version.eq(existing.version))
+            .filter(submissions::Column::DeletedAt.is_null())
+            .exec(&tx)
+            .await?;
+        if res.rows_affected == 0 {
+            return Ok(api_error(StatusCode::CONFLICT, "记录已被并发修改，请刷新后重试"));
         }
-        "reject" => {
-            hooks::manual_decision(
-                &ctx.db,
-                &form_model,
-                &submission,
-                "rejected",
-                &ctx.config.server.host,
-            )
-            .await
-        }
-        "retry" => hooks::retry_submission(&ctx.db, &form_model, &submission).await,
-        _ => return Ok(api_error(StatusCode::BAD_REQUEST, "无效的审核操作")),
-    };
-    if let Err(e) = result {
-        tracing::warn!(error = %e, submission = %id, "manual hook action failed");
-        return Ok(api_error(
-            StatusCode::BAD_REQUEST,
-            "审核操作失败，请稍后重试",
-        ));
+        let delta = -i64::from(old_status == statuses::UNREAD);
+        form_counters::adjust_pending(&tx, &existing.form_id, delta).await;
+        let mut after = existing.clone();
+        after.status = statuses::ARCHIVED.to_string();
+        after.version = next_ver;
+        after.updated_at = now;
+        after.status_updated_at = Some(now);
+        events::record_status_change(
+            &tx,
+            &form,
+            &after,
+            &old_status,
+            statuses::ARCHIVED,
+            EventActor::admin(admin.id.clone()),
+            None,
+            0,
+        )
+        .await
+        .map_err(|e| Error::string(&e))?;
+        tx.commit().await?;
+        cache::bump_form_results(&ctx, &existing.form_id).await;
+        audit(
+            &ctx,
+            &admin.id,
+            "archive",
+            "submission",
+            Some(&id),
+            Some(&format!("status: {old_status} -> archived")),
+        )
+        .await;
     }
-    cache::bump_form_results(&ctx, &submission.form_id).await;
-    audit(&ctx, &admin.id, action, "submission", Some(&id), None).await;
-
     let refreshed = submissions::Entity::find_by_id(id)
         .one(&ctx.db)
         .await?
-        .unwrap_or(submission);
+        .unwrap_or(existing);
     Ok(api_ok(
-        submission_detail_payload(&ctx, &refreshed, &form_model).await?,
+        submission_detail_payload(&ctx, &refreshed, &form).await?,
     ))
 }
 
+/// Stage 1 deletion: soft-delete (marks `deleted_at`, hides immediately, emits
+/// `submission.deleted`, keeps recovery window until purge).
 async fn api_submission_delete(
     State(ctx): State<AppContext>,
     jar: CookieJar,
@@ -3054,209 +3212,64 @@ async fn api_submission_delete(
         return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
     let form_id = existing.form_id.clone();
+    if existing.deleted_at.is_some() {
+        return Ok(api_ok(json!({ "ok": true, "form_id": form_id, "soft_deleted": true })));
+    }
+    let form = forms::Entity::find_by_id(form_id.clone())
+        .one(&ctx.db)
+        .await?;
+    let now = Utc::now();
+    let next_ver = existing.version + 1;
     let tx = ctx.db.begin().await?;
-    email_outbox::Entity::delete_many()
-        .filter(email_outbox::Column::SubmissionId.eq(&id))
+    let res = submissions::Entity::update_many()
+        .col_expr(submissions::Column::DeletedAt, Expr::value(Some(now)))
+        .col_expr(submissions::Column::Version, Expr::value(next_ver))
+        .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+        .filter(submissions::Column::Id.eq(&id))
+        .filter(submissions::Column::Version.eq(existing.version))
+        .filter(submissions::Column::DeletedAt.is_null())
         .exec(&tx)
         .await?;
-    hook_jobs::Entity::delete_many()
-        .filter(hook_jobs::Column::SubmissionId.eq(&id))
-        .exec(&tx)
-        .await?;
-    let deleted = submissions::Entity::delete_by_id(id.clone())
-        .exec(&tx)
-        .await?;
-    if deleted.rows_affected > 0 {
-        form_counters::on_submission_deleted(&tx, &form_id, existing.status == "new").await;
+    if res.rows_affected == 0 {
+        return Ok(api_error(StatusCode::CONFLICT, "记录已被并发修改，请刷新后重试"));
+    }
+    form_counters::on_submission_deleted(&tx, &form_id, existing.status == statuses::UNREAD).await;
+    if let Some(form_model) = form.as_ref() {
+        let mut after = existing.clone();
+        after.deleted_at = Some(now);
+        after.version = next_ver;
+        after.updated_at = now;
+        events::record(
+            &tx,
+            events::RecordEvent {
+                event_type: events::EVENT_SUBMISSION_DELETED,
+                form: form_model,
+                submission: &after,
+                from_status: Some(&existing.status),
+                to_status: None,
+                actor: EventActor::admin(admin.id.clone()),
+                reason: None,
+                chain_depth: 0,
+            },
+        )
+        .await
+        .map_err(|e| Error::string(&e))?;
     }
     tx.commit().await?;
-    cache::bump_form_results(&ctx, &existing.form_id).await;
-    audit(&ctx, &admin.id, "delete", "submission", Some(&id), None).await;
-    Ok(api_ok(json!({ "ok": true, "form_id": form_id })))
+    cache::bump_form_results(&ctx, &form_id).await;
+    audit(
+        &ctx,
+        &admin.id,
+        "soft_delete",
+        "submission",
+        Some(&id),
+        Some(&format!("form_id={form_id}")),
+    )
+    .await;
+    Ok(api_ok(json!({ "ok": true, "form_id": form_id, "soft_deleted": true })))
 }
 
-// ---------------------------------------------------------------------------
-// Operations: Hooks, Outbox, Audit
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize, Default)]
-struct PageQuery {
-    page: Option<u64>,
-    cursor: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct HooksPageQuery {
-    status: Option<String>,
-    page: Option<u64>,
-    cursor: Option<String>,
-}
-
-#[derive(FromQueryResult)]
-struct FormMetaRow {
-    id: String,
-    name: String,
-    slug: String,
-}
-
-#[derive(FromQueryResult)]
-struct AdminEmailRow {
-    id: String,
-    email: String,
-}
-
-async fn api_hooks_index(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    Query(query): Query<HooksPageQuery>,
-) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
-    let status_filter = query
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| {
-            [
-                "pending",
-                "running",
-                "approved",
-                "rejected",
-                "needs_review",
-                "error",
-                "skipped",
-            ]
-            .contains(s)
-        })
-        .unwrap_or("")
-        .to_string();
-
-    let mut q = hook_jobs::Entity::find();
-    if !status_filter.is_empty() {
-        q = q.filter(hook_jobs::Column::Status.eq(&status_filter));
-    }
-    let cursor_raw = query
-        .cursor
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let cursor_mode = cursor_raw.is_some();
-    if let Some(raw) = cursor_raw {
-        let Some((updated_at, id)) = cursor::decode(raw) else {
-            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
-        };
-        q = q.filter(
-            Condition::any()
-                .add(hook_jobs::Column::UpdatedAt.lt(updated_at))
-                .add(
-                    Condition::all()
-                        .add(hook_jobs::Column::UpdatedAt.eq(updated_at))
-                        .add(hook_jobs::Column::Id.lt(id)),
-                ),
-        );
-    }
-
-    let (rows, pagination, next_cursor) = if cursor_mode {
-        let mut rows = q
-            .order_by_desc(hook_jobs::Column::UpdatedAt)
-            .order_by_desc(hook_jobs::Column::Id)
-            .limit(PAGE_SIZE + 1)
-            .all(&ctx.db)
-            .await?;
-        let has_more = rows.len() as u64 > PAGE_SIZE;
-        if has_more {
-            rows.truncate(PAGE_SIZE as usize);
-        }
-        let next = if has_more {
-            rows.last()
-                .map(|job| cursor::encode(job.updated_at, &job.id))
-        } else {
-            None
-        };
-        (rows, Value::Null, next)
-    } else {
-        let total_count = q.clone().count(&ctx.db).await?;
-        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-        let rows = if total_count == 0 {
-            Vec::new()
-        } else {
-            q.order_by_desc(hook_jobs::Column::UpdatedAt)
-                .order_by_desc(hook_jobs::Column::Id)
-                .offset(offset)
-                .limit(PAGE_SIZE)
-                .all(&ctx.db)
-                .await?
-        };
-        let next = if page < total_pages {
-            rows.last()
-                .map(|row| cursor::encode(row.updated_at, &row.id))
-        } else {
-            None
-        };
-        (rows, pagination_json(page, total_pages, total_count), next)
-    };
-
-    let page_form_ids: Vec<String> = rows
-        .iter()
-        .map(|job| job.form_id.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let form_map: HashMap<String, (String, String)> = if page_form_ids.is_empty() {
-        HashMap::new()
-    } else {
-        forms::Entity::find()
-            .select_only()
-            .columns([forms::Column::Id, forms::Column::Name, forms::Column::Slug])
-            .filter(forms::Column::Id.is_in(page_form_ids))
-            .into_model::<FormMetaRow>()
-            .all(&ctx.db)
-            .await?
-            .into_iter()
-            .map(|f| (f.id, (f.name, f.slug)))
-            .collect()
-    };
-
-    let display_rows: Vec<Value> = rows
-        .into_iter()
-        .map(|job| {
-            let (form_name, form_slug) = form_map
-                .get(&job.form_id)
-                .cloned()
-                .unwrap_or_else(|| ("(已删除)".to_string(), String::new()));
-            let result = job.result.clone().unwrap_or(Value::Null);
-            let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
-            let can_retry = !matches!(job.status.as_str(), "approved" | "running");
-            json!({
-                "id": job.id,
-                "form_id": job.form_id,
-                "form_name": form_name,
-                "form_slug": form_slug,
-                "submission_id": job.submission_id,
-                "hook_id": job.hook_id,
-                "hook_type": job.hook_type,
-                "status": job.status,
-                "attempts": job.attempts,
-                "last_error": job.last_error,
-                "reason": reason,
-                "next_attempt_at": job.next_attempt_at,
-                "updated_at": job.updated_at,
-                "can_retry": can_retry,
-            })
-        })
-        .collect();
-
-    Ok(api_ok(json!({
-        "rows": display_rows,
-        "status_filter": status_filter,
-        "pagination": pagination,
-        "next_cursor": next_cursor,
-        "has_more": next_cursor.is_some(),
-    })))
-}
-
-async fn api_hook_job_retry(
+async fn api_submission_restore(
     State(ctx): State<AppContext>,
     jar: CookieJar,
     headers: HeaderMap,
@@ -3266,23 +3279,130 @@ async fn api_hook_job_retry(
         Ok(pair) => pair,
         Err(resp) => return Ok(resp),
     };
-    match hooks::retry_single_job(&ctx.db, &id).await {
-        Ok(true) => {
-            audit(&ctx, &admin.id, "retry", "hook_job", Some(&id), None).await;
-            Ok(api_ok(json!({ "ok": true })))
+    let Some(existing) = submissions::Entity::find_by_id(id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
+    };
+    let Some(form) = forms::Entity::find_by_id(existing.form_id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "所属表单不存在"));
+    };
+    if existing.deleted_at.is_some() {
+        let now = Utc::now();
+        let next_ver = existing.version + 1;
+        let tx = ctx.db.begin().await?;
+        let res = submissions::Entity::update_many()
+            .col_expr(
+                submissions::Column::DeletedAt,
+                Expr::value(Option::<chrono::DateTime<Utc>>::None),
+            )
+            .col_expr(submissions::Column::Version, Expr::value(next_ver))
+            .col_expr(submissions::Column::UpdatedAt, Expr::value(now))
+            .filter(submissions::Column::Id.eq(&id))
+            .filter(submissions::Column::Version.eq(existing.version))
+            .filter(submissions::Column::DeletedAt.is_not_null())
+            .exec(&tx)
+            .await?;
+        if res.rows_affected == 0 {
+            return Ok(api_error(StatusCode::CONFLICT, "记录已被并发修改，请刷新后重试"));
         }
-        Ok(false) => Ok(api_error(
-            StatusCode::NOT_FOUND,
-            "Hook 任务不存在或正在执行中",
-        )),
-        Err(e) => {
-            tracing::warn!(error = %e, job_id = %id, "failed to retry hook job");
-            Ok(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "重试失败，请稍后再试",
-            ))
-        }
+        form_counters::on_submission_restored(
+            &tx,
+            &existing.form_id,
+            existing.status == statuses::UNREAD,
+        )
+        .await;
+        tx.commit().await?;
+        cache::bump_form_results(&ctx, &existing.form_id).await;
+        audit(&ctx, &admin.id, "restore", "submission", Some(&id), None).await;
     }
+    let refreshed = submissions::Entity::find_by_id(id)
+        .one(&ctx.db)
+        .await?
+        .unwrap_or(existing);
+    Ok(api_ok(
+        submission_detail_payload(&ctx, &refreshed, &form).await?,
+    ))
+}
+
+/// Stage 2 deletion: permanent physical purge (requires `confirm=true`).
+async fn api_submission_purge(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<ConfirmQuery>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    if query.confirm != Some(true) {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "彻底清理提交记录必须传入 confirm=true 进行二次确认",
+        ));
+    }
+    let Some(existing) = submissions::Entity::find_by_id(id.clone())
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
+    };
+    let form_id = existing.form_id.clone();
+    let was_live = existing.deleted_at.is_none();
+    let tx = ctx.db.begin().await?;
+    email_outbox::Entity::delete_many()
+        .filter(email_outbox::Column::SubmissionId.eq(&id))
+        .exec(&tx)
+        .await?;
+    webhook_deliveries::Entity::delete_many()
+        .filter(webhook_deliveries::Column::SubmissionId.eq(&id))
+        .exec(&tx)
+        .await?;
+    submission_events::Entity::delete_many()
+        .filter(submission_events::Column::SubmissionId.eq(&id))
+        .exec(&tx)
+        .await?;
+    let purged = submissions::Entity::delete_by_id(id.clone())
+        .exec(&tx)
+        .await?;
+    if purged.rows_affected > 0 && was_live {
+        form_counters::on_submission_deleted(&tx, &form_id, existing.status == statuses::UNREAD)
+            .await;
+    }
+    tx.commit().await?;
+    cache::bump_form_results(&ctx, &form_id).await;
+    audit(
+        &ctx,
+        &admin.id,
+        "purge",
+        "submission",
+        Some(&id),
+        Some(&format!("tombstone: form_id={form_id}, status={}", existing.status)),
+    )
+    .await;
+    Ok(api_ok(json!({ "ok": true, "form_id": form_id, "purged": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Operations: Outbox, Audit
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct PageQuery {
+    page: Option<u64>,
+    cursor: Option<String>,
+}
+
+#[derive(FromQueryResult)]
+struct AdminEmailRow {
+    id: String,
+    email: String,
 }
 
 async fn api_outbox_index(
@@ -3508,13 +3628,13 @@ async fn api_audit_index(
                 .cloned()
                 .unwrap_or_else(|| log.admin_id.clone());
             let target_url = match (log.target_type.as_str(), log.target_id.as_deref()) {
-                ("form", Some(tid)) if log.action != "delete" => {
+                ("form", Some(tid)) if !matches!(log.action.as_str(), "delete" | "purge") => {
                     Some(format!("/admin/forms/{tid}"))
                 }
-                ("form_group", Some(tid)) if log.action != "delete" => {
+                ("form_group", Some(tid)) if !matches!(log.action.as_str(), "delete" | "purge") => {
                     Some(format!("/admin/form-groups/{tid}"))
                 }
-                ("submission", Some(tid)) if log.action != "delete" => {
+                ("submission", Some(tid)) if !matches!(log.action.as_str(), "delete" | "purge") => {
                     Some(format!("/admin/submissions/{tid}"))
                 }
                 _ => None,

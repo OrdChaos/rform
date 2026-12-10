@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::models::{form_groups, forms, submissions};
 use crate::services::{
-    api_tokens, cache, challenge, cursor, email, form_counters, hooks, ratelimit, schema,
+    api_tokens, cache, challenge, cursor, events, form_counters, ratelimit, schema,
     settings::FormSettings, statuses,
 };
 
@@ -282,7 +282,13 @@ async fn results_inner(
     let status_views = statuses::views(&settings);
     let visible_statuses: Vec<String> = status_views
         .iter()
-        .filter(|status| authenticated || status.public)
+        .filter(|status| {
+            if authenticated {
+                status.admin_read
+            } else {
+                status.public_read
+            }
+        })
         .map(|status| status.key.clone())
         .collect();
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
@@ -336,7 +342,13 @@ async fn results_inner(
     }
     let exposed_statuses: Vec<&statuses::StatusView> = status_views
         .iter()
-        .filter(|status| authenticated || status.public)
+        .filter(|status| {
+            if authenticated {
+                status.admin_read
+            } else {
+                status.public_read
+            }
+        })
         .collect();
 
     let status_filter = query.status.unwrap_or_default().trim().to_string();
@@ -383,6 +395,7 @@ async fn results_inner(
 
     let mut base = submissions::Entity::find()
         .filter(submissions::Column::FormId.eq(form.id.clone()))
+        .filter(submissions::Column::DeletedAt.is_null())
         .filter(submissions::Column::Status.is_in(visible_statuses));
     if !status_filter.is_empty() {
         base = base.filter(submissions::Column::Status.eq(status_filter));
@@ -603,7 +616,7 @@ async fn form_meta_inner(
         "public_results": settings.public_results,
         "statuses": statuses::views(&settings)
             .into_iter()
-            .filter(|status| status.public)
+            .filter(|status| status.public_read)
             .collect::<Vec<_>>(),
         "challenge": challenge,
     });
@@ -826,8 +839,6 @@ async fn submit_inner(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.chars().take(512).collect::<String>());
-    let has_hooks = settings.enabled_hooks().next().is_some();
-    let hook_status = if has_hooks { "pending" } else { "none" };
     let submitter_hash = match submitter_token(headers) {
         Ok(token) => token.map(|t| crate::services::auth::hash_token(&t)),
         Err(()) => {
@@ -840,66 +851,46 @@ async fn submit_inner(
         }
     };
 
-    let model = submissions::ActiveModel {
-        id: Set(id.clone()),
-        form_id: Set(form.id.clone()),
-        payload: Set(Value::Object(sanitized.clone())),
-        ip: Set(Some(ip)),
-        user_agent: Set(user_agent),
-        status: Set("new".to_string()),
-        notes: Set(None),
-        hook_status: Set(hook_status.to_string()),
-        created_at: Set(now),
-        updated_at: Set(now),
-        group_id: Set(form.group_id.clone()),
-        submitter_hash: Set(submitter_hash),
-        status_updated_at: Set(Some(now)),
+    let sub_model = submissions::Model {
+        id: id.clone(),
+        form_id: form.id.clone(),
+        payload: Value::Object(sanitized.clone()),
+        ip: Some(ip),
+        user_agent,
+        status: statuses::UNREAD.to_string(),
+        notes: None,
+        created_at: now,
+        updated_at: now,
+        group_id: form.group_id.clone(),
+        submitter_hash,
+        status_updated_at: Some(now),
+        deleted_at: None,
+        version: 1,
     };
+    let active: submissions::ActiveModel = sub_model.clone().into();
     let tx = ctx.db.begin().await?;
-    submissions::Entity::insert(model).exec(&tx).await?;
+    submissions::Entity::insert(active).exec(&tx).await?;
     form_counters::on_submission_created(&tx, &form.id, true, now).await;
+    events::record(
+        &tx,
+        events::RecordEvent {
+            event_type: events::EVENT_SUBMISSION_CREATED,
+            form: &form,
+            submission: &sub_model,
+            from_status: None,
+            to_status: Some(statuses::UNREAD),
+            actor: events::EventActor::public(),
+            reason: None,
+            chain_depth: 0,
+        },
+    )
+    .await
+    .map_err(|e| Error::string(&e))?;
     tx.commit().await?;
     // New submissions always start in the non-public "new" status, so anonymous
-    // public results cannot change until an admin or hook updates status.
-
-    if has_hooks {
-        let hook_res: std::result::Result<(), String> = async {
-            let hook_tx = ctx.db.begin().await.map_err(|e| e.to_string())?;
-            hooks::enqueue_for_submission(&hook_tx, &form, &id).await?;
-            hook_tx.commit().await.map_err(|e| e.to_string())?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = hook_res {
-            tracing::warn!(error = %e, submission = %id, "could not enqueue hook jobs");
-            let mut active: submissions::ActiveModel = submissions::Entity::find_by_id(id.clone())
-                .one(&ctx.db)
-                .await?
-                .ok_or_else(|| Error::InternalServerError)?
-                .into();
-            active.hook_status = Set("error".to_string());
-            active.updated_at = Set(Utc::now());
-            active.update(&ctx.db).await?;
-        }
-    } else {
-        let app_url = std::env::var("APP_URL").unwrap_or_else(|_| ctx.config.server.host.clone());
-        if let Err(e) = email::enqueue(
-            &ctx.db,
-            email::EnqueueEmail {
-                form_name: &form.name,
-                form_id: &form.id,
-                submission_id: &id,
-                recipients: &settings.notify_emails,
-                schema: Some(&form_schema),
-                payload: &sanitized,
-                app_url: &app_url,
-            },
-        )
-        .await
-        {
-            tracing::warn!(error = %e, "could not enqueue notification email");
-        }
-    }
+    // public results cannot change until an admin or webhook updates status.
+    // All automation (emails, HTTP calls, status changes) runs asynchronously
+    // via the transactional submission_events -> webhook pipeline.
 
     if wants_redirect(content_type, headers, &settings.success_redirect_url) {
         return Ok(Redirect::to(&settings.success_redirect_url).into_response());
@@ -1003,9 +994,21 @@ async fn mine_inner(
     };
     let hash = crate::services::auth::hash_token(&token);
 
+    let settings = FormSettings::from_value(&form.settings);
+    let author_statuses: Vec<String> = statuses::views(&settings)
+        .into_iter()
+        .filter(|s| s.author_read)
+        .map(|s| s.key)
+        .collect();
+    if author_statuses.is_empty() {
+        return empty();
+    }
+
     let mut base = submissions::Entity::find()
         .filter(submissions::Column::FormId.eq(form.id.clone()))
-        .filter(submissions::Column::SubmitterHash.eq(hash));
+        .filter(submissions::Column::SubmitterHash.eq(hash))
+        .filter(submissions::Column::DeletedAt.is_null())
+        .filter(submissions::Column::Status.is_in(author_statuses));
     if let Some((last_created_at, last_id)) = cursor_pos {
         base = base.filter(
             Condition::any()
@@ -1102,7 +1105,6 @@ async fn mine_inner(
         )
     };
 
-    let settings = FormSettings::from_value(&form.settings);
     let form_schema = schema::parse_schema(&form.schema).ok();
     let items: Vec<Value> = rows
         .into_iter()

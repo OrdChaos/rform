@@ -244,7 +244,7 @@ fn form_settings_parse_failure_falls_back_to_safe_defaults() {
         "public_results": true
     }));
     assert!(!settings.public_results);
-    assert!(settings.hooks.is_empty());
+    assert_eq!(settings.statuses.len(), 2);
 }
 
 #[test]
