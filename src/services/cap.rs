@@ -4,8 +4,6 @@ use std::time::Duration;
 use serde_json::json;
 
 const MAX_CAP_RESPONSE_BYTES: usize = 16 * 1024;
-const MAX_CAP_PROXY_REQ_BYTES: usize = 16 * 1024;
-const MAX_CAP_PROXY_RESP_BYTES: usize = 64 * 1024;
 
 fn http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -65,6 +63,66 @@ pub fn public_endpoint() -> Option<String> {
     parsed.set_query(None);
     parsed.set_fragment(None);
     Some(parsed.to_string())
+}
+
+/// Derives the normalized origin (`scheme://host[:port]`) of the configured Cap
+/// server for strictly scoped CSP `connect-src` allowlisting.
+pub fn public_origin() -> Option<String> {
+    let endpoint = public_endpoint()?;
+    let parsed = url::Url::parse(&endpoint).ok()?;
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let origin = match parsed.port() {
+        Some(port) => format!("{scheme}://{}:{port}", host.to_ascii_lowercase()),
+        None => format!("{scheme}://{}", host.to_ascii_lowercase()),
+    };
+    if origin
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
+    {
+        return None;
+    }
+    Some(origin)
+}
+
+/// Safely appends a validated Cap origin to a CSP header's `connect-src` directive.
+pub fn append_csp_connect_src(csp: &str, origin: &str) -> String {
+    let origin = origin.trim();
+    if origin.is_empty()
+        || origin
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
+    {
+        return csp.to_string();
+    }
+    let mut directives: Vec<String> = csp
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let mut updated = false;
+    for dir in &mut directives {
+        if dir
+            .split_whitespace()
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("connect-src"))
+        {
+            if !dir.split_whitespace().skip(1).any(|tok| tok == origin) {
+                dir.push(' ');
+                dir.push_str(origin);
+            }
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        directives.push(format!("connect-src 'self' {origin}"));
+    }
+    directives.join("; ")
 }
 
 pub fn sitekey() -> Option<String> {
@@ -230,103 +288,6 @@ pub async fn verify(token: &str) -> bool {
     matches!(verify_detailed(token).await, CapVerifyResult::Valid)
 }
 
-#[derive(Debug)]
-pub enum ProxyError {
-    BadRequest(String),
-    UpstreamUnavailable(String),
-}
-
-/// Proxies `<cap-widget>` public `/challenge` or `/redeem` requests to the
-/// configured Cap server derived strictly from `CAP_VERIFY_URL`.
-/// Never attaches `CAP_SECRET`, validates client JSON before forwarding, and
-/// validates upstream JSON before returning so upstream HTML/stack traces never leak.
-pub async fn proxy_widget_request(
-    action: &str,
-    request_body: &[u8],
-) -> Result<(u16, serde_json::Value), ProxyError> {
-    if !matches!(action, "challenge" | "redeem") {
-        return Err(ProxyError::BadRequest("unsupported Cap action".to_string()));
-    }
-    if request_body.len() > MAX_CAP_PROXY_REQ_BYTES {
-        return Err(ProxyError::BadRequest("request body too large".to_string()));
-    }
-
-    // Validate request payload before touching the upstream Cap server.
-    let forward_json: serde_json::Value = if action == "challenge" {
-        if !request_body.is_empty() {
-            let parsed: serde_json::Value = serde_json::from_slice(request_body)
-                .map_err(|_| ProxyError::BadRequest("invalid JSON body".to_string()))?;
-            if !parsed.is_object() {
-                return Err(ProxyError::BadRequest(
-                    "request body must be a JSON object".to_string(),
-                ));
-            }
-        }
-        json!({})
-    } else {
-        let parsed: serde_json::Value = serde_json::from_slice(request_body)
-            .map_err(|_| ProxyError::BadRequest("invalid JSON body".to_string()))?;
-        let Some(obj) = parsed.as_object() else {
-            return Err(ProxyError::BadRequest(
-                "request body must be a JSON object".to_string(),
-            ));
-        };
-        if obj.contains_key("secret") {
-            return Err(ProxyError::BadRequest(
-                "unexpected secret field in redeem request".to_string(),
-            ));
-        }
-        parsed
-    };
-
-    let Some(base) = public_endpoint() else {
-        return Err(ProxyError::UpstreamUnavailable(
-            config_error().unwrap_or_else(|| "Cap public endpoint is not configured".to_string()),
-        ));
-    };
-    let target = format!("{base}{action}");
-    let url = validate_verify_url(&target).map_err(ProxyError::UpstreamUnavailable)?;
-    let client = http_client().map_err(ProxyError::UpstreamUnavailable)?;
-
-    let body_bytes = serde_json::to_vec(&forward_json)
-        .map_err(|e| ProxyError::BadRequest(format!("serialize failed: {e}")))?;
-
-    let response = client
-        .post(url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body_bytes)
-        .send()
-        .await
-        .map_err(|e| ProxyError::UpstreamUnavailable(format!("upstream request failed: {e}")))?;
-
-    let status = response.status();
-    if status.is_redirection() || status.is_server_error() {
-        return Err(ProxyError::UpstreamUnavailable(format!(
-            "upstream returned status {status}"
-        )));
-    }
-    let bytes = read_limited_body(response, MAX_CAP_PROXY_RESP_BYTES)
-        .await
-        .map_err(|e| ProxyError::UpstreamUnavailable(format!("upstream body read failed: {e}")))?;
-    let parsed_resp: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| ProxyError::UpstreamUnavailable("upstream returned non-JSON".to_string()))?;
-    if !parsed_resp.is_object() {
-        return Err(ProxyError::UpstreamUnavailable(
-            "upstream returned non-object JSON".to_string(),
-        ));
-    }
-
-    if status.is_success() {
-        Ok((200, parsed_resp))
-    } else {
-        // Normalize 4xx client errors from Cap without forwarding arbitrary upstream internals.
-        Ok((
-            400,
-            json!({ "success": false, "error": "verification_failed" }),
-        ))
-    }
-}
-
 pub fn env_bool(name: &str, default: bool) -> bool {
     std::env::var(name)
         .ok()
@@ -341,7 +302,7 @@ pub fn env_bool(name: &str, default: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_sitekey_from_url;
+    use super::{append_csp_connect_src, extract_sitekey_from_url};
 
     #[test]
     fn sitekey_extracted_from_standard_and_prefixed_urls() {
@@ -357,6 +318,31 @@ mod tests {
         assert_eq!(
             extract_sitekey_from_url("https://verify.example.com/siteverify"),
             None
+        );
+    }
+
+    #[test]
+    fn append_csp_connect_src_updates_safely_and_blocks_injection() {
+        let base = "default-src 'self'; connect-src 'self'; script-src 'self'";
+        let updated = append_csp_connect_src(base, "https://cap.example.com");
+        assert_eq!(
+            updated,
+            "default-src 'self'; connect-src 'self' https://cap.example.com; script-src 'self'"
+        );
+        // Idempotent when already present
+        assert_eq!(
+            append_csp_connect_src(&updated, "https://cap.example.com"),
+            updated
+        );
+        // Rejects CSP directive injection attempts
+        assert_eq!(
+            append_csp_connect_src(base, "https://cap.example.com; script-src *"),
+            base
+        );
+        // Appends new directive if connect-src was absent
+        assert_eq!(
+            append_csp_connect_src("default-src 'self'", "https://cap.example.com"),
+            "default-src 'self'; connect-src 'self' https://cap.example.com"
         );
     }
 }

@@ -781,8 +781,6 @@ pub fn routes() -> Routes {
         .get("/favicon.svg", spa_favicon)
         // Dynamic Admin JSON API (scoped Path=/api/admin HttpOnly cookie)
         .get("/api/admin/login-config", api_login_config)
-        .post("/api/admin/login-cap/challenge", api_login_cap_challenge)
-        .post("/api/admin/login-cap/redeem", api_login_cap_redeem)
         .get("/api/admin/me", api_me)
         .post("/api/admin/login", api_login)
         .post("/api/admin/logout", api_logout)
@@ -1174,96 +1172,20 @@ async fn api_login_config(
         ));
     }
     let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
-    // Public login-config never leaks internal CAP_VERIFY_URL / cap_endpoint or
-    // detailed server-side error strings; those are only visible to signed-in admins
-    // on GET /api/admin/security-settings.
+    // Public login-config exposes the same public Cap endpoint used by public forms
+    // only when admin login Cap is enabled & configured, and never leaks CAP_SECRET
+    // or raw server-side error details.
+    let cap_endpoint = if status.enabled && status.cap_configured {
+        status.cap_endpoint.unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(api_ok(json!({
         "cap_enabled": status.enabled,
         "sitekey": status.sitekey.unwrap_or_default(),
+        "cap_endpoint": cap_endpoint,
         "cap_configured": status.cap_configured,
     })))
-}
-
-async fn proxy_admin_login_cap(
-    ctx: &AppContext,
-    headers: &HeaderMap,
-    remote: RemoteIP,
-    action: &str,
-    body: Bytes,
-) -> Result<Response> {
-    if !same_origin_ok(ctx, headers) {
-        return Ok(api_error(StatusCode::FORBIDDEN, "跨站请求被拒绝"));
-    }
-    let global_limit = std::env::var("LOGIN_GLOBAL_PER_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(300);
-    if !ratelimit::allow("login_cap:global", global_limit, StdDuration::from_secs(60)) {
-        return Ok(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "验证服务繁忙，请稍后再试",
-        ));
-    }
-    let ip = ratelimit::client_ip(headers, remote);
-    if !ratelimit::allow(
-        &format!("login_cap:ip:{ip}"),
-        30,
-        StdDuration::from_secs(60),
-    ) {
-        return Ok(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "验证请求过于频繁，请稍后再试",
-        ));
-    }
-    let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
-    if !status.enabled {
-        return Ok(api_error(StatusCode::NOT_FOUND, "管理员登录 Cap 未启用"));
-    }
-    if !status.cap_configured {
-        tracing::error!(
-            detail = ?status.config_error,
-            "admin login Cap proxy rejected request: Cap misconfigured"
-        );
-        return Ok(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Cap 验证服务未就绪，请检查服务端配置",
-        ));
-    }
-    match cap::proxy_widget_request(action, &body).await {
-        Ok((code, json_body)) => {
-            let status_code = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-            Ok(json_response(status_code, json_body))
-        }
-        Err(cap::ProxyError::BadRequest(_)) => {
-            Ok(api_error(StatusCode::BAD_REQUEST, "无效的验证请求载荷"))
-        }
-        Err(cap::ProxyError::UpstreamUnavailable(e)) => {
-            tracing::warn!(error = %e, action, "admin login Cap proxy upstream unavailable");
-            Ok(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Cap 验证服务暂时不可用，请稍后重试",
-            ))
-        }
-    }
-}
-
-async fn api_login_cap_challenge(
-    State(ctx): State<AppContext>,
-    headers: HeaderMap,
-    remote: RemoteIP,
-    body: Bytes,
-) -> Result<Response> {
-    proxy_admin_login_cap(&ctx, &headers, remote, "challenge", body).await
-}
-
-async fn api_login_cap_redeem(
-    State(ctx): State<AppContext>,
-    headers: HeaderMap,
-    remote: RemoteIP,
-    body: Bytes,
-) -> Result<Response> {
-    proxy_admin_login_cap(&ctx, &headers, remote, "redeem", body).await
 }
 
 // Auth & Account

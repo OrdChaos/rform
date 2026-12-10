@@ -42,7 +42,8 @@ export function LoginPage() {
   }
 
   const capRequired = Boolean(loginConfig?.cap_enabled || needCaptcha);
-  const capConfigured = loginConfig ? loginConfig.cap_configured : true;
+  const capEndpoint = loginConfig?.cap_endpoint?.trim() ?? '';
+  const capConfigured = Boolean(loginConfig ? loginConfig.cap_configured && capEndpoint : true);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -130,11 +131,11 @@ export function LoginPage() {
               onChange={(e) => setPassword(e.target.value)}
             />
           </div>
-          {capRequired && capConfigured && (
+          {capRequired && capConfigured && capEndpoint && (
             <div className="field">
               <label>人机验证</label>
               <CapWidget
-                apiEndpoint="/api/admin/login-cap/"
+                apiEndpoint={capEndpoint}
                 resetSeq={capResetSeq}
                 onVerify={(token) => {
                   setChallengeToken(token);

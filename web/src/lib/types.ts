@@ -250,6 +250,7 @@ export interface ApiTokensResponse {
 export interface LoginConfigResponse {
   cap_enabled: boolean;
   sitekey: string;
+  cap_endpoint: string;
   cap_configured: boolean;
 }
 

@@ -31,6 +31,7 @@ impl ChallengeProvider for CapProvider {
             "provider": "cap",
             "available": self.available(),
             "sitekey": cap::sitekey(),
+            "endpoint": cap::public_endpoint(),
         })
     }
 

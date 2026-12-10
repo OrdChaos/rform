@@ -56,6 +56,18 @@ impl Hooks for App {
         if cache_disabled || empty_redis_url {
             config.cache = loco_rs::config::CacheConfig::Null;
         }
+        // Dynamically allowlist only the configured Cap origin in CSP `connect-src`
+        // so the admin login `<cap-widget>` can talk directly to the same public Cap
+        // endpoint used by public forms without weakening CSP with wildcards.
+        if let Some(cap_origin) = crate::services::cap::public_origin() {
+            if let Some(sh) = config.server.middlewares.secure_headers.as_mut() {
+                if let Some(overrides) = sh.overrides.as_mut() {
+                    if let Some(csp) = overrides.get_mut("Content-Security-Policy") {
+                        *csp = crate::services::cap::append_csp_connect_src(csp, &cap_origin);
+                    }
+                }
+            }
+        }
         create_app::<Self, Migrator>(mode, environment, config).await
     }
 
