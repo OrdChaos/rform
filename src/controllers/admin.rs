@@ -171,34 +171,25 @@ async fn serve_file(path: PathBuf, cache_control: &'static str, headers: &Header
     }
 }
 
-async fn spa_index(headers: HeaderMap) -> Response {
+async fn spa_index(_headers: HeaderMap) -> Response {
     let index_path = static_dir().join("index.html");
-    let etag = tokio::fs::metadata(&index_path)
-        .await
-        .ok()
-        .and_then(|meta| etag_from_meta(&meta));
-    if let Some(tag) = etag.as_deref() {
-        if if_none_match_hit(&headers, tag) {
-            let mut resp = StatusCode::NOT_MODIFIED.into_response();
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            if let Ok(val) = HeaderValue::from_str(tag) {
-                resp.headers_mut().insert(header::ETAG, val);
-            }
-            return resp;
-        }
-    }
     match tokio::fs::read(&index_path).await {
         Ok(bytes) => {
-            let mut resp = (StatusCode::OK, bytes).into_response();
+            // Cap's instrumentation frame is a `srcdoc` iframe. Its inline
+            // script inherits this document's CSP, so the nonce must be fresh
+            // for every response and present both in the HTML and the header.
+            let nonce = Uuid::new_v4().simple().to_string();
+            let html = inject_cap_nonce(&bytes, &nonce);
+            let mut resp = (StatusCode::OK, html).into_response();
             resp.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
             );
             resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            if let Some(tag) = etag.as_deref().and_then(|t| HeaderValue::from_str(t).ok()) {
-                resp.headers_mut().insert(header::ETAG, tag);
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Ok(value) = HeaderValue::from_str(&cap::csp_policy(Some(&nonce))) {
+                resp.headers_mut()
+                    .insert(header::CONTENT_SECURITY_POLICY, value);
             }
             resp
         }
@@ -207,6 +198,23 @@ async fn spa_index(headers: HeaderMap) -> Response {
             "Admin frontend assets are not built yet. Run `npm run build` in `web/`.",
         )
             .into_response(),
+    }
+}
+
+fn inject_cap_nonce(html: &[u8], nonce: &str) -> Vec<u8> {
+    let html = String::from_utf8_lossy(html);
+    let script = format!(
+        "<script nonce=\"{nonce}\">window.CAP_SCRIPT_NONCE=\"{nonce}\";\
+         window.CAP_CSS_NONCE=\"{nonce}\";</script>"
+    );
+    if let Some(pos) = html.find("</head>") {
+        let mut out = String::with_capacity(html.len() + script.len());
+        out.push_str(&html[..pos]);
+        out.push_str(&script);
+        out.push_str(&html[pos..]);
+        out.into_bytes()
+    } else {
+        format!("{html}{script}").into_bytes()
     }
 }
 
@@ -4065,7 +4073,8 @@ async fn api_audit_index(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_snippets, csv_escape_cell, next_uuid_prefix_upper, sanitize_static_rel_path, FieldDto,
+        build_snippets, csv_escape_cell, inject_cap_nonce, next_uuid_prefix_upper,
+        sanitize_static_rel_path, FieldDto,
     };
     use crate::services::settings::FormSettings;
     use serde_json::Value;
@@ -4143,6 +4152,15 @@ mod tests {
             Some("12345678g")
         );
         assert!(next_uuid_prefix_upper("").is_none());
+    }
+
+    #[test]
+    fn cap_nonce_is_injected_before_head_close_and_marks_both_globals() {
+        let html = b"<!doctype html><html><head><title>x</title></head><body></body></html>";
+        let out = String::from_utf8(inject_cap_nonce(html, "abc123")).unwrap();
+        assert!(out.contains(
+            "<script nonce=\"abc123\">window.CAP_SCRIPT_NONCE=\"abc123\";window.CAP_CSS_NONCE=\"abc123\";</script></head>"
+        ));
     }
 
     #[test]

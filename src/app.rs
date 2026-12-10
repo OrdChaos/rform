@@ -22,6 +22,44 @@ const MIN_PASSWORD_LEN: usize = 12;
 
 pub struct App;
 
+fn apply_runtime_config(config: &mut Config) {
+    let cache_disabled = std::env::var("CACHE_ENABLED")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(false);
+    let empty_redis_url = std::env::var("REDIS_URL")
+        .ok()
+        .is_some_and(|v| v.trim().is_empty());
+    if cache_disabled || empty_redis_url {
+        config.cache = loco_rs::config::CacheConfig::Null;
+    }
+}
+
+async fn csp_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    if !response
+        .headers()
+        .contains_key(axum::http::header::CONTENT_SECURITY_POLICY)
+    {
+        if let Ok(value) =
+            axum::http::HeaderValue::from_str(&crate::services::cap::csp_policy(None))
+        {
+            response
+                .headers_mut()
+                .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+        }
+    }
+    response
+}
+
 fn read_bootstrap_password() -> String {
     secret::read_secret("ADMIN_PASSWORD").unwrap_or_default()
 }
@@ -36,39 +74,29 @@ impl Hooks for App {
         format!("{} ({})", env!("CARGO_PKG_VERSION"), "dev")
     }
 
+    async fn load_config(env: &Environment) -> Result<Config> {
+        let mut config = env.load()?;
+        apply_runtime_config(&mut config);
+        Ok(config)
+    }
+
     async fn boot(
         mode: StartMode,
         environment: &Environment,
         mut config: Config,
     ) -> Result<BootResult> {
-        let cache_disabled = std::env::var("CACHE_ENABLED")
-            .ok()
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            })
-            .unwrap_or(false);
-        let empty_redis_url = std::env::var("REDIS_URL")
-            .ok()
-            .is_some_and(|v| v.trim().is_empty());
-        if cache_disabled || empty_redis_url {
-            config.cache = loco_rs::config::CacheConfig::Null;
-        }
-        // Dynamically allowlist only the configured Cap origin in CSP `connect-src`
-        // so the admin login `<cap-widget>` can talk directly to the same public Cap
-        // endpoint used by public forms without weakening CSP with wildcards.
-        if let Some(cap_origin) = crate::services::cap::public_origin() {
-            if let Some(sh) = config.server.middlewares.secure_headers.as_mut() {
-                if let Some(overrides) = sh.overrides.as_mut() {
-                    if let Some(csp) = overrides.get_mut("Content-Security-Policy") {
-                        *csp = crate::services::cap::append_csp_connect_src(csp, &cap_origin);
-                    }
-                }
-            }
-        }
+        // Tests and embedders may call `boot` without going through
+        // `load_config`; keep the same runtime overrides in both paths.
+        apply_runtime_config(&mut config);
         create_app::<Self, Migrator>(mode, environment, config).await
+    }
+
+    async fn after_routes(router: axum::Router, _ctx: &AppContext) -> Result<axum::Router> {
+        // Loco's secure_headers middleware is static, while Cap needs a fresh
+        // CSP nonce for its `srcdoc` instrumentation frame on every admin page
+        // response. The base policy is applied here; the admin HTML handler
+        // replaces it with a nonce-bearing policy.
+        Ok(router.layer(axum::middleware::from_fn(csp_headers)))
     }
 
     fn routes(_ctx: &AppContext) -> AppRoutes {

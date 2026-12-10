@@ -13,9 +13,8 @@ server:
   middlewares:
     secure_headers:
       enable: true
-      preset: github
+      preset: empty
       overrides:
-        "Content-Security-Policy": "default-src 'self'; connect-src 'self'; font-src 'self' data:; img-src 'self' data:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'sha256-/LPaC0EvLjMDBG5fklnTrRLANUtULJJw4EpAfdyynYo='; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
         "Referrer-Policy": "same-origin"
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
     remote_ip:

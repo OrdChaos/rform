@@ -125,6 +125,38 @@ pub fn append_csp_connect_src(csp: &str, origin: &str) -> String {
     directives.join("; ")
 }
 
+/// Builds the application Content-Security-Policy.
+///
+/// `nonce` is set only for the admin HTML document. It lets the Cap widget's
+/// `srcdoc` instrumentation frame run its nonce-marked inline script while
+/// keeping `script-src` free of `'unsafe-inline'`.
+pub fn csp_policy(nonce: Option<&str>) -> String {
+    let mut connect_src = "'self'".to_string();
+    let mut frame_src = "'self'".to_string();
+    if let Some(origin) = public_origin() {
+        connect_src.push(' ');
+        connect_src.push_str(&origin);
+        frame_src.push(' ');
+        frame_src.push_str(&origin);
+    }
+
+    let valid_nonce =
+        nonce.filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let script_nonce = valid_nonce
+        .map(|value| format!(" 'nonce-{value}'"))
+        .unwrap_or_default();
+    let style_nonce = script_nonce.clone();
+
+    format!(
+        "default-src 'self'; connect-src {connect_src}; font-src 'self' data:; \
+         img-src 'self' data:; object-src 'none'; \
+         script-src 'self' 'wasm-unsafe-eval'{script_nonce}; \
+         worker-src 'self' blob:; \
+         style-src 'self' 'sha256-/LPaC0EvLjMDBG5fklnTrRLANUtULJJw4EpAfdyynYo='{style_nonce}; \
+         form-action 'self'; frame-src {frame_src}; frame-ancestors 'none'; base-uri 'self'"
+    )
+}
+
 pub fn sitekey() -> Option<String> {
     if let Ok(value) = std::env::var("CAP_SITEKEY") {
         let trimmed = value.trim();
@@ -302,7 +334,7 @@ pub fn env_bool(name: &str, default: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_csp_connect_src, extract_sitekey_from_url};
+    use super::{append_csp_connect_src, csp_policy, extract_sitekey_from_url};
 
     #[test]
     fn sitekey_extracted_from_standard_and_prefixed_urls() {
@@ -319,6 +351,16 @@ mod tests {
             extract_sitekey_from_url("https://verify.example.com/siteverify"),
             None
         );
+    }
+
+    #[test]
+    fn csp_policy_allows_cap_frame_and_nonce_without_unsafe_inline() {
+        let policy = csp_policy(Some("abc123"));
+        assert!(policy.contains("frame-src 'self'"));
+        assert!(policy.contains("'nonce-abc123'"));
+        assert!(policy.contains("connect-src 'self'"));
+        assert!(!policy.contains("'unsafe-inline'"));
+        assert!(!csp_policy(Some("bad nonce")).contains("nonce-"));
     }
 
     #[test]
