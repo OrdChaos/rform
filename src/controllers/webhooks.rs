@@ -25,8 +25,8 @@ use crate::controllers::admin::{
     require_mutation_auth,
 };
 use crate::models::{
-    form_groups, forms, submission_events, webhook_actions, webhook_deliveries, webhook_endpoints,
-    webhook_templates,
+    form_groups, forms, pre_hook_runs, submission_events, webhook_actions, webhook_deliveries,
+    webhook_endpoints, webhook_templates,
 };
 use crate::services::auth::random_hex;
 use crate::services::cursor;
@@ -59,6 +59,7 @@ pub fn routes() -> Routes {
             "/api/admin/webhook-deliveries/{id}/retry",
             api_delivery_retry,
         )
+        .get("/api/admin/pre-hook-runs", api_pre_hook_runs_index)
         .get("/api/admin/events", api_events_index)
         .layer(DefaultBodyLimit::max(WEBHOOK_MAX_BODY))
 }
@@ -67,6 +68,7 @@ pub fn routes() -> Routes {
 struct WebhooksQuery {
     form_id: Option<String>,
     group_id: Option<String>,
+    phase: Option<String>,
 }
 
 async fn api_webhooks_index(
@@ -95,11 +97,27 @@ async fn api_webhooks_index(
     {
         q = q.filter(webhook_endpoints::Column::GroupId.eq(gid));
     }
-    let endpoints = q
-        .order_by_desc(webhook_endpoints::Column::CreatedAt)
-        .limit(200)
-        .all(&ctx.db)
-        .await?;
+    let phase_filter = query
+        .phase
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| webhooks::ALL_PHASES.contains(v));
+    if let Some(ph) = phase_filter {
+        q = q.filter(webhook_endpoints::Column::Phase.eq(ph));
+    }
+    let endpoints = if phase_filter == Some(webhooks::PHASE_BEFORE_SUBMISSION_CREATE) {
+        q.order_by_asc(webhook_endpoints::Column::Position)
+            .order_by_asc(webhook_endpoints::Column::CreatedAt)
+            .order_by_asc(webhook_endpoints::Column::Id)
+            .limit(200)
+            .all(&ctx.db)
+            .await?
+    } else {
+        q.order_by_desc(webhook_endpoints::Column::CreatedAt)
+            .limit(200)
+            .all(&ctx.db)
+            .await?
+    };
 
     let endpoint_ids: Vec<String> = endpoints.iter().map(|e| e.id.clone()).collect();
     let mut actions_by_ep: HashMap<String, Vec<webhook_actions::Model>> = HashMap::new();
@@ -127,8 +145,10 @@ async fn api_webhooks_index(
 
     Ok(api_ok(json!({
         "webhooks": items,
+        "available_phases": webhooks::ALL_PHASES,
         "available_events": events::ALL_EVENT_TYPES,
         "available_actions": webhooks::ALL_ACTION_TYPES,
+        "pre_hook_actions": webhooks::PRE_HOOK_ACTION_TYPES,
         "available_permissions": webhooks::ALL_PERMISSIONS,
     })))
 }
@@ -233,6 +253,8 @@ async fn api_webhook_create(
         name: body.name,
         form_id: body.form_id,
         group_id: body.group_id,
+        phase: body.phase,
+        position: body.position,
         event_types: json!(body.event_types),
         filters: body.filters,
         secret: secret_to_store,
@@ -354,6 +376,8 @@ async fn api_webhook_update(
     active.name = Set(body.name.clone());
     active.form_id = Set(body.form_id.clone());
     active.group_id = Set(body.group_id.clone());
+    active.phase = Set(body.phase.clone());
+    active.position = Set(body.position);
     active.event_types = Set(json!(body.event_types));
     active.filters = Set(body.filters.clone());
     active.permissions = Set(json!(body.permissions));
@@ -447,6 +471,10 @@ async fn api_webhook_delete(
         .await?;
     webhook_deliveries::Entity::delete_many()
         .filter(webhook_deliveries::Column::EndpointId.eq(&id))
+        .exec(&tx)
+        .await?;
+    pre_hook_runs::Entity::delete_many()
+        .filter(pre_hook_runs::Column::HookId.eq(&id))
         .exec(&tx)
         .await?;
     webhook_endpoints::Entity::delete_by_id(id.clone())
@@ -880,6 +908,137 @@ async fn api_events_index(
     };
     Ok(api_ok(json!({
         "events": rows,
+        "pagination": pagination_json(page, total_pages, total_count),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct PreHookRunsQuery {
+    form_id: Option<String>,
+    hook_id: Option<String>,
+    status: Option<String>,
+    page: Option<u64>,
+}
+
+async fn api_pre_hook_runs_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    Query(query): Query<PreHookRunsQuery>,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let mut q = pre_hook_runs::Entity::find();
+    if let Some(fid) = query
+        .form_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        q = q.filter(pre_hook_runs::Column::FormId.eq(fid));
+    }
+    if let Some(hid) = query
+        .hook_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        q = q.filter(pre_hook_runs::Column::HookId.eq(hid));
+    }
+    if let Some(st) = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| ["ok", "rejected", "error", "timeout"].contains(s))
+    {
+        q = q.filter(pre_hook_runs::Column::Status.eq(st));
+    }
+
+    let total_count = q.clone().count(&ctx.db).await?;
+    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let rows = if total_count == 0 {
+        Vec::new()
+    } else {
+        q.order_by_desc(pre_hook_runs::Column::CreatedAt)
+            .offset(offset)
+            .limit(PAGE_SIZE)
+            .all(&ctx.db)
+            .await?
+    };
+
+    let hook_ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.hook_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let form_ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.form_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut ep_map: HashMap<String, String> = HashMap::new();
+    if !hook_ids.is_empty() {
+        let eps: Vec<EndpointNameRow> = webhook_endpoints::Entity::find()
+            .select_only()
+            .column(webhook_endpoints::Column::Id)
+            .column(webhook_endpoints::Column::Name)
+            .filter(webhook_endpoints::Column::Id.is_in(hook_ids))
+            .into_model::<EndpointNameRow>()
+            .all(&ctx.db)
+            .await?;
+        for ep in eps {
+            ep_map.insert(ep.id, ep.name);
+        }
+    }
+    let mut form_map: HashMap<String, (String, String)> = HashMap::new();
+    if !form_ids.is_empty() {
+        let frows: Vec<FormMetaRow> = forms::Entity::find()
+            .select_only()
+            .column(forms::Column::Id)
+            .column(forms::Column::Name)
+            .column(forms::Column::Slug)
+            .filter(forms::Column::Id.is_in(form_ids))
+            .into_model::<FormMetaRow>()
+            .all(&ctx.db)
+            .await?;
+        for f in frows {
+            form_map.insert(f.id, (f.name, f.slug));
+        }
+    }
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let hook_name = ep_map
+                .get(&r.hook_id)
+                .cloned()
+                .unwrap_or_else(|| "(已删除)".to_string());
+            let (form_name, form_slug) = form_map
+                .get(&r.form_id)
+                .cloned()
+                .unwrap_or_else(|| ("(已删除)".to_string(), String::new()));
+            json!({
+                "id": r.id,
+                "form_id": r.form_id,
+                "form_name": form_name,
+                "form_slug": form_slug,
+                "submission_draft_hash": r.submission_draft_hash,
+                "hook_id": r.hook_id,
+                "hook_name": hook_name,
+                "position": r.position,
+                "status": r.status,
+                "error": r.error,
+                "duration_ms": r.duration_ms,
+                "created_at": r.created_at,
+            })
+        })
+        .collect();
+
+    Ok(api_ok(json!({
+        "runs": items,
         "pagination": pagination_json(page, total_pages, total_count),
     })))
 }

@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Host;
+
+use crate::services::sanitize::SanitizeProfileConfig;
 
 pub const WEBHOOK_SECRET_ENV_PREFIX: &str = "RFORM_WEBHOOK_";
 pub const LEGACY_HOOK_SECRET_ENV_PREFIX: &str = "RFORM_HOOK_";
@@ -39,6 +42,21 @@ pub struct FormSettings {
     pub statuses: Vec<StatusDefinition>,
     #[serde(default)]
     pub public_results: bool,
+    /// When `true`, runtime errors/timeouts in `before_submission_create` hooks
+    /// allow the submission to continue instead of failing closed. Default: `false`.
+    #[serde(default)]
+    pub pre_hook_fail_open: bool,
+    /// How unauthenticated public submissions carrying `admin_only` fields are handled:
+    /// `"strip"` (default, silently ignore) or `"reject"` (return HTTP 403).
+    #[serde(default = "default_admin_only_policy")]
+    pub admin_only_policy: String,
+    /// Optional form-level HTML sanitization profiles (tag/attribute/scheme whitelists).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sanitize_profiles: HashMap<String, SanitizeProfileConfig>,
+}
+
+fn default_admin_only_policy() -> String {
+    "strip".to_string()
 }
 
 impl Default for FormSettings {
@@ -50,6 +68,9 @@ impl Default for FormSettings {
             success_redirect_url: String::new(),
             statuses: crate::services::statuses::default_definitions(),
             public_results: false,
+            pre_hook_fail_open: false,
+            admin_only_policy: default_admin_only_policy(),
+            sanitize_profiles: HashMap::new(),
         }
     }
 }
@@ -82,6 +103,32 @@ impl FormSettings {
         } else {
             ""
         }
+    }
+
+    pub fn validate_security_policies(&mut self) -> Result<(), String> {
+        let policy = self.admin_only_policy.trim().to_ascii_lowercase();
+        if policy.is_empty() {
+            self.admin_only_policy = "strip".to_string();
+        } else if matches!(policy.as_str(), "strip" | "reject") {
+            self.admin_only_policy = policy;
+        } else {
+            return Err("admin_only_policy 仅支持 strip 或 reject".to_string());
+        }
+        if self.sanitize_profiles.len() > 16 {
+            return Err("sanitize_profiles 不能超过 16 个".to_string());
+        }
+        for (name, cfg) in &self.sanitize_profiles {
+            if name.trim().is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(format!("sanitize profile 名称无效: {name}"));
+            }
+            crate::services::sanitize::validate_profile_config(cfg)?;
+        }
+        Ok(())
     }
 }
 

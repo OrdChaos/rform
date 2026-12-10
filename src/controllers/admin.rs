@@ -31,15 +31,19 @@ use crate::services::auth::{
     constant_time_eq, hash_password_async, hash_token, random_hex, verify_password_timing_safe,
 };
 use crate::services::cache;
+use crate::services::cap;
 use crate::services::cursor;
 use crate::services::email;
 use crate::services::events::{self, EventActor};
 use crate::services::form_counters;
 use crate::services::html::escape_html;
 use crate::services::ratelimit;
+use crate::services::sanitize::SanitizeProfileConfig;
 use crate::services::schema::{parse_schema, Field, FormSchema};
 use crate::services::settings::{validate_redirect_url, FormSettings, StatusDefinition};
 use crate::services::statuses;
+use crate::services::submission_tokens;
+use crate::services::system_settings;
 use crate::services::webhooks;
 
 const SESSION_COOKIE: &str = "rform_session";
@@ -460,6 +464,8 @@ struct FieldDto {
     public: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     derived: Option<crate::services::schema::DerivedField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sanitize_profile: Option<String>,
 }
 
 fn default_field_kind() -> String {
@@ -482,6 +488,7 @@ impl From<&Field> for FieldDto {
             admin_only: field.admin_only,
             public: field.public,
             derived: field.derived.clone(),
+            sanitize_profile: field.sanitize_profile.clone(),
         }
     }
 }
@@ -547,6 +554,12 @@ fn validate_fields_dto(
             admin_only: row.admin_only,
             public: row.public && !row.admin_only,
             derived: row.derived.clone(),
+            sanitize_profile: row
+                .sanitize_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string),
         });
     }
 
@@ -597,6 +610,9 @@ fn validate_form_inputs(
     if let Err(e) = crate::services::statuses::validate_and_normalize(settings) {
         return Some(e);
     }
+    if let Err(e) = settings.validate_security_policies() {
+        return Some(e);
+    }
     None
 }
 
@@ -632,7 +648,7 @@ fn build_snippets(
         let label = escape_html(label_source);
         let name = escape_html(&field.name);
         match field.kind.as_str() {
-            "textarea" => {
+            "textarea" | "html" => {
                 html_lines.push(format!(
                     "  <label>{label}<textarea name=\"{name}\"{req}></textarea></label>"
                 ));
@@ -763,14 +779,23 @@ pub fn routes() -> Routes {
         .get("/assets/{*path}", spa_asset)
         .get("/favicon.svg", spa_favicon)
         // Dynamic Admin JSON API (scoped Path=/api/admin HttpOnly cookie)
+        .get("/api/admin/login-config", api_login_config)
         .get("/api/admin/me", api_me)
         .post("/api/admin/login", api_login)
         .post("/api/admin/logout", api_logout)
         .post("/api/admin/logout-all", api_logout_all)
         .post("/api/admin/account/password", api_password_update)
+        .get("/api/admin/security-settings", api_security_settings_show)
+        .put("/api/admin/security-settings", api_security_settings_update)
         .get("/api/admin/tokens", api_tokens_index)
         .post("/api/admin/tokens", api_token_create)
         .delete("/api/admin/tokens/{id}", api_token_revoke)
+        .get("/api/admin/submission-tokens", api_submission_tokens_index)
+        .post("/api/admin/submission-tokens", api_submission_token_create)
+        .delete(
+            "/api/admin/submission-tokens/{id}",
+            api_submission_token_revoke,
+        )
         .get("/api/admin/forms", api_forms_index)
         .post("/api/admin/forms", api_form_create)
         .get("/api/admin/forms/{id}", api_form_show)
@@ -920,6 +945,241 @@ async fn api_token_revoke(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Short-lived Scoped Submission Admin Tokens (`rform_sub_*`)
+// ---------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct SubmissionTokenCreateBody {
+    name: String,
+    #[serde(default)]
+    form_id: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
+}
+
+async fn api_submission_tokens_index(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+) -> Result<Response> {
+    let Some((admin, _session)) = current_admin(&ctx, &jar).await else {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    };
+    let rows = match submission_tokens::list(&ctx.db, &admin.id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "list submission admin tokens failed");
+            return Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "读取短期提交凭证失败",
+            ));
+        }
+    };
+    Ok(api_ok(json!({
+        "tokens": rows
+            .iter()
+            .map(submission_tokens::public_json)
+            .collect::<Vec<_>>(),
+        "available_scopes": submission_tokens::ALL_SCOPES,
+        "min_ttl_seconds": submission_tokens::MIN_TTL_SECS,
+        "max_ttl_seconds": submission_tokens::MAX_TTL_SECS,
+        "default_ttl_seconds": submission_tokens::DEFAULT_TTL_SECS,
+    })))
+}
+
+async fn api_submission_token_create(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(body): Json<SubmissionTokenCreateBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    let (model, raw) = match submission_tokens::create(
+        &ctx.db,
+        &admin.id,
+        &body.name,
+        body.form_id.as_deref(),
+        body.group_id.as_deref(),
+        &body.scopes,
+        body.ttl_seconds,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(submission_tokens::CreateError::Validation(msg)) => {
+            return Ok(api_error(StatusCode::BAD_REQUEST, msg));
+        }
+        Err(submission_tokens::CreateError::NotFound(msg)) => {
+            return Ok(api_error(StatusCode::NOT_FOUND, msg));
+        }
+        Err(submission_tokens::CreateError::Internal(err)) => {
+            tracing::warn!(error = %err, "create submission admin token failed");
+            return Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "创建短期提交凭证失败",
+            ));
+        }
+    };
+    audit(
+        &ctx,
+        &admin.id,
+        "create",
+        "submission_admin_token",
+        Some(&model.id),
+        Some(&format!(
+            "name={}, form_id={:?}, group_id={:?}",
+            model.name, model.form_id, model.group_id
+        )),
+    )
+    .await;
+    Ok(json_response(
+        StatusCode::CREATED,
+        json!({
+            "ok": true,
+            "token": raw,
+            "record": submission_tokens::public_json(&model),
+        }),
+    ))
+}
+
+async fn api_submission_token_revoke(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    match submission_tokens::revoke(&ctx.db, &admin.id, &id).await {
+        Ok(true) => {
+            audit(
+                &ctx,
+                &admin.id,
+                "revoke",
+                "submission_admin_token",
+                Some(&id),
+                None,
+            )
+            .await;
+            Ok(api_ok(json!({ "ok": true })))
+        }
+        Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "短期提交凭证不存在")),
+        Err(e) => {
+            tracing::warn!(error = %e, "revoke submission admin token failed");
+            Ok(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "吊销短期提交凭证失败",
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admin Security Settings (Login Cap Toggle)
+// ---------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct SecuritySettingsUpdateBody {
+    admin_login_cap_enabled: bool,
+}
+
+fn security_settings_json(status: &system_settings::AdminLoginCapStatus) -> Value {
+    json!({
+        "admin_login_cap_enabled": status.enabled,
+        "stored_enabled": status.db_value.unwrap_or(false),
+        "env_override": status.env_override,
+        "cap_configured": status.cap_configured,
+        "cap_config_error": status.config_error,
+        "sitekey": status.sitekey.clone().unwrap_or_default(),
+        "cap_endpoint": status.cap_endpoint.clone().unwrap_or_default(),
+    })
+}
+
+async fn api_security_settings_show(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+) -> Result<Response> {
+    if current_admin(&ctx, &jar).await.is_none() {
+        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    Ok(api_ok(security_settings_json(&status)))
+}
+
+async fn api_security_settings_update(
+    State(ctx): State<AppContext>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(body): Json<SecuritySettingsUpdateBody>,
+) -> Result<Response> {
+    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+    if body.admin_login_cap_enabled {
+        if let Some(msg) = cap::config_error() {
+            return Ok(api_error(
+                StatusCode::BAD_REQUEST,
+                format!("无法开启管理员登录 Cap：{msg}"),
+            ));
+        }
+    }
+    if let Err(e) =
+        system_settings::set_admin_login_cap_enabled(&ctx.db, body.admin_login_cap_enabled).await
+    {
+        tracing::warn!(error = %e, "failed to update admin_login_cap_enabled");
+        return Ok(api_error(StatusCode::BAD_REQUEST, e));
+    }
+    audit(
+        &ctx,
+        &admin.id,
+        "update",
+        "security_settings",
+        Some("admin_login_cap_enabled"),
+        Some(&format!("enabled={}", body.admin_login_cap_enabled)),
+    )
+    .await;
+    let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    let mut payload = security_settings_json(&status);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+    }
+    Ok(api_ok(payload))
+}
+
+async fn api_login_config(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+) -> Result<Response> {
+    let ip = ratelimit::client_ip(&headers, remote);
+    if !ratelimit::allow(
+        &format!("login_config:ip:{ip}"),
+        60,
+        StdDuration::from_secs(60),
+    ) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "请求过于频繁，请稍后再试",
+        ));
+    }
+    let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    Ok(api_ok(json!({
+        "cap_enabled": status.enabled,
+        "sitekey": status.sitekey.unwrap_or_default(),
+        "cap_endpoint": status.cap_endpoint.unwrap_or_default(),
+        "cap_configured": status.cap_configured,
+        "cap_config_error": status.config_error,
+    })))
+}
+
 // Auth & Account
 // ---------------------------------------------------------------------------
 
@@ -948,6 +1208,10 @@ async fn api_me(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Respons
 struct LoginBody {
     email: String,
     password: String,
+    #[serde(default)]
+    challenge_token: Option<String>,
+    #[serde(default)]
+    cap_token: Option<String>,
 }
 
 async fn api_login(
@@ -982,6 +1246,88 @@ async fn api_login(
             StatusCode::TOO_MANY_REQUESTS,
             "登录尝试过于频繁，请稍后再试",
         ));
+    }
+
+    // Verify Cap BEFORE checking admin email or running password verification so a
+    // failed Cap never acts as an account/password oracle and cannot trigger Argon2 DoS.
+    let login_cap_status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    if login_cap_status.enabled {
+        if !login_cap_status.cap_configured {
+            let detail = login_cap_status
+                .config_error
+                .unwrap_or_else(|| "Cap 服务端未配置 CAP_SITEKEY / CAP_SECRET".to_string());
+            tracing::error!(detail = %detail, "admin login Cap is enabled but misconfigured");
+            return Ok(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "code": "captcha_unavailable",
+                    "need_captcha": true,
+                    "error": format!("管理员登录 Cap 验证已开启，但配置异常：{detail}（可通过设置环境变量 ADMIN_LOGIN_CAP_ENABLED=false 或运行 rform-cli disable-login-cap 恢复）"),
+                }),
+            ));
+        }
+        let token = body
+            .challenge_token
+            .as_deref()
+            .or(body.cap_token.as_deref())
+            .unwrap_or("")
+            .trim();
+        if token.is_empty() {
+            audit(
+                &ctx,
+                "anonymous",
+                "login_captcha_failed",
+                "admin",
+                None,
+                Some(&format!("ip={ip}")),
+            )
+            .await;
+            return Ok(json_response(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "ok": false,
+                    "code": "captcha_failed",
+                    "need_captcha": true,
+                    "error": "需要验证码",
+                }),
+            ));
+        }
+        match cap::verify_detailed(token).await {
+            cap::CapVerifyResult::Valid => {}
+            cap::CapVerifyResult::Invalid => {
+                audit(
+                    &ctx,
+                    "anonymous",
+                    "login_captcha_failed",
+                    "admin",
+                    None,
+                    Some(&format!("ip={ip}")),
+                )
+                .await;
+                return Ok(json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({
+                        "ok": false,
+                        "code": "captcha_failed",
+                        "need_captcha": true,
+                        "error": "需要验证码",
+                    }),
+                ));
+            }
+            cap::CapVerifyResult::ServiceUnavailable(reason) => {
+                tracing::error!(reason = %reason, "admin login Cap verification service unavailable");
+                return Ok(json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "ok": false,
+                        "code": "captcha_unavailable",
+                        "need_captcha": true,
+                        "error": format!("Cap 验证服务暂时不可用（{reason}），请稍后重试或通过 ADMIN_LOGIN_CAP_ENABLED=false / rform-cli disable-login-cap 恢复"),
+                    }),
+                ));
+            }
+        }
     }
 
     let email = body.email.trim().to_ascii_lowercase();
@@ -1470,6 +1816,9 @@ fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {
                 "success_redirect_url": settings.success_redirect_url,
                 "statuses": settings.statuses,
                 "public_results": settings.public_results,
+                "pre_hook_fail_open": settings.pre_hook_fail_open,
+                "admin_only_policy": settings.admin_only_policy,
+                "sanitize_profiles": settings.sanitize_profiles,
             },
         },
         "snippets": snippets,
@@ -1503,6 +1852,16 @@ struct FormSettingsInput {
     statuses: Vec<StatusDefinition>,
     #[serde(default)]
     public_results: bool,
+    #[serde(default)]
+    pre_hook_fail_open: bool,
+    #[serde(default = "default_admin_only_policy")]
+    admin_only_policy: String,
+    #[serde(default)]
+    sanitize_profiles: HashMap<String, SanitizeProfileConfig>,
+}
+
+fn default_admin_only_policy() -> String {
+    "strip".to_string()
 }
 
 #[derive(Deserialize)]
@@ -1537,6 +1896,9 @@ fn prepare_form_upsert(
         success_redirect_url: body.settings.success_redirect_url.trim().to_string(),
         statuses: body.settings.statuses,
         public_results: body.settings.public_results,
+        pre_hook_fail_open: body.settings.pre_hook_fail_open,
+        admin_only_policy: body.settings.admin_only_policy,
+        sanitize_profiles: body.settings.sanitize_profiles,
     };
 
     if let Some(err) =
@@ -3711,6 +4073,7 @@ mod tests {
             admin_only: false,
             public: false,
             derived: None,
+            sanitize_profile: None,
         }
     }
 

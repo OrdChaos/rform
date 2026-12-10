@@ -24,6 +24,45 @@ pub fn enabled() -> bool {
     env_bool("CAP_ENABLED", false)
 }
 
+/// Validates whether Cap has both a valid verify URL and non-empty secret configured.
+/// Returns `None` when ready, or a human-readable diagnostic error string.
+pub fn config_error() -> Option<String> {
+    let raw_url = std::env::var("CAP_VERIFY_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let Some(raw_url) = raw_url else {
+        return Some("CAP_VERIFY_URL 未配置".to_string());
+    };
+    if let Err(err) = validate_verify_url(&raw_url) {
+        return Some(err);
+    }
+    let has_secret = crate::services::secret::read_secret("CAP_SECRET")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_secret {
+        return Some("CAP_SECRET 未配置".to_string());
+    }
+    if sitekey().is_none() {
+        return Some("无法从 CAP_SITEKEY 或 CAP_VERIFY_URL 解析 sitekey".to_string());
+    }
+    None
+}
+
+/// Derives the public Cap endpoint prefix (up to `/<sitekey>/`, without `/siteverify`
+/// and without exposing `CAP_SECRET`).
+pub fn public_endpoint() -> Option<String> {
+    let raw = std::env::var("CAP_VERIFY_URL").ok()?;
+    let trimmed = raw.trim();
+    let parsed = validate_verify_url(trimmed).ok()?;
+    let mut url_str = parsed.as_str().trim_end_matches('/').to_string();
+    if let Some(prefix) = url_str.strip_suffix("/siteverify") {
+        url_str = format!("{prefix}/");
+        return Some(url_str);
+    }
+    None
+}
+
 pub fn sitekey() -> Option<String> {
     if let Ok(value) = std::env::var("CAP_SITEKEY") {
         let trimmed = value.trim();
@@ -92,34 +131,41 @@ async fn read_limited_body(
     Ok(buf)
 }
 
-pub async fn verify(token: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapVerifyResult {
+    Valid,
+    Invalid,
+    ServiceUnavailable(String),
+}
+
+pub async fn verify_detailed(token: &str) -> CapVerifyResult {
     if token.trim().is_empty() || token.len() > 4096 {
-        return false;
+        return CapVerifyResult::Invalid;
     }
     let Some(raw_url) = std::env::var("CAP_VERIFY_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
     else {
-        tracing::error!("CAP_ENABLED is true but CAP_VERIFY_URL is missing");
-        return false;
+        tracing::error!("Cap verify called but CAP_VERIFY_URL is missing");
+        return CapVerifyResult::ServiceUnavailable("CAP_VERIFY_URL 未配置".to_string());
     };
     let url = match validate_verify_url(&raw_url) {
         Ok(url) => url,
         Err(e) => {
             tracing::error!(error = %e, "invalid CAP_VERIFY_URL");
-            return false;
+            return CapVerifyResult::ServiceUnavailable(e);
         }
     };
     let Some(secret) = crate::services::secret::read_secret("CAP_SECRET") else {
-        tracing::error!("CAP_ENABLED is true but CAP_SECRET is missing");
-        return false;
+        tracing::error!("Cap verify called but CAP_SECRET is missing");
+        return CapVerifyResult::ServiceUnavailable("CAP_SECRET 未配置".to_string());
     };
 
     let client = match http_client() {
         Ok(client) => client,
         Err(e) => {
             tracing::error!(error = %e, "could not build Cap HTTP client");
-            return false;
+            return CapVerifyResult::ServiceUnavailable(e);
         }
     };
 
@@ -132,30 +178,46 @@ pub async fn verify(token: &str) -> bool {
         Ok(response) => response,
         Err(e) => {
             tracing::warn!(error = %e, "Cap siteverify request failed");
-            return false;
+            return CapVerifyResult::ServiceUnavailable(format!("Cap 服务连接失败: {e}"));
         }
     };
 
+    if response.status().is_server_error() {
+        let status = response.status();
+        tracing::warn!(status = %status, "Cap siteverify returned server error");
+        return CapVerifyResult::ServiceUnavailable(format!("Cap 服务异常 ({status})"));
+    }
+
     if !response.status().is_success() {
         tracing::warn!(status = %response.status(), "Cap siteverify rejected request");
-        return false;
+        return CapVerifyResult::Invalid;
     }
 
     let bytes = match read_limited_body(response, MAX_CAP_RESPONSE_BYTES).await {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::warn!(error = %e, "Cap siteverify response failed size/read check");
-            return false;
+            return CapVerifyResult::ServiceUnavailable(format!("Cap 响应异常: {e}"));
         }
     };
 
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(value) => value.get("success").and_then(serde_json::Value::as_bool) == Some(true),
+        Ok(value) => {
+            if value.get("success").and_then(serde_json::Value::as_bool) == Some(true) {
+                CapVerifyResult::Valid
+            } else {
+                CapVerifyResult::Invalid
+            }
+        }
         Err(e) => {
             tracing::warn!(error = %e, "Cap siteverify returned invalid JSON");
-            false
+            CapVerifyResult::ServiceUnavailable("Cap 返回了无效的 JSON 响应".to_string())
         }
     }
+}
+
+pub async fn verify(token: &str) -> bool {
+    matches!(verify_detailed(token).await, CapVerifyResult::Valid)
 }
 
 pub fn env_bool(name: &str, default: bool) -> bool {

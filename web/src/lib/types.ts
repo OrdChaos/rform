@@ -48,7 +48,7 @@ export interface DerivedField {
 export interface FieldItem {
   name: string;
   label: string;
-  type: 'text' | 'email' | 'textarea' | 'url' | 'select' | 'checkbox';
+  type: 'text' | 'email' | 'textarea' | 'html' | 'url' | 'select' | 'checkbox';
   required: boolean;
   max_length: number;
   options: string[];
@@ -57,6 +57,8 @@ export interface FieldItem {
   public: boolean;
   /** Read-only server-computed field (derived from another field). */
   derived?: DerivedField;
+  /** Optional named HTML sanitize profile for html/rich-text fields. */
+  sanitize_profile?: string;
 }
 
 export interface StatusDefinition {
@@ -75,6 +77,9 @@ export interface FormSettingsDto {
   success_redirect_url: string;
   statuses: StatusDefinition[];
   public_results: boolean;
+  pre_hook_fail_open?: boolean;
+  admin_only_policy?: 'strip' | 'reject' | string;
+  sanitize_profiles?: Record<string, unknown>;
 }
 
 export interface FormDetail {
@@ -242,6 +247,45 @@ export interface ApiTokensResponse {
   available_scopes: string[];
 }
 
+export interface LoginConfigResponse {
+  cap_enabled: boolean;
+  sitekey: string;
+  cap_endpoint: string;
+  cap_configured: boolean;
+  cap_config_error: string | null;
+}
+
+export interface SecuritySettingsResponse {
+  admin_login_cap_enabled: boolean;
+  stored_enabled: boolean;
+  env_override: 'forced_disabled' | 'env_default_enabled' | 'none' | string;
+  cap_configured: boolean;
+  cap_config_error: string | null;
+  sitekey: string;
+  cap_endpoint: string;
+}
+
+export interface SubmissionTokenRecord {
+  id: string;
+  name: string;
+  form_id: string | null;
+  group_id: string | null;
+  scopes: string[];
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+  revoked: boolean;
+  expired: boolean;
+}
+
+export interface SubmissionTokensResponse {
+  tokens: SubmissionTokenRecord[];
+  available_scopes: string[];
+  min_ttl_seconds: number;
+  max_ttl_seconds: number;
+  default_ttl_seconds: number;
+}
+
 export interface PasswordChangeResponse {
   ok: true;
   csrf: string;
@@ -263,6 +307,8 @@ export interface WebhookEndpointDto {
   name: string;
   form_id: string | null;
   group_id: string | null;
+  phase: 'event' | 'before_submission_create' | string;
+  position: number;
   event_types: string[];
   filters: Record<string, unknown>;
   secret_mode: string;
@@ -282,9 +328,31 @@ export interface WebhookEndpointDto {
 
 export interface WebhooksListResponse {
   webhooks: WebhookEndpointDto[];
+  available_phases?: string[];
   available_events: string[];
   available_actions: string[];
+  pre_hook_actions?: string[];
   available_permissions: string[];
+}
+
+export interface PreHookRunRow {
+  id: string;
+  form_id: string;
+  form_name: string;
+  form_slug: string;
+  submission_draft_hash: string;
+  hook_id: string;
+  hook_name: string;
+  position: number;
+  status: string;
+  error: string | null;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface PreHookRunsResponse {
+  runs: PreHookRunRow[];
+  pagination: Pagination;
 }
 
 export interface WebhookTemplateDto {

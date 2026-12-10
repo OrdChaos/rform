@@ -144,6 +144,12 @@ function FormEditor({ id }: { id: string | undefined }) {
     toEditableStatuses(isNew ? DEFAULT_STATUSES : cached?.form.settings.statuses ?? [])
   );
   const [publicResults, setPublicResults] = useState(cached?.form.settings.public_results ?? false);
+  const [preHookFailOpen, setPreHookFailOpen] = useState(
+    cached?.form.settings.pre_hook_fail_open ?? false
+  );
+  const [adminOnlyPolicy, setAdminOnlyPolicy] = useState<'strip' | 'reject'>(
+    cached?.form.settings.admin_only_policy === 'reject' ? 'reject' : 'strip'
+  );
   const [snippets, setSnippets] = useState<FormSnippets | null>(cached?.snippets ?? null);
   const [snippetTab, setSnippetTab] = useState<'fetch' | 'html' | 'meta' | 'results'>('fetch');
   const [copiedKey, setCopiedKey] = useState('');
@@ -161,6 +167,8 @@ function FormEditor({ id }: { id: string | undefined }) {
     setRedirectUrl(res.form.settings.success_redirect_url);
     setStatuses(toEditableStatuses(res.form.settings.statuses ?? DEFAULT_STATUSES));
     setPublicResults(res.form.settings.public_results);
+    setPreHookFailOpen(Boolean(res.form.settings.pre_hook_fail_open));
+    setAdminOnlyPolicy(res.form.settings.admin_only_policy === 'reject' ? 'reject' : 'strip');
     setSnippets(res.snippets);
     setGroupId(res.form.group_id);
   }, []);
@@ -297,6 +305,8 @@ function FormEditor({ id }: { id: string | undefined }) {
           webhook_read: status.webhook_read,
         })),
         public_results: publicResults,
+        pre_hook_fail_open: preHookFailOpen,
+        admin_only_policy: adminOnlyPolicy,
       },
     };
     try {
@@ -591,6 +601,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                           <option value="text">text</option>
                           <option value="email">email</option>
                           <option value="textarea">textarea</option>
+                          <option value="html">html (安全清洗)</option>
                           <option value="url">url</option>
                           <option value="select">select</option>
                           <option value="checkbox">checkbox</option>
@@ -986,6 +997,37 @@ function FormEditor({ id }: { id: string | undefined }) {
                   placeholder="https://example.com/thanks"
                   onChange={(e) => setRedirectUrl(e.target.value)}
                 />
+              </div>
+              <div className="field">
+                <label htmlFor="admin-only-policy">未认证提交包含 admin_only 字段时的策略</label>
+                <select
+                  id="admin-only-policy"
+                  className="select"
+                  value={adminOnlyPolicy}
+                  onChange={(e) =>
+                    setAdminOnlyPolicy(e.target.value === 'reject' ? 'reject' : 'strip')
+                  }
+                >
+                  <option value="strip">忽略并剥离（strip · 默认）</option>
+                  <option value="reject">直接返回 403 拒绝（reject）</option>
+                </select>
+                <span className="field-hint">
+                  仅持有有效短期管理员提交凭证（rform_sub_*）的请求允许写入 admin_only 字段。
+                </span>
+              </div>
+              <div className="field">
+                <label>前置 Hook 失败容错策略</label>
+                <label className="checkbox-row" style={{ marginTop: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={preHookFailOpen}
+                    onChange={(e) => setPreHookFailOpen(e.target.checked)}
+                  />
+                  <span>前置 Hook 超时或异常时放行（fail-open，默认关闭）</span>
+                </label>
+                <span className="field-hint">
+                  默认 fail-closed：前置 Hook 超时或外部 HTTP 异常会拒绝提交。显式 reject 动作与安全策略拒绝不受此开关影响。
+                </span>
               </div>
             </div>
           </div>

@@ -1,6 +1,7 @@
 logger:
   enable: false
   level: error
+  format: compact
 
 server:
   port: 0

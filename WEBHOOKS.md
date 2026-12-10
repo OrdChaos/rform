@@ -232,3 +232,36 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 | `WEBHOOK_DELIVERY_RETENTION_DAYS` | `30` | 已完成/失败投递记录与历史事件保留天数（`0` 关闭） |
 | `DELETED_SUBMISSION_GRACE_DAYS` | `30` | 软删除提交自动彻底清理宽限天数（`0` 关闭） |
 | `RFORM_WEBHOOK_<NAME>` / `*_FILE` | *(无)* | Webhook 外部请求可用密钥（兼容 `RFORM_HOOK_*`） |
+| `ADMIN_LOGIN_CAP_ENABLED` | *(空 / false)* | 管理员登录 Cap 开关；显式设为 `false` 时始终强制关闭（用于紧急恢复） |
+
+---
+
+## 8. 同步前置 Hook（`before_submission_create`）、HTML 净化与通用认证
+
+除上述入库后的异步事件 Hook（`phase = "event"`，保持并行）外，`rform` 支持在提交入库（`INSERT`）之前执行同步前置 Hook 阶段：`phase = "before_submission_create"`。
+
+### 8.1 执行规则
+
+- **严格串行（同一提交）**：按 `position ASC, created_at ASC, id ASC` 依次执行，每个 Hook 对草稿的 `set_field` / `sanitize` 修改会传递给下一个前置 Hook，最终进入一次完整的 Schema 校验与强制 HTML 净化后才写入数据库。
+- **跨提交并发**：无全局锁，不同提交之间并发执行。
+- **零副作用拒绝**：任一前置 Hook 触发 `reject` 后立即终止后续 Hook 并返回客户端错误（状态码受限于 `400 / 403 / 409 / 422`），不写入 `submissions`、`submission_events`、`webhook_deliveries`、`form_counters` 或 `email_outbox`。
+- **超时与失败语义**：单个前置 Hook 超时上限 5s、整条链总预算 8s；默认 **fail-closed**（超时或 HTTP 失败拒绝提交），可在表单设置中按需开启 `pre_hook_fail_open: true`（即使开启，显式 `reject` 与越权 `set_field` 仍强制拒绝）。
+- **审计记录**：执行结果写入 `pre_hook_runs`（记录 `form_id`、`submission_draft_hash`、`hook_id`、`position`、`status`、`error`、`duration_ms`），**绝不记录完整 payload**。
+
+### 8.2 阶段动作隔离
+
+- `before_submission_create` 仅允许：`read_payload`、`read_parent_submission`、`query_submissions`、`condition`、`sanitize`、`set_field`、`http_request`、`reject`（禁止 `send_email`、`set_status`、`archive`、`delete`）。
+- `event` 阶段仍保持异步并行，禁止使用 `read_payload`、`reject`、`set_field`、`sanitize`。
+- 所有声明为 `html` 类型或配置了 `sanitize_profile` 的字段，在 `INSERT` 前由服务端基于 `ammonia` 强制执行白名单 HTML 净化（禁止 `script`/`style`/`iframe`/`object`/`svg`/`math`、`on*` 属性、`javascript:` 协议，外链自动附加 `noopener noreferrer nofollow`）。
+
+### 8.3 只读认证上下文与短期提交管理员凭证（`rform_sub_*`）
+
+- 前置 Hook 可只读读取后端认证上下文 `auth.is_admin` 与 `auth.admin_id`（绝不来自 payload；如昵称检查只是普通字段 `condition` + `auth.is_admin == false` -> `reject` 组合）。
+- 管理员可在后台「账号与安全」签发绑定单个表单或表单组的短期提交凭证（`rform_sub_*`，有效期 `60s ~ 86400s`，仅存 SHA-256 哈希，可吊销），用于 `POST /api/forms/{slug}/submit` 的 `Authorization: Bearer ...` 鉴权与写入 `admin_only` 字段；该凭证**不可**访问 `/api/admin/*` 管理接口。
+
+### 8.4 管理员登录 Cap 保护与紧急恢复
+
+- `GET /api/admin/login-config` 返回当前登录 Cap 开关与 sitekey；开启后 `POST /api/admin/login` 严格**先验证 Cap 再校验密码**（失败返回 `403 { ok: false, code: "captcha_failed", need_captcha: true, error: "需要验证码" }`，不泄露账号/密码正确性）。
+- 紧急恢复：若因 Cap 服务端配置或网络异常导致无法登录，可任选其一关闭：
+  1. 设置环境变量 `ADMIN_LOGIN_CAP_ENABLED=false` 并重启服务；
+  2. 运行 CLI 命令：`rform-cli disable-login-cap`。

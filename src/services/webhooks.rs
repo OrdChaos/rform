@@ -33,8 +33,8 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::models::{
-    audit_logs, email_outbox, forms, submission_events, submissions, webhook_actions,
-    webhook_deliveries, webhook_endpoints, webhook_templates,
+    audit_logs, email_outbox, forms, pre_hook_runs, submission_events, submissions,
+    webhook_actions, webhook_deliveries, webhook_endpoints, webhook_templates,
 };
 use crate::services::cache;
 use crate::services::email;
@@ -42,10 +42,15 @@ use crate::services::events::{self, EventActor};
 use crate::services::form_counters;
 use crate::services::html::escape_html;
 use crate::services::ratelimit;
+use crate::services::sanitize::{self, SanitizeProfileConfig};
 use crate::services::schema::{self, FormSchema};
 use crate::services::secret;
 use crate::services::settings::{self, FormSettings};
 use crate::services::statuses;
+
+pub const PHASE_EVENT: &str = "event";
+pub const PHASE_BEFORE_SUBMISSION_CREATE: &str = "before_submission_create";
+pub const ALL_PHASES: [&str; 2] = [PHASE_EVENT, PHASE_BEFORE_SUBMISSION_CREATE];
 
 pub const PERM_FIELDS_PRIVATE: &str = "fields:private";
 pub const PERM_FIELDS_ADMIN_ONLY: &str = "fields:admin_only";
@@ -72,6 +77,36 @@ pub const ALL_ACTION_TYPES: [&str; 10] = [
     "http_request",
 ];
 
+pub const PRE_HOOK_ACTION_TYPES: [&str; 8] = [
+    "read_payload",
+    "read_parent_submission",
+    "query_submissions",
+    "condition",
+    "sanitize",
+    "set_field",
+    "http_request",
+    "reject",
+];
+
+pub const PRE_HOOK_TOTAL_BUDGET_MS: u64 = 8_000;
+pub const ALLOWED_REJECT_STATUSES: [u16; 4] = [400, 403, 409, 422];
+const MAX_REJECT_CODE_LEN: usize = 64;
+const MAX_REJECT_MESSAGE_LEN: usize = 300;
+const SYSTEM_FIELDS: [&str; 12] = [
+    "id",
+    "form_id",
+    "group_id",
+    "status",
+    "version",
+    "submitter_hash",
+    "ip",
+    "user_agent",
+    "notes",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+];
+
 pub const MAX_ACTIONS_PER_WEBHOOK: usize = 20;
 const WORKER_IDLE_INTERVAL: Duration = Duration::from_secs(3);
 const WORKER_ACTIVE_INTERVAL: Duration = Duration::from_millis(200);
@@ -84,8 +119,16 @@ const MAX_TEMPLATE_OUTPUT_BYTES: usize = 32 * 1024;
 const SECRET_ROTATION_GRACE_HOURS: i64 = 24;
 const MAX_EMAIL_RECIPIENTS: usize = 20;
 
-const RESERVED_CONTEXT_KEYS: [&str; 4] = ["event", "form", "vars", "parent"];
-const RESERVED_PARENT_ALIAS_KEYS: [&str; 5] = ["event", "form", "submission", "vars", "parent"];
+const RESERVED_CONTEXT_KEYS: [&str; 6] = ["event", "form", "vars", "parent", "auth", "draft"];
+const RESERVED_PARENT_ALIAS_KEYS: [&str; 7] = [
+    "event",
+    "form",
+    "submission",
+    "vars",
+    "parent",
+    "auth",
+    "draft",
+];
 const BUILTIN_TRUSTED_PARENT_ALIASES: [&str; 3] = ["parent", "root", "mention"];
 
 fn is_reserved_http_header(name: &str) -> bool {
@@ -185,7 +228,10 @@ fn parse_verified_parent_email_placeholder(raw: &str) -> Option<&str> {
     if !is_valid_identifier(alias) {
         return None;
     }
-    if matches!(alias, "event" | "form" | "submission" | "vars") {
+    if matches!(
+        alias,
+        "event" | "form" | "submission" | "vars" | "auth" | "draft"
+    ) {
         return None;
     }
     Some(alias)
@@ -286,6 +332,11 @@ pub struct EndpointInput {
     pub form_id: Option<String>,
     #[serde(default)]
     pub group_id: Option<String>,
+    #[serde(default = "default_phase")]
+    pub phase: String,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
     pub event_types: Vec<String>,
     #[serde(default = "default_json_object")]
     pub filters: Value,
@@ -306,6 +357,10 @@ pub struct EndpointInput {
     #[serde(default)]
     pub secret: Option<String>,
     pub actions: Vec<ActionInput>,
+}
+
+fn default_phase() -> String {
+    PHASE_EVENT.to_string()
 }
 
 fn default_json_object() -> Value {
@@ -388,21 +443,40 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
         _ => {}
     }
 
-    if input.event_types.is_empty() {
-        return Err("至少选择一个触发事件".to_string());
+    let phase = input.phase.trim();
+    input.phase = if phase.is_empty() {
+        PHASE_EVENT.to_string()
+    } else {
+        phase.to_string()
+    };
+    if !ALL_PHASES.contains(&input.phase.as_str()) {
+        return Err(format!(
+            "不支持的 Webhook 阶段: {}（仅支持 event 或 before_submission_create）",
+            input.phase
+        ));
     }
-    let mut seen_events = HashSet::new();
-    let mut normalized_events = Vec::new();
-    for ev in &input.event_types {
-        let ev = ev.trim();
-        if !events::ALL_EVENT_TYPES.contains(&ev) {
-            return Err(format!("不支持的事件类型: {ev}"));
+    input.position = input.position.clamp(-1000, 10_000);
+    let is_pre_hook = input.phase == PHASE_BEFORE_SUBMISSION_CREATE;
+
+    if is_pre_hook {
+        input.event_types = Vec::new();
+    } else {
+        if input.event_types.is_empty() {
+            return Err("至少选择一个触发事件".to_string());
         }
-        if seen_events.insert(ev.to_string()) {
-            normalized_events.push(ev.to_string());
+        let mut seen_events = HashSet::new();
+        let mut normalized_events = Vec::new();
+        for ev in &input.event_types {
+            let ev = ev.trim();
+            if !events::ALL_EVENT_TYPES.contains(&ev) {
+                return Err(format!("不支持的事件类型: {ev}"));
+            }
+            if seen_events.insert(ev.to_string()) {
+                normalized_events.push(ev.to_string());
+            }
         }
+        input.event_types = normalized_events;
     }
-    input.event_types = normalized_events;
 
     if !input.filters.is_object() {
         return Err("filters 必须是 JSON 对象".to_string());
@@ -452,9 +526,17 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
         }
     }
 
-    input.max_attempts = input.max_attempts.clamp(1, 10);
+    input.max_attempts = if is_pre_hook {
+        1
+    } else {
+        input.max_attempts.clamp(1, 10)
+    };
     input.backoff_secs = input.backoff_secs.clamp(5, 3600);
-    input.timeout_ms = input.timeout_ms.clamp(500, 30_000);
+    input.timeout_ms = if is_pre_hook {
+        input.timeout_ms.clamp(200, 5_000)
+    } else {
+        input.timeout_ms.clamp(500, 30_000)
+    };
 
     if input.actions.is_empty() || input.actions.len() > MAX_ACTIONS_PER_WEBHOOK {
         return Err(format!(
@@ -469,9 +551,17 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
         .collect();
     for (idx, action) in input.actions.iter_mut().enumerate() {
         action.action_type = action.action_type.trim().to_string();
-        if !ALL_ACTION_TYPES.contains(&action.action_type.as_str()) {
+        if is_pre_hook {
+            if !PRE_HOOK_ACTION_TYPES.contains(&action.action_type.as_str()) {
+                return Err(format!(
+                    "第 {} 步动作 {} 不允许在 before_submission_create 前置阶段使用",
+                    idx + 1,
+                    action.action_type
+                ));
+            }
+        } else if !ALL_ACTION_TYPES.contains(&action.action_type.as_str()) {
             return Err(format!(
-                "第 {} 步动作类型不支持: {}",
+                "第 {} 步动作类型在事件阶段不支持: {}",
                 idx + 1,
                 action.action_type
             ));
@@ -480,6 +570,127 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
             return Err(format!("第 {} 步动作的 config 必须是 JSON 对象", idx + 1));
         };
         match action.action_type.as_str() {
+            "read_payload" => {
+                if let Some(fields) = cfg.get("fields").filter(|v| !v.is_null()) {
+                    let Some(arr) = fields.as_array() else {
+                        return Err("read_payload 的 fields 必须是字符串数组".to_string());
+                    };
+                    if arr.len() > 64 {
+                        return Err("read_payload 的 fields 最多 64 项".to_string());
+                    }
+                    for item in arr {
+                        let Some(name) = item.as_str().map(str::trim) else {
+                            return Err("read_payload 的 fields 项必须是字符串".to_string());
+                        };
+                        if !is_valid_identifier(name) {
+                            return Err(format!("read_payload 字段名无效: {name}"));
+                        }
+                    }
+                }
+            }
+            "reject" => {
+                if let Some(status_val) = cfg.get("status").filter(|v| !v.is_null()) {
+                    let Some(code_num) = status_val.as_u64() else {
+                        return Err("reject 的 status 必须是整数 (400/403/409/422)".to_string());
+                    };
+                    if !u16::try_from(code_num)
+                        .map(|s| ALLOWED_REJECT_STATUSES.contains(&s))
+                        .unwrap_or(false)
+                    {
+                        return Err(format!(
+                            "reject 的 status 仅允许 400 / 403 / 409 / 422，收到: {code_num}"
+                        ));
+                    }
+                }
+                let code = cfg
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if code.is_empty() || code.len() > MAX_REJECT_CODE_LEN || !is_valid_identifier(code)
+                {
+                    return Err(format!(
+                        "第 {} 步 reject 的 code 必填且仅允许字母/数字/_/-，最长 {MAX_REJECT_CODE_LEN} 字符",
+                        idx + 1
+                    ));
+                }
+                let message = cfg
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if message.is_empty()
+                    || message.chars().count() > MAX_REJECT_MESSAGE_LEN
+                    || message.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "第 {} 步 reject 的 message 必填、不能包含控制字符且最长 {MAX_REJECT_MESSAGE_LEN} 字符",
+                        idx + 1
+                    ));
+                }
+                if let Some(field_val) = cfg.get("field").filter(|v| !v.is_null()) {
+                    let Some(field) = field_val.as_str().map(str::trim) else {
+                        return Err("reject 的 field 必须是字符串".to_string());
+                    };
+                    if !field.is_empty() && !is_valid_identifier(field) {
+                        return Err(format!("reject 的 field 无效: {field}"));
+                    }
+                }
+            }
+            "set_field" => {
+                let field = cfg
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if field.is_empty() || !is_valid_identifier(field) {
+                    return Err(format!("第 {} 步 set_field 的 field 无效或缺失", idx + 1));
+                }
+                if SYSTEM_FIELDS.contains(&field) {
+                    return Err(format!(
+                        "第 {} 步 set_field 禁止修改系统字段: {field}",
+                        idx + 1
+                    ));
+                }
+                let Some(val) = cfg.get("value") else {
+                    return Err(format!("第 {} 步 set_field 必须指定 value", idx + 1));
+                };
+                if value_contains_env_placeholder(val) {
+                    return Err(format!(
+                        "第 {} 步 set_field 的 value 禁止引用 env: 环境变量",
+                        idx + 1
+                    ));
+                }
+            }
+            "sanitize" => {
+                let field = cfg
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if field.is_empty() || !is_valid_identifier(field) {
+                    return Err(format!("第 {} 步 sanitize 的 field 无效或缺失", idx + 1));
+                }
+                if SYSTEM_FIELDS.contains(&field) {
+                    return Err(format!(
+                        "第 {} 步 sanitize 不能作用于系统字段: {field}",
+                        idx + 1
+                    ));
+                }
+                if let Some(profile_val) = cfg.get("profile").filter(|v| !v.is_null()) {
+                    let Some(profile) = profile_val.as_str().map(str::trim) else {
+                        return Err("sanitize 的 profile 必须是字符串".to_string());
+                    };
+                    if !profile.is_empty() && !is_valid_identifier(profile) {
+                        return Err(format!("sanitize 的 profile 名称无效: {profile}"));
+                    }
+                }
+                if let Some(inline_cfg) = cfg.get("config").filter(|v| !v.is_null()) {
+                    let parsed: SanitizeProfileConfig = serde_json::from_value(inline_cfg.clone())
+                        .map_err(|e| format!("sanitize 的 config 格式无效: {e}"))?;
+                    sanitize::validate_profile_config(&parsed)?;
+                }
+            }
             "delete" => {
                 if !perms.contains(PERM_SUBMISSIONS_DELETE) {
                     return Err(
@@ -826,6 +1037,28 @@ fn validate_env_placeholders_in_str(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn value_contains_env_placeholder(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(start) = rest.find("{{") {
+                let after = &rest[start + 2..];
+                let Some(end) = after.find("}}") else {
+                    break;
+                };
+                if after[..end].trim().starts_with("env:") {
+                    return true;
+                }
+                rest = &after[end + 2..];
+            }
+            false
+        }
+        Value::Array(items) => items.iter().any(value_contains_env_placeholder),
+        Value::Object(map) => map.values().any(value_contains_env_placeholder),
+        _ => false,
+    }
+}
+
 fn trunc_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_micros(ts.timestamp_micros()).unwrap_or(ts)
 }
@@ -953,6 +1186,7 @@ pub async fn dispatch_pending_events(db: &DatabaseConnection) -> Result<usize, S
             scope = scope.add(webhook_endpoints::Column::GroupId.eq(gid.clone()));
         }
         let endpoints = webhook_endpoints::Entity::find()
+            .filter(webhook_endpoints::Column::Phase.eq(PHASE_EVENT))
             .filter(webhook_endpoints::Column::Enabled.eq(true))
             .filter(webhook_endpoints::Column::CircuitBrokenAt.is_null())
             .filter(scope)
@@ -2815,6 +3049,1096 @@ async fn run_pipeline(
     Ok(())
 }
 
+/// Backend-verified authentication context passed read-only into `before_submission_create`
+/// pre-hooks as `auth.is_admin` and `auth.admin_id`. Never derived from request payload.
+#[derive(Debug, Clone, Default)]
+pub struct SubmitAuthContext {
+    pub is_admin: bool,
+    pub admin_id: Option<String>,
+    pub allow_admin_fields: bool,
+    pub token_id: Option<String>,
+}
+
+/// Result of running the synchronous serial `before_submission_create` pre-hook chain.
+#[derive(Debug, Clone)]
+pub enum PreHookOutcome {
+    Allow(Map<String, Value>),
+    Reject {
+        status: u16,
+        code: String,
+        message: String,
+        field: String,
+    },
+}
+
+enum PreHookStepOutcome {
+    Continue,
+    Reject {
+        status: u16,
+        code: String,
+        message: String,
+        field: String,
+    },
+    /// Security invariant violation (e.g. unauthorized `set_field` on admin_only/system field).
+    /// Never fails open even when `form_settings.pre_hook_fail_open` is enabled.
+    PolicyViolation {
+        status: u16,
+        code: String,
+        message: String,
+        field: String,
+    },
+    Timeout(String),
+    TransientError(String),
+}
+
+fn hash_draft_payload(draft: &Map<String, Value>) -> String {
+    let serialized = serde_json::to_vec(draft).unwrap_or_default();
+    hex::encode(Sha256::digest(&serialized))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_pre_hook_run(
+    db: &DatabaseConnection,
+    form_id: &str,
+    draft_hash: &str,
+    hook_id: &str,
+    position: i32,
+    status: &str,
+    error: Option<&str>,
+    duration_ms: i64,
+) {
+    let truncated_err = error.map(|msg| {
+        msg.chars()
+            .filter(|c| !c.is_control())
+            .take(500)
+            .collect::<String>()
+    });
+    let row = pre_hook_runs::ActiveModel {
+        id: Set(format!("phr_{}", Uuid::new_v4().simple())),
+        form_id: Set(form_id.to_string()),
+        submission_draft_hash: Set(draft_hash.to_string()),
+        hook_id: Set(hook_id.to_string()),
+        position: Set(position),
+        status: Set(status.to_string()),
+        error: Set(truncated_err),
+        duration_ms: Set(duration_ms.max(0)),
+        created_at: Set(Utc::now()),
+    };
+    if let Err(e) = pre_hook_runs::Entity::insert(row).exec(db).await {
+        tracing::warn!(error = %e, hook_id, "failed to record pre_hook_runs entry");
+    }
+}
+
+/// Runs all enabled `before_submission_create` pre-hooks for a single submission
+/// strictly serially in `(position ASC, created_at ASC, id ASC)` order.
+///
+/// Different submissions execute concurrently (no global lock). Any `reject`
+/// immediately stops the chain before INSERT with zero submission/event/outbox
+/// side effects.
+pub async fn run_before_submission_create(
+    db: &DatabaseConnection,
+    form: &forms::Model,
+    form_schema: &FormSchema,
+    form_settings: &FormSettings,
+    initial_draft: Map<String, Value>,
+    auth: &SubmitAuthContext,
+) -> PreHookOutcome {
+    let mut scope = Condition::any().add(webhook_endpoints::Column::FormId.eq(&form.id));
+    if let Some(gid) = &form.group_id {
+        scope = scope.add(webhook_endpoints::Column::GroupId.eq(gid.clone()));
+    }
+    let endpoints = match webhook_endpoints::Entity::find()
+        .filter(webhook_endpoints::Column::Phase.eq(PHASE_BEFORE_SUBMISSION_CREATE))
+        .filter(webhook_endpoints::Column::Enabled.eq(true))
+        .filter(webhook_endpoints::Column::CircuitBrokenAt.is_null())
+        .filter(scope)
+        .order_by_asc(webhook_endpoints::Column::Position)
+        .order_by_asc(webhook_endpoints::Column::CreatedAt)
+        .order_by_asc(webhook_endpoints::Column::Id)
+        .all(db)
+        .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::error!(error = %e, form_id = %form.id, "failed to load pre-hooks");
+            if form_settings.pre_hook_fail_open {
+                return PreHookOutcome::Allow(initial_draft);
+            }
+            return PreHookOutcome::Reject {
+                status: 422,
+                code: "pre_hook_failed".to_string(),
+                message: "submission pre-check failed".to_string(),
+                field: String::new(),
+            };
+        }
+    };
+
+    if endpoints.is_empty() {
+        return PreHookOutcome::Allow(initial_draft);
+    }
+
+    let draft_hash = hash_draft_payload(&initial_draft);
+    let mut current_draft = initial_draft;
+    let chain_start = Instant::now();
+    let total_budget = Duration::from_millis(PRE_HOOK_TOTAL_BUDGET_MS);
+
+    for endpoint in endpoints {
+        let elapsed_total = chain_start.elapsed();
+        if elapsed_total >= total_budget {
+            record_pre_hook_run(
+                db,
+                &form.id,
+                &draft_hash,
+                &endpoint.id,
+                endpoint.position,
+                "timeout",
+                Some("pre-hook total chain time budget exceeded"),
+                0,
+            )
+            .await;
+            if form_settings.pre_hook_fail_open {
+                break;
+            }
+            return PreHookOutcome::Reject {
+                status: 422,
+                code: "pre_hook_timeout".to_string(),
+                message: "submission pre-check timed out".to_string(),
+                field: String::new(),
+            };
+        }
+        let remaining_budget = total_budget - elapsed_total;
+        let hook_timeout = Duration::from_millis(endpoint.timeout_ms.clamp(200, 5_000) as u64)
+            .min(remaining_budget);
+
+        let actions = match webhook_actions::Entity::find()
+            .filter(webhook_actions::Column::EndpointId.eq(&endpoint.id))
+            .filter(webhook_actions::Column::Enabled.eq(true))
+            .order_by_asc(webhook_actions::Column::Position)
+            .all(db)
+            .await
+        {
+            Ok(list) => list,
+            Err(e) => {
+                record_pre_hook_run(
+                    db,
+                    &form.id,
+                    &draft_hash,
+                    &endpoint.id,
+                    endpoint.position,
+                    "error",
+                    Some(&format!("load actions failed: {e}")),
+                    0,
+                )
+                .await;
+                if form_settings.pre_hook_fail_open {
+                    continue;
+                }
+                return PreHookOutcome::Reject {
+                    status: 422,
+                    code: "pre_hook_failed".to_string(),
+                    message: "submission pre-check failed".to_string(),
+                    field: String::new(),
+                };
+            }
+        };
+
+        let hook_start = Instant::now();
+        let mut working_draft = current_draft.clone();
+        let step_result = tokio::time::timeout(
+            hook_timeout,
+            run_pre_hook_actions(
+                db,
+                &endpoint,
+                form,
+                form_schema,
+                form_settings,
+                &actions,
+                &mut working_draft,
+                auth,
+                hook_timeout,
+            ),
+        )
+        .await;
+        let duration_ms = hook_start.elapsed().as_millis().min(i64::MAX as u128) as i64;
+
+        match step_result {
+            Ok(PreHookStepOutcome::Continue) => {
+                current_draft = working_draft;
+                record_pre_hook_run(
+                    db,
+                    &form.id,
+                    &draft_hash,
+                    &endpoint.id,
+                    endpoint.position,
+                    "ok",
+                    None,
+                    duration_ms,
+                )
+                .await;
+            }
+            Ok(PreHookStepOutcome::Reject {
+                status,
+                code,
+                message,
+                field,
+            }) => {
+                record_pre_hook_run(
+                    db,
+                    &form.id,
+                    &draft_hash,
+                    &endpoint.id,
+                    endpoint.position,
+                    "rejected",
+                    Some(&format!("{code}: {message}")),
+                    duration_ms,
+                )
+                .await;
+                return PreHookOutcome::Reject {
+                    status,
+                    code,
+                    message,
+                    field,
+                };
+            }
+            Ok(PreHookStepOutcome::PolicyViolation {
+                status,
+                code,
+                message,
+                field,
+            }) => {
+                record_pre_hook_run(
+                    db,
+                    &form.id,
+                    &draft_hash,
+                    &endpoint.id,
+                    endpoint.position,
+                    "error",
+                    Some(&format!("{code}: {message}")),
+                    duration_ms,
+                )
+                .await;
+                return PreHookOutcome::Reject {
+                    status,
+                    code,
+                    message,
+                    field,
+                };
+            }
+            Ok(PreHookStepOutcome::Timeout(err)) => {
+                record_pre_hook_run(
+                    db,
+                    &form.id,
+                    &draft_hash,
+                    &endpoint.id,
+                    endpoint.position,
+                    "timeout",
+                    Some(&err),
+                    duration_ms,
+                )
+                .await;
+                if form_settings.pre_hook_fail_open {
+                    continue;
+                }
+                return PreHookOutcome::Reject {
+                    status: 422,
+                    code: "pre_hook_timeout".to_string(),
+                    message: "submission pre-check timed out".to_string(),
+                    field: String::new(),
+                };
+            }
+            Ok(PreHookStepOutcome::TransientError(err)) => {
+                record_pre_hook_run(
+                    db,
+                    &form.id,
+                    &draft_hash,
+                    &endpoint.id,
+                    endpoint.position,
+                    "error",
+                    Some(&err),
+                    duration_ms,
+                )
+                .await;
+                if form_settings.pre_hook_fail_open {
+                    // Roll back any partial modifications made by the failed hook.
+                    continue;
+                }
+                return PreHookOutcome::Reject {
+                    status: 422,
+                    code: "pre_hook_failed".to_string(),
+                    message: "submission pre-check failed".to_string(),
+                    field: String::new(),
+                };
+            }
+            Err(_elapsed) => {
+                record_pre_hook_run(
+                    db,
+                    &form.id,
+                    &draft_hash,
+                    &endpoint.id,
+                    endpoint.position,
+                    "timeout",
+                    Some("pre-hook execution timed out"),
+                    duration_ms,
+                )
+                .await;
+                if form_settings.pre_hook_fail_open {
+                    continue;
+                }
+                return PreHookOutcome::Reject {
+                    status: 422,
+                    code: "pre_hook_timeout".to_string(),
+                    message: "submission pre-check timed out".to_string(),
+                    field: String::new(),
+                };
+            }
+        }
+    }
+
+    PreHookOutcome::Allow(current_draft)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pre_hook_actions(
+    db: &DatabaseConnection,
+    endpoint: &webhook_endpoints::Model,
+    form: &forms::Model,
+    form_schema: &FormSchema,
+    form_settings: &FormSettings,
+    actions: &[webhook_actions::Model],
+    working_draft: &mut Map<String, Value>,
+    auth: &SubmitAuthContext,
+    hook_timeout: Duration,
+) -> PreHookStepOutcome {
+    let perms = endpoint_permissions(endpoint);
+    let mut root = Map::new();
+    root.insert(
+        "form".to_string(),
+        json!({
+            "id": form.id,
+            "slug": form.slug,
+            "name": form.name,
+            "description": form.description,
+            "group_id": form.group_id,
+        }),
+    );
+    root.insert(
+        "auth".to_string(),
+        json!({
+            "is_admin": auth.is_admin,
+            "admin_id": auth.admin_id,
+        }),
+    );
+    root.insert("draft".to_string(), Value::Object(working_draft.clone()));
+    root.insert("vars".to_string(), json!({}));
+
+    let mut ctx = PipelineContext {
+        root,
+        last_http_status: None,
+        verified_parent_emails: HashMap::new(),
+        logs: Vec::new(),
+    };
+
+    let mut skip_next = false;
+
+    for action in actions {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let cfg = action.config.as_object().cloned().unwrap_or_default();
+        match action.action_type.as_str() {
+            "read_payload" => {
+                let view = if let Some(fields) = cfg.get("fields").and_then(Value::as_array) {
+                    let mut subset = Map::new();
+                    for item in fields {
+                        if let Some(name) = item.as_str().map(str::trim) {
+                            if let Some(val) = working_draft.get(name) {
+                                subset.insert(name.to_string(), val.clone());
+                            }
+                        }
+                    }
+                    subset
+                } else {
+                    working_draft.clone()
+                };
+                ctx.root.insert("draft".to_string(), Value::Object(view));
+            }
+            "read_parent_submission" => {
+                let alias = match validate_parent_alias_key(&cfg) {
+                    Ok(Some(name)) => name,
+                    Ok(None) => "parent".to_string(),
+                    Err(e) => return PreHookStepOutcome::TransientError(e),
+                };
+                let parent_field = cfg
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("parent_id");
+                let parent_id = if let Some(explicit) = cfg
+                    .get("parent_id")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    match ctx.render_string(explicit, false) {
+                        Ok(v) => v.trim().to_string(),
+                        Err(e) => return PreHookStepOutcome::TransientError(e),
+                    }
+                } else {
+                    working_draft
+                        .get(parent_field)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                if parent_id.is_empty() {
+                    ctx.root.insert(alias, Value::Null);
+                    continue;
+                }
+                let parent = match submissions::Entity::find_by_id(parent_id)
+                    .filter(submissions::Column::FormId.eq(&form.id))
+                    .filter(submissions::Column::DeletedAt.is_null())
+                    .one(db)
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) => return PreHookStepOutcome::TransientError(e.to_string()),
+                };
+                match parent {
+                    Some(p) if statuses::can_webhook_read(form_settings, &p.status) => {
+                        let view =
+                            build_submission_view(&p, Some(form_schema), &perms, None, false);
+                        ctx.root.insert(alias, view);
+                    }
+                    _ => {
+                        ctx.root.insert(alias, Value::Null);
+                    }
+                }
+            }
+            "query_submissions" => {
+                let target_form_id = match cfg
+                    .get("form_id")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    Some(tpl) => match ctx.render_string(tpl, false) {
+                        Ok(v) => v,
+                        Err(e) => return PreHookStepOutcome::TransientError(e),
+                    },
+                    None => form.id.clone(),
+                };
+                let target_form = if target_form_id == form.id {
+                    form.clone()
+                } else {
+                    let other = match forms::Entity::find_by_id(target_form_id).one(db).await {
+                        Ok(Some(f)) => f,
+                        Ok(None) => {
+                            return PreHookStepOutcome::TransientError(
+                                "query_submissions: 目标表单不存在".to_string(),
+                            );
+                        }
+                        Err(e) => return PreHookStepOutcome::TransientError(e.to_string()),
+                    };
+                    if !form_in_endpoint_scope(endpoint, &other) {
+                        return PreHookStepOutcome::PolicyViolation {
+                            status: 403,
+                            code: "cross_form_denied".to_string(),
+                            message: "cross-form query denied".to_string(),
+                            field: String::new(),
+                        };
+                    }
+                    other
+                };
+                let t_settings = FormSettings::from_value(&target_form.settings);
+                let t_schema = schema::parse_schema(&target_form.schema).ok();
+                let readable_statuses: Vec<String> = statuses::views(&t_settings)
+                    .into_iter()
+                    .filter(|s| s.webhook_read)
+                    .map(|s| s.key)
+                    .collect();
+
+                let status_filter = match cfg
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    Some(tpl) => {
+                        let s = match ctx.render_string(tpl, false) {
+                            Ok(v) => v,
+                            Err(e) => return PreHookStepOutcome::TransientError(e),
+                        };
+                        if !readable_statuses.iter().any(|k| k == &s) {
+                            return PreHookStepOutcome::TransientError(format!(
+                                "query_submissions: 状态 {s} 不存在或不允许 Webhook 读取"
+                            ));
+                        }
+                        Some(s)
+                    }
+                    None => None,
+                };
+                let parent_filter = match cfg
+                    .get("parent_id")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    Some(tpl) => match ctx.render_string(tpl, false) {
+                        Ok(v) => Some(v),
+                        Err(e) => return PreHookStepOutcome::TransientError(e),
+                    },
+                    None => None,
+                };
+                let limit = cfg
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 50);
+
+                let mut query = submissions::Entity::find()
+                    .filter(submissions::Column::FormId.eq(&target_form.id))
+                    .filter(submissions::Column::DeletedAt.is_null())
+                    .filter(submissions::Column::Status.is_in(readable_statuses));
+                if let Some(sf) = status_filter {
+                    query = query.filter(submissions::Column::Status.eq(sf));
+                }
+                let fetch_limit = if parent_filter.is_some() || cfg.contains_key("field_equals") {
+                    200
+                } else {
+                    limit
+                };
+                let rows = match query
+                    .order_by_desc(submissions::Column::CreatedAt)
+                    .order_by_desc(submissions::Column::Id)
+                    .limit(fetch_limit)
+                    .all(db)
+                    .await
+                {
+                    Ok(list) => list,
+                    Err(e) => return PreHookStepOutcome::TransientError(e.to_string()),
+                };
+
+                let mut rendered_field_eq: Vec<(String, String)> = Vec::new();
+                if let Some(fe) = cfg.get("field_equals").and_then(Value::as_object) {
+                    for (k, v) in fe.iter().take(5) {
+                        let expected = match ctx.render_string(&value_to_string(v), false) {
+                            Ok(val) => val,
+                            Err(e) => return PreHookStepOutcome::TransientError(e),
+                        };
+                        rendered_field_eq.push((k.clone(), expected));
+                    }
+                }
+                let parent_field = cfg
+                    .get("parent_field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("parent_id");
+
+                let mut matched = Vec::new();
+                for row in rows {
+                    let payload_map = row.payload.as_object();
+                    if let Some(pid) = parent_filter.as_deref() {
+                        let actual = payload_map
+                            .and_then(|m| m.get(parent_field))
+                            .map(value_to_string)
+                            .unwrap_or_default();
+                        if actual != pid {
+                            continue;
+                        }
+                    }
+                    let mut eq_ok = true;
+                    for (k, expected) in &rendered_field_eq {
+                        let actual = payload_map
+                            .and_then(|m| m.get(k))
+                            .map(value_to_string)
+                            .unwrap_or_default();
+                        if actual != *expected {
+                            eq_ok = false;
+                            break;
+                        }
+                    }
+                    if !eq_ok {
+                        continue;
+                    }
+                    matched.push(build_submission_view(
+                        &row,
+                        t_schema.as_ref(),
+                        &perms,
+                        None,
+                        false,
+                    ));
+                    if matched.len() as u64 >= limit {
+                        break;
+                    }
+                }
+                let out_key = cfg
+                    .get("as")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("submissions");
+                if RESERVED_CONTEXT_KEYS.contains(&out_key) {
+                    return PreHookStepOutcome::TransientError(format!(
+                        "query_submissions 输出键不能使用保留名称: {out_key}"
+                    ));
+                }
+                ctx.root.insert(out_key.to_string(), Value::Array(matched));
+            }
+            "condition" => {
+                let passed = evaluate_condition(&ctx, &cfg);
+                let on_false = cfg
+                    .get("on_false")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stop");
+                if !passed {
+                    if on_false == "skip_next" {
+                        skip_next = true;
+                    } else {
+                        return PreHookStepOutcome::Continue;
+                    }
+                }
+            }
+            "set_field" => {
+                let field_name = cfg
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if field_name.is_empty() || SYSTEM_FIELDS.contains(&field_name) {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 400,
+                        code: "invalid_field".to_string(),
+                        message: format!("cannot modify system or invalid field: {field_name}"),
+                        field: String::new(),
+                    };
+                }
+                let Some(field_def) = form_schema.fields.iter().find(|f| f.name == field_name)
+                else {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 400,
+                        code: "invalid_field".to_string(),
+                        message: format!("field is not defined in form schema: {field_name}"),
+                        field: String::new(),
+                    };
+                };
+                if field_def.derived.is_some() {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 400,
+                        code: "invalid_field".to_string(),
+                        message: format!("cannot modify derived field: {field_name}"),
+                        field: field_name.to_string(),
+                    };
+                }
+                if field_def.admin_only && !auth.allow_admin_fields {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 403,
+                        code: "admin_field_forbidden".to_string(),
+                        message: "admin authentication required for admin_only field".to_string(),
+                        field: field_name.to_string(),
+                    };
+                }
+                let Some(raw_val) = cfg.get("value") else {
+                    return PreHookStepOutcome::TransientError("set_field 缺少 value".to_string());
+                };
+                if value_contains_env_placeholder(raw_val) {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 400,
+                        code: "invalid_field_value".to_string(),
+                        message: "set_field value cannot reference env secrets".to_string(),
+                        field: field_name.to_string(),
+                    };
+                }
+                let mut rendered = match ctx.render_json(raw_val) {
+                    Ok(v) => v,
+                    Err(e) => return PreHookStepOutcome::TransientError(e),
+                };
+                // Immediately re-sanitize HTML/sanitized fields after modification.
+                if field_def.kind == "html" || field_def.sanitize_profile.is_some() {
+                    if let Value::String(text) = rendered {
+                        let profile_name = field_def.sanitize_profile.as_deref().unwrap_or("html");
+                        let profile = sanitize::resolve_profile(
+                            profile_name,
+                            &form_settings.sanitize_profiles,
+                            None,
+                        );
+                        rendered = Value::String(sanitize::sanitize_with_profile(
+                            &text,
+                            &profile,
+                            field_def.max_length,
+                        ));
+                    }
+                }
+                working_draft.insert(field_name.to_string(), rendered.clone());
+                if let Some(draft_obj) = ctx.root.get_mut("draft").and_then(Value::as_object_mut) {
+                    draft_obj.insert(field_name.to_string(), rendered);
+                }
+            }
+            "sanitize" => {
+                let field_name = cfg
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if field_name.is_empty() || SYSTEM_FIELDS.contains(&field_name) {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 400,
+                        code: "invalid_field".to_string(),
+                        message: format!("cannot sanitize system or invalid field: {field_name}"),
+                        field: String::new(),
+                    };
+                }
+                let Some(field_def) = form_schema.fields.iter().find(|f| f.name == field_name)
+                else {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 400,
+                        code: "invalid_field".to_string(),
+                        message: format!("field is not defined in form schema: {field_name}"),
+                        field: String::new(),
+                    };
+                };
+                if field_def.admin_only && !auth.allow_admin_fields {
+                    return PreHookStepOutcome::PolicyViolation {
+                        status: 403,
+                        code: "admin_field_forbidden".to_string(),
+                        message: "admin authentication required for admin_only field".to_string(),
+                        field: field_name.to_string(),
+                    };
+                }
+                let inline_override =
+                    if let Some(inline_cfg) = cfg.get("config").filter(|v| !v.is_null()) {
+                        let parsed: SanitizeProfileConfig =
+                            match serde_json::from_value(inline_cfg.clone()) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return PreHookStepOutcome::TransientError(format!(
+                                        "sanitize config 无效: {e}"
+                                    ));
+                                }
+                            };
+                        if let Err(e) = sanitize::validate_profile_config(&parsed) {
+                            return PreHookStepOutcome::TransientError(e);
+                        }
+                        Some(parsed)
+                    } else {
+                        None
+                    };
+                let profile_name = cfg
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .or(field_def.sanitize_profile.as_deref())
+                    .unwrap_or("html");
+                let profile = sanitize::resolve_profile(
+                    profile_name,
+                    &form_settings.sanitize_profiles,
+                    inline_override.as_ref(),
+                );
+                if let Some(Value::String(raw_text)) = working_draft.get(field_name) {
+                    let cleaned =
+                        sanitize::sanitize_with_profile(raw_text, &profile, field_def.max_length);
+                    working_draft.insert(field_name.to_string(), Value::String(cleaned.clone()));
+                    if let Some(draft_obj) =
+                        ctx.root.get_mut("draft").and_then(Value::as_object_mut)
+                    {
+                        draft_obj.insert(field_name.to_string(), Value::String(cleaned));
+                    }
+                }
+            }
+            "http_request" => {
+                let raw_url = cfg
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let parsed_url = match settings::validate_webhook_url(raw_url) {
+                    Ok(u) => u,
+                    Err(e) => return PreHookStepOutcome::TransientError(e),
+                };
+                let method_str = cfg
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("POST")
+                    .trim()
+                    .to_ascii_uppercase();
+                let method = match reqwest::Method::from_bytes(method_str.as_bytes()) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        return PreHookStepOutcome::TransientError(format!(
+                            "无效 HTTP 方法: {method_str}"
+                        ));
+                    }
+                };
+                let body_bytes = if method == reqwest::Method::GET {
+                    Vec::new()
+                } else {
+                    let rendered_body = match cfg.get("body") {
+                        Some(b) if !b.is_null() => match ctx.render_json(b) {
+                            Ok(v) => v,
+                            Err(e) => return PreHookStepOutcome::TransientError(e),
+                        },
+                        _ => json!({
+                            "phase": PHASE_BEFORE_SUBMISSION_CREATE,
+                            "form": ctx.root.get("form").cloned().unwrap_or(Value::Null),
+                            "draft": Value::Object(working_draft.clone()),
+                            "auth": ctx.root.get("auth").cloned().unwrap_or(Value::Null),
+                        }),
+                    };
+                    let bytes = match serde_json::to_vec(&rendered_body) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return PreHookStepOutcome::TransientError(format!(
+                                "无法序列化 HTTP 请求体: {e}"
+                            ));
+                        }
+                    };
+                    if bytes.len() > MAX_HTTP_REQUEST_BYTES {
+                        return PreHookStepOutcome::TransientError(
+                            "Webhook HTTP 请求体超出 256KB 限制".to_string(),
+                        );
+                    }
+                    bytes
+                };
+
+                let client = match shared_http_client() {
+                    Ok(c) => c,
+                    Err(e) => return PreHookStepOutcome::TransientError(e),
+                };
+                let mut req = client
+                    .request(method.clone(), parsed_url)
+                    .timeout(hook_timeout);
+
+                let timestamp = Utc::now().timestamp().to_string();
+                req = req
+                    .header("X-RForm-Phase", PHASE_BEFORE_SUBMISSION_CREATE)
+                    .header("X-RForm-Form-Id", &form.id)
+                    .header("X-RForm-Hook-Id", &endpoint.id)
+                    .header("X-RForm-Timestamp", &timestamp);
+
+                if let Some(secret_raw) =
+                    endpoint.secret.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let secret = match resolve_secret_value(secret_raw) {
+                        Ok(s) => s,
+                        Err(e) => return PreHookStepOutcome::TransientError(e),
+                    };
+                    let mut sign_input = Vec::with_capacity(timestamp.len() + 1 + body_bytes.len());
+                    sign_input.extend_from_slice(timestamp.as_bytes());
+                    sign_input.push(b'.');
+                    sign_input.extend_from_slice(&body_bytes);
+                    let sig = hmac_sha256_hex(secret.as_bytes(), &sign_input);
+                    req = req.header("X-RForm-Signature", format!("sha256={sig}"));
+
+                    if let (Some(prev_raw), Some(rotated_at)) = (
+                        endpoint
+                            .previous_secret
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty()),
+                        endpoint.secret_rotated_at,
+                    ) {
+                        if Utc::now() - rotated_at
+                            <= ChronoDuration::hours(SECRET_ROTATION_GRACE_HOURS)
+                        {
+                            if let Ok(prev_secret) = resolve_secret_value(prev_raw) {
+                                let prev_sig = hmac_sha256_hex(prev_secret.as_bytes(), &sign_input);
+                                req = req.header(
+                                    "X-RForm-Signature-Previous",
+                                    format!("sha256={prev_sig}"),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if let Some(headers_map) = cfg.get("headers").and_then(Value::as_object) {
+                    for (k, v) in headers_map {
+                        if is_reserved_http_header(k) {
+                            return PreHookStepOutcome::TransientError(format!(
+                                "http_request 禁止覆盖保留请求头: {k}"
+                            ));
+                        }
+                        let val_tpl = v.as_str().unwrap_or("");
+                        let rendered_val = match ctx.render_string(val_tpl, true) {
+                            Ok(s) => s,
+                            Err(e) => return PreHookStepOutcome::TransientError(e),
+                        };
+                        if rendered_val.chars().any(char::is_control) {
+                            return PreHookStepOutcome::TransientError(format!(
+                                "请求头 {k} 渲染结果包含非法控制字符"
+                            ));
+                        }
+                        let name = match HeaderName::from_bytes(k.as_bytes()) {
+                            Ok(n) => n,
+                            Err(_) => {
+                                return PreHookStepOutcome::TransientError(format!(
+                                    "无效请求头名称: {k}"
+                                ));
+                            }
+                        };
+                        let value = match HeaderValue::from_str(&rendered_val) {
+                            Ok(val) => val,
+                            Err(_) => {
+                                return PreHookStepOutcome::TransientError(format!(
+                                    "无效请求头值: {k}"
+                                ));
+                            }
+                        };
+                        req = req.header(name, value);
+                    }
+                }
+                if method != reqwest::Method::GET {
+                    req = req
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(body_bytes);
+                }
+
+                let mut resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) if e.is_timeout() => {
+                        return PreHookStepOutcome::Timeout(format!(
+                            "前置 Hook HTTP 请求超时: {e}"
+                        ));
+                    }
+                    Err(e) => {
+                        return PreHookStepOutcome::TransientError(format!(
+                            "前置 Hook HTTP 请求失败: {e}"
+                        ));
+                    }
+                };
+                let status_code = resp.status().as_u16() as i32;
+                let mut buf = Vec::new();
+                while let Some(chunk) = match resp.chunk().await {
+                    Ok(c) => c,
+                    Err(e) if e.is_timeout() => {
+                        return PreHookStepOutcome::Timeout(format!(
+                            "读取前置 Hook HTTP 响应超时: {e}"
+                        ));
+                    }
+                    Err(e) => {
+                        return PreHookStepOutcome::TransientError(format!(
+                            "读取前置 Hook HTTP 响应失败: {e}"
+                        ));
+                    }
+                } {
+                    let remaining = MAX_HTTP_RESPONSE_BYTES.saturating_sub(buf.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                }
+                let body_str = String::from_utf8_lossy(&buf).to_string();
+                let parsed_json_res: Result<Value, _> = serde_json::from_str(&body_str);
+                let expect_json = cfg
+                    .get("expect_json")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let parsed_json = match parsed_json_res {
+                    Ok(v) => v,
+                    Err(_) if expect_json => {
+                        return PreHookStepOutcome::TransientError(
+                            "前置 Hook HTTP 响应不是合法 JSON".to_string(),
+                        );
+                    }
+                    Err(_) => Value::Null,
+                };
+
+                if !(200..300).contains(&status_code) {
+                    return PreHookStepOutcome::TransientError(format!(
+                        "前置 Hook HTTP 返回非 2xx 状态码: {status_code}"
+                    ));
+                }
+
+                let out_key = cfg
+                    .get("as")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("http");
+                if RESERVED_CONTEXT_KEYS.contains(&out_key) {
+                    return PreHookStepOutcome::TransientError(format!(
+                        "http_request 输出键不能使用保留名称: {out_key}"
+                    ));
+                }
+                ctx.root.insert(
+                    out_key.to_string(),
+                    json!({
+                        "status": status_code,
+                        "body": body_str,
+                        "json": parsed_json,
+                    }),
+                );
+            }
+            "reject" => {
+                let status = cfg
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|s| ALLOWED_REJECT_STATUSES.contains(s))
+                    .unwrap_or(400);
+                let raw_code = cfg
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("rejected");
+                let code = if !raw_code.is_empty()
+                    && raw_code.len() <= MAX_REJECT_CODE_LEN
+                    && is_valid_identifier(raw_code)
+                {
+                    raw_code.to_string()
+                } else {
+                    "rejected".to_string()
+                };
+                let raw_message = cfg
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("submission rejected");
+                let rendered_msg = ctx
+                    .render_string(raw_message, false)
+                    .unwrap_or_else(|_| raw_message.to_string());
+                let clean_message: String = rendered_msg
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_REJECT_MESSAGE_LEN)
+                    .collect();
+                let message = if clean_message.is_empty() {
+                    "submission rejected".to_string()
+                } else {
+                    clean_message
+                };
+                let raw_field = cfg
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let field = if !raw_field.is_empty()
+                    && form_schema.fields.iter().any(|f| f.name == raw_field)
+                {
+                    raw_field.to_string()
+                } else {
+                    String::new()
+                };
+                return PreHookStepOutcome::Reject {
+                    status,
+                    code,
+                    message,
+                    field,
+                };
+            }
+            other => {
+                return PreHookStepOutcome::PolicyViolation {
+                    status: 400,
+                    code: "invalid_pre_hook_action".to_string(),
+                    message: format!("disallowed pre-hook action: {other}"),
+                    field: String::new(),
+                };
+            }
+        }
+    }
+
+    PreHookStepOutcome::Continue
+}
+
 /// Mask outbound signing secret for API responses (never expose raw secret).
 pub fn endpoint_public_json(
     endpoint: &webhook_endpoints::Model,
@@ -2830,6 +4154,8 @@ pub fn endpoint_public_json(
         "name": endpoint.name,
         "form_id": endpoint.form_id,
         "group_id": endpoint.group_id,
+        "phase": endpoint.phase,
+        "position": endpoint.position,
         "event_types": endpoint.event_types,
         "filters": endpoint.filters,
         "secret_mode": secret_mode,
@@ -2875,11 +4201,19 @@ pub async fn delete_for_form<C: sea_orm::ConnectionTrait>(
             .filter(webhook_deliveries::Column::EndpointId.is_in(endpoint_ids.clone()))
             .exec(db)
             .await?;
+        pre_hook_runs::Entity::delete_many()
+            .filter(pre_hook_runs::Column::HookId.is_in(endpoint_ids.clone()))
+            .exec(db)
+            .await?;
         webhook_endpoints::Entity::delete_many()
             .filter(webhook_endpoints::Column::Id.is_in(endpoint_ids))
             .exec(db)
             .await?;
     }
+    pre_hook_runs::Entity::delete_many()
+        .filter(pre_hook_runs::Column::FormId.eq(form_id))
+        .exec(db)
+        .await?;
     webhook_deliveries::Entity::delete_many()
         .filter(webhook_deliveries::Column::FormId.eq(form_id))
         .exec(db)
@@ -2910,6 +4244,10 @@ pub async fn delete_for_group<C: sea_orm::ConnectionTrait>(
             .await?;
         webhook_deliveries::Entity::delete_many()
             .filter(webhook_deliveries::Column::EndpointId.is_in(endpoint_ids.clone()))
+            .exec(db)
+            .await?;
+        pre_hook_runs::Entity::delete_many()
+            .filter(pre_hook_runs::Column::HookId.is_in(endpoint_ids.clone()))
             .exec(db)
             .await?;
         webhook_endpoints::Entity::delete_many()
@@ -3176,6 +4514,8 @@ mod tests {
             name: "bad email".to_string(),
             form_id: Some("f1".to_string()),
             group_id: None,
+            phase: PHASE_EVENT.to_string(),
+            position: 0,
             event_types: vec![events::EVENT_SUBMISSION_CREATED.to_string()],
             filters: json!({}),
             permissions: vec![],
@@ -3224,6 +4564,8 @@ mod tests {
             name: "deleter".to_string(),
             form_id: Some("f1".to_string()),
             group_id: None,
+            phase: PHASE_EVENT.to_string(),
+            position: 0,
             event_types: vec![events::EVENT_SUBMISSION_CREATED.to_string()],
             filters: json!({}),
             permissions: vec![],
@@ -3250,6 +4592,8 @@ mod tests {
             name: "http check".to_string(),
             form_id: Some("f1".to_string()),
             group_id: None,
+            phase: PHASE_EVENT.to_string(),
+            position: 0,
             event_types: vec![events::EVENT_SUBMISSION_CREATED.to_string()],
             filters: json!({}),
             permissions: vec![],
@@ -3338,6 +4682,8 @@ mod tests {
             name: "parent check".to_string(),
             form_id: Some("f1".to_string()),
             group_id: None,
+            phase: PHASE_EVENT.to_string(),
+            position: 0,
             event_types: vec![events::EVENT_SUBMISSION_CREATED.to_string()],
             filters: json!({}),
             permissions: vec![],
@@ -3386,6 +4732,8 @@ mod tests {
             name: "cond check".to_string(),
             form_id: Some("f1".to_string()),
             group_id: None,
+            phase: PHASE_EVENT.to_string(),
+            position: 0,
             event_types: vec![events::EVENT_SUBMISSION_CREATED.to_string()],
             filters: json!({}),
             permissions: vec![],
@@ -3538,6 +4886,8 @@ mod tests {
             name: "email array check".to_string(),
             form_id: Some("f1".to_string()),
             group_id: None,
+            phase: PHASE_EVENT.to_string(),
+            position: 0,
             event_types: vec![events::EVENT_SUBMISSION_STATUS_CHANGED.to_string()],
             filters: json!({}),
             permissions: perms.into_iter().map(ToString::to_string).collect(),

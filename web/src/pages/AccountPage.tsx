@@ -1,13 +1,18 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Check, Copy, KeyRound, LogOut, Plus, X } from 'lucide-react';
+import { Check, Copy, KeyRound, LogOut, Plus, ShieldCheck, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, setCsrfToken } from '../lib/api';
 import { copyToClipboard, formatTime } from '../lib/format';
 import type {
   ApiTokenRecord,
   ApiTokensResponse,
+  FormGroupListResponse,
+  FormsIndexResponse,
   PasswordChangeResponse,
+  SecuritySettingsResponse,
+  SubmissionTokenRecord,
+  SubmissionTokensResponse,
 } from '../lib/types';
 
 export function AccountPage() {
@@ -33,6 +38,32 @@ export function AccountPage() {
   const copyTimer = useRef<number | null>(null);
   const tokenReqRef = useRef(0);
   const tokensAbortRef = useRef<AbortController | null>(null);
+
+  // Admin login Cap security settings
+  const [secSettings, setSecSettings] = useState<SecuritySettingsResponse | null>(null);
+  const [secLoading, setSecLoading] = useState(true);
+  const [secSaving, setSecSaving] = useState(false);
+  const [secError, setSecError] = useState('');
+
+  // Short-lived scoped submission admin tokens (`rform_sub_*`)
+  const [subTokens, setSubTokens] = useState<SubmissionTokenRecord[]>([]);
+  const [subTokensLoading, setSubTokensLoading] = useState(true);
+  const [subTokenName, setSubTokenName] = useState('');
+  const [subScopeKind, setSubScopeKind] = useState<'form' | 'group'>('form');
+  const [subFormId, setSubFormId] = useState('');
+  const [subGroupId, setSubGroupId] = useState('');
+  const [subScopes, setSubScopes] = useState<string[]>([
+    'submissions:admin_submit',
+    'submissions:admin_fields',
+  ]);
+  const [subTtlSeconds, setSubTtlSeconds] = useState('3600');
+  const [newSubToken, setNewSubToken] = useState('');
+  const [subTokenCopied, setSubTokenCopied] = useState(false);
+  const [subTokenBusy, setSubTokenBusy] = useState(false);
+  const [subRevokingId, setSubRevokingId] = useState('');
+  const [subTokenError, setSubTokenError] = useState('');
+  const [formsList, setFormsList] = useState<{ id: string; name: string; slug: string }[]>([]);
+  const [groupsList, setGroupsList] = useState<{ id: string; name: string; slug: string }[]>([]);
 
   useEffect(() => {
     return () => {
@@ -63,9 +94,110 @@ export function AccountPage() {
     }
   };
 
+  const loadSecurityAndSubmissionTokens = async () => {
+    try {
+      const [sec, subRes, formsRes, groupsRes] = await Promise.all([
+        apiFetch<SecuritySettingsResponse>('/api/admin/security-settings'),
+        apiFetch<SubmissionTokensResponse>('/api/admin/submission-tokens'),
+        apiFetch<FormsIndexResponse>('/api/admin/forms?include_grouped=true&page=1'),
+        apiFetch<FormGroupListResponse>('/api/admin/form-groups?page=1'),
+      ]);
+      setSecSettings(sec);
+      setSecError('');
+      setSubTokens(subRes.tokens);
+      setSubTokenError('');
+      const fList = formsRes.forms.map((f) => ({ id: f.id, name: f.name, slug: f.slug }));
+      const gList = groupsRes.groups.map((g) => ({ id: g.id, name: g.name, slug: g.slug }));
+      setFormsList(fList);
+      setGroupsList(gList);
+      if (!subFormId && fList.length > 0) setSubFormId(fList[0].id);
+      if (!subGroupId && gList.length > 0) setSubGroupId(gList[0].id);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : '加载安全配置失败';
+      setSecError(msg);
+      setSubTokenError(msg);
+    } finally {
+      setSecLoading(false);
+      setSubTokensLoading(false);
+    }
+  };
+
   useEffect(() => {
     void loadTokens();
+    void loadSecurityAndSubmissionTokens();
   }, []);
+
+  const handleToggleLoginCap = async (nextEnabled: boolean) => {
+    setSecError('');
+    setSecSaving(true);
+    try {
+      const res = await apiFetch<SecuritySettingsResponse>('/api/admin/security-settings', {
+        method: 'PUT',
+        body: { admin_login_cap_enabled: nextEnabled },
+      });
+      setSecSettings(res);
+      notify(nextEnabled ? '已开启管理员登录 Cap 验证' : '已关闭管理员登录 Cap 验证');
+    } catch (err) {
+      setSecError(err instanceof ApiError ? err.message : '更新登录 Cap 设置失败');
+    } finally {
+      setSecSaving(false);
+    }
+  };
+
+  const toggleSubScope = (scope: string, checked: boolean) => {
+    setSubScopes((prev) => {
+      if (checked) return Array.from(new Set([...prev, scope]));
+      return prev.filter((s) => s !== scope);
+    });
+  };
+
+  const handleCreateSubToken = async (e: FormEvent) => {
+    e.preventDefault();
+    setSubTokenError('');
+    setSubTokenBusy(true);
+    try {
+      const res = await apiFetch<{ token: string; record: SubmissionTokenRecord }>(
+        '/api/admin/submission-tokens',
+        {
+          method: 'POST',
+          body: {
+            name: subTokenName,
+            form_id: subScopeKind === 'form' ? subFormId : null,
+            group_id: subScopeKind === 'group' ? subGroupId : null,
+            scopes: subScopes.length > 0 ? subScopes : ['submissions:admin_submit'],
+            ttl_seconds: Number(subTtlSeconds) || 3600,
+          },
+        }
+      );
+      setNewSubToken(res.token);
+      setSubTokenCopied(false);
+      setSubTokenName('');
+      const refreshed = await apiFetch<SubmissionTokensResponse>('/api/admin/submission-tokens');
+      setSubTokens(refreshed.tokens);
+      notify('短期提交管理员凭证已创建，仅显示这一次');
+    } catch (err) {
+      setSubTokenError(err instanceof ApiError ? err.message : '创建短期提交凭证失败');
+    } finally {
+      setSubTokenBusy(false);
+    }
+  };
+
+  const handleRevokeSubToken = async (id: string) => {
+    if (!window.confirm('确定吊销这个短期提交管理员凭证？')) return;
+    setSubRevokingId(id);
+    try {
+      await apiFetch(`/api/admin/submission-tokens/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const refreshed = await apiFetch<SubmissionTokensResponse>('/api/admin/submission-tokens');
+      setSubTokens(refreshed.tokens);
+      notify('短期提交凭证已吊销');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : '吊销失败', 'danger');
+    } finally {
+      setSubRevokingId('');
+    }
+  };
 
   const toggleReadScope = (checked: boolean) => {
     if (checked) {
@@ -268,6 +400,297 @@ export function AccountPage() {
             </div>
           </form>
         </div>
+      </section>
+
+        <section className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">管理员登录 Cap 验证</h2>
+            <p className="card-desc">
+              开启后，管理员登录接口（<code>POST /api/admin/login</code>）将先验证 Cap 再校验密码；仅支持 Cap。
+            </p>
+          </div>
+        </div>
+        <div className="card-body form-stack">
+          {secError && <div className="alert alert-danger">{secError}</div>}
+          {secLoading ? (
+            <div className="skeleton-stack">
+              <div className="skeleton-bar skeleton-bar-mid" />
+            </div>
+          ) : secSettings ? (
+            <>
+              <div className="filter-controls">
+                <span className={secSettings.cap_configured ? 'badge badge-success' : 'badge badge-warn'}>
+                  {secSettings.cap_configured ? 'Cap 服务端已就绪' : 'Cap 服务端未配置或异常'}
+                </span>
+                {secSettings.sitekey && (
+                  <span className="badge mono">sitekey: {secSettings.sitekey}</span>
+                )}
+                {secSettings.env_override === 'forced_disabled' && (
+                  <span className="badge badge-warn">
+                    环境变量 ADMIN_LOGIN_CAP_ENABLED=false 强制关闭中
+                  </span>
+                )}
+              </div>
+              {secSettings.cap_config_error && (
+                <div className="alert alert-warn" role="alert">
+                  Cap 配置诊断：{secSettings.cap_config_error}
+                </div>
+              )}
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={secSettings.admin_login_cap_enabled}
+                  disabled={
+                    secSaving ||
+                    secSettings.env_override === 'forced_disabled' ||
+                    (!secSettings.admin_login_cap_enabled && !secSettings.cap_configured)
+                  }
+                  onChange={(e) => void handleToggleLoginCap(e.target.checked)}
+                />
+                <span>
+                  <ShieldCheck size={14} style={{ verticalAlign: 'text-bottom', marginRight: 4 }} />
+                  要求管理员登录通过 Cap 验证
+                </span>
+              </label>
+              <span className="field-hint">
+                紧急恢复：若因 Cap 服务不可用导致无法登录，可设置环境变量{' '}
+                <code>ADMIN_LOGIN_CAP_ENABLED=false</code> 重启服务，或运行{' '}
+                <code>rform-cli disable-login-cap</code>。
+              </span>
+            </>
+          ) : null}
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">短期提交管理员凭证（<code>rform_sub_*</code>）</h2>
+            <p className="card-desc">
+              仅用于公开提交接口（<code>POST /api/forms/&#123;slug&#125;/submit</code>）识别管理员身份（<code>auth.is_admin</code>）及写入 <code>admin_only</code> 字段；严格绑定单个表单或表单组、短期过期、可吊销，且<strong>不能</strong>用于 <code>/api/admin/*</code> 管理接口。
+            </p>
+          </div>
+        </div>
+        <div className="card-body form-stack">
+          {subTokenError && <div className="alert alert-danger">{subTokenError}</div>}
+          {newSubToken && (
+            <div className="token-reveal">
+              <div className="token-reveal-head">
+                <strong>新短期提交凭证已生成（仅显示一次，请立即保存）</strong>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      if (await copyToClipboard(newSubToken)) {
+                        setSubTokenCopied(true);
+                        notify('短期提交凭证已复制');
+                      }
+                    }}
+                  >
+                    {subTokenCopied ? <Check size={13} /> : <Copy size={13} />}
+                    <span>{subTokenCopied ? '已复制' : '复制凭证'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-icon btn-ghost"
+                    aria-label="关闭提示"
+                    onClick={() => setNewSubToken('')}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+              <pre className="code-block">{newSubToken}</pre>
+            </div>
+          )}
+
+          <form className="form-stack" onSubmit={(e) => void handleCreateSubToken(e)}>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="sub-token-name">凭证名称</label>
+                <input
+                  id="sub-token-name"
+                  className="input"
+                  required
+                  maxLength={100}
+                  value={subTokenName}
+                  placeholder="例如：前端站点管理员临时提交凭证"
+                  onChange={(e) => setSubTokenName(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="sub-token-ttl">有效期（最长 24 小时）</label>
+                <select
+                  id="sub-token-ttl"
+                  className="select"
+                  value={subTtlSeconds}
+                  onChange={(e) => setSubTtlSeconds(e.target.value)}
+                >
+                  <option value="300">5 分钟</option>
+                  <option value="1800">30 分钟</option>
+                  <option value="3600">1 小时（推荐）</option>
+                  <option value="21600">6 小时</option>
+                  <option value="86400">24 小时（上限）</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="sub-scope-kind">绑定作用域</label>
+                <select
+                  id="sub-scope-kind"
+                  className="select"
+                  value={subScopeKind}
+                  onChange={(e) => setSubScopeKind(e.target.value as 'form' | 'group')}
+                >
+                  <option value="form">单个表单</option>
+                  <option value="group">整个表单组</option>
+                </select>
+              </div>
+              {subScopeKind === 'form' ? (
+                <div className="field">
+                  <label htmlFor="sub-form-id">目标表单</label>
+                  <select
+                    id="sub-form-id"
+                    className="select"
+                    required
+                    value={subFormId}
+                    onChange={(e) => setSubFormId(e.target.value)}
+                  >
+                    <option value="">请选择表单...</option>
+                    {formsList.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name} ({f.slug})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="field">
+                  <label htmlFor="sub-group-id">目标表单组</label>
+                  <select
+                    id="sub-group-id"
+                    className="select"
+                    required
+                    value={subGroupId}
+                    onChange={(e) => setSubGroupId(e.target.value)}
+                  >
+                    <option value="">请选择表单组...</option>
+                    {groupsList.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name} ({g.slug})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="field field-full">
+                <label>权限范围</label>
+                <div className="filter-controls">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={subScopes.includes('submissions:admin_submit')}
+                      onChange={(e) => toggleSubScope('submissions:admin_submit', e.target.checked)}
+                    />
+                    <span>管理员身份提交（<code>submissions:admin_submit</code>）</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={subScopes.includes('submissions:admin_fields')}
+                      onChange={(e) => toggleSubScope('submissions:admin_fields', e.target.checked)}
+                    />
+                    <span>允许写入 admin_only 字段（<code>submissions:admin_fields</code>）</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={
+                  subTokenBusy ||
+                  subScopes.length === 0 ||
+                  (subScopeKind === 'form' ? !subFormId : !subGroupId)
+                }
+              >
+                <Plus size={14} />
+                <span>{subTokenBusy ? '创建中...' : '创建短期提交凭证'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {subTokensLoading ? (
+          <div className="skeleton-stack">
+            <div className="skeleton-bar skeleton-bar-mid" />
+          </div>
+        ) : subTokens.length === 0 ? (
+          <div className="empty-state">
+            <p className="empty-title">暂无短期提交管理员凭证</p>
+            <p className="empty-desc">
+              需要从外部前端以管理员身份提交表单或写入 <code>admin_only</code> 字段时，可按表单/表单组签发短期凭证。
+            </p>
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>作用域</th>
+                  <th>权限</th>
+                  <th>过期时间</th>
+                  <th>状态</th>
+                  <th className="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {subTokens.map((t) => (
+                  <tr key={t.id}>
+                    <td className="cell-primary">{t.name}</td>
+                    <td className="mono text-muted">
+                      {t.form_id ? `form:${t.form_id.slice(0, 8)}` : t.group_id ? `group:${t.group_id.slice(0, 8)}` : '—'}
+                    </td>
+                    <td>
+                      <div className="filter-controls">
+                        {t.scopes.map((s) => (
+                          <span key={s} className="badge mono">
+                            {s}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="mono text-muted">{formatTime(t.expires_at)}</td>
+                    <td>
+                      {t.revoked ? (
+                        <span className="badge badge-danger">已吊销</span>
+                      ) : t.expired ? (
+                        <span className="badge badge-warn">已过期</span>
+                      ) : (
+                        <span className="badge badge-success">有效</span>
+                      )}
+                    </td>
+                    <td className="col-actions">
+                      {!t.revoked && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          disabled={subRevokingId === t.id}
+                          onClick={() => void handleRevokeSubToken(t.id)}
+                        >
+                          {subRevokingId === t.id ? '吊销中' : '吊销'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       <section className="card">

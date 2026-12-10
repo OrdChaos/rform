@@ -99,6 +99,7 @@ pub fn validate_template_settings(settings: &mut FormSettings) -> Result<(), Str
     settings.success_redirect_url = settings.success_redirect_url.trim().to_string();
     settings.success_redirect_url = validate_redirect_url(&settings.success_redirect_url)?;
     crate::services::statuses::validate_and_normalize(settings)?;
+    settings.validate_security_policies()?;
     if settings.public_results
         && !crate::services::statuses::views(settings)
             .iter()

@@ -171,6 +171,8 @@ pub mod webhook_endpoints {
         pub backoff_secs: i32,
         pub timeout_ms: i32,
         pub allow_self_events: bool,
+        pub phase: String,
+        pub position: i32,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
@@ -412,6 +414,88 @@ pub mod form_group_template_applies {
         pub updated_at: DateTimeUtc,
         pub started_at: Option<DateTimeUtc>,
         pub finished_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod pre_hook_runs {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "pre_hook_runs")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub form_id: String,
+        pub submission_draft_hash: String,
+        pub hook_id: String,
+        pub position: i32,
+        pub status: String,
+        pub error: Option<String>,
+        pub duration_ms: i64,
+        pub created_at: DateTimeUtc,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod submission_admin_tokens {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "submission_admin_tokens")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub admin_id: String,
+        pub name: String,
+        #[serde(skip_serializing)]
+        pub token_hash: String,
+        pub scopes: Json,
+        pub form_id: Option<String>,
+        pub group_id: Option<String>,
+        pub expires_at: DateTimeUtc,
+        pub created_at: DateTimeUtc,
+        pub last_used_at: Option<DateTimeUtc>,
+        pub revoked_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {
+        #[sea_orm(
+            belongs_to = "super::admins::Entity",
+            from = "Column::AdminId",
+            to = "super::admins::Column::Id"
+        )]
+        Admin,
+    }
+
+    impl Related<super::admins::Entity> for Entity {
+        fn to() -> RelationDef {
+            Relation::Admin.def()
+        }
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod system_settings {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+    #[sea_orm(table_name = "system_settings")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub key: String,
+        pub value: Json,
+        pub updated_at: DateTimeUtc,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

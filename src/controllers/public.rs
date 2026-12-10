@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::models::{form_groups, forms, submissions};
 use crate::services::{
     api_tokens, cache, challenge, cursor, events, form_counters, ratelimit, schema,
-    settings::FormSettings, statuses,
+    settings::FormSettings, statuses, submission_tokens, webhooks,
 };
 
 const MAX_BODY: usize = 16 * 1024;
@@ -763,6 +763,60 @@ async fn submit_inner(
         }
     };
 
+    // Step 3: Optional short-lived scoped admin submission authentication (`rform_sub_*`).
+    // Never trusts payload fields; only backend-verified token hashes grant admin context.
+    let auth_ctx = match api_tokens::bearer(headers) {
+        Some(raw) => match submission_tokens::verify_for_form(&ctx.db, &raw, &form).await {
+            Ok(submission_tokens::VerifyOutcome::Valid(verified)) => webhooks::SubmitAuthContext {
+                is_admin: true,
+                admin_id: Some(verified.admin_id),
+                allow_admin_fields: verified.allow_admin_fields,
+                token_id: Some(verified.token_id),
+            },
+            Ok(submission_tokens::VerifyOutcome::Expired) => {
+                return Ok(results_json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "admin_token_expired",
+                    "admin submission token expired",
+                ));
+            }
+            Ok(submission_tokens::VerifyOutcome::ScopeMismatch) => {
+                return Ok(results_json_error(
+                    StatusCode::FORBIDDEN,
+                    "admin_token_scope_mismatch",
+                    "admin submission token is not authorized for this form",
+                ));
+            }
+            Ok(submission_tokens::VerifyOutcome::Invalid) => {
+                if !ratelimit::allow(
+                    &format!("submit_auth_fail:{ip}"),
+                    10,
+                    Duration::from_secs(60),
+                ) {
+                    return Ok(results_json_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "too many invalid token attempts",
+                    ));
+                }
+                return Ok(results_json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_admin_token",
+                    "invalid or revoked admin submission token",
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "submission admin token verification failed");
+                return Ok(results_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "authentication failed",
+                ));
+            }
+        },
+        None => webhooks::SubmitAuthContext::default(),
+    };
+
     let honeypot = settings.honeypot.trim();
     if !honeypot.is_empty() && honeypot_triggered(payload.get(honeypot)) {
         if wants_redirect(content_type, headers, &settings.success_redirect_url) {
@@ -773,6 +827,7 @@ async fn submit_inner(
         return Ok((StatusCode::OK, Json(json!({"ok": true, "id": fake_id}))).into_response());
     }
 
+    // Step 4: Cap / challenge verification.
     let challenge_provider = match challenge::provider_for(&settings) {
         Ok(provider) => provider,
         Err(e) => {
@@ -821,7 +876,58 @@ async fn submit_inner(
         payload.remove(honeypot);
     }
 
-    let sanitized = match schema::validate_and_sanitize_payload(&form_schema, &payload) {
+    // Step 5: Preliminary field check & admin_only strip/reject policy before pre-hooks.
+    let reject_unauth_admin_fields = settings.admin_only_policy.eq_ignore_ascii_case("reject");
+    let draft_payload = match schema::prepare_draft_payload(
+        &form_schema,
+        &payload,
+        auth_ctx.allow_admin_fields,
+        reject_unauth_admin_fields,
+    ) {
+        Ok(draft) => draft,
+        Err(err) => {
+            let status = if err.code == "admin_field_forbidden" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return Ok(json_error(status, err.code, &err.message, Some(&err.field)));
+        }
+    };
+
+    // Step 6: Synchronous serial `before_submission_create` pre-hooks.
+    let post_hook_draft = match webhooks::run_before_submission_create(
+        &ctx.db,
+        &form,
+        &form_schema,
+        &settings,
+        draft_payload,
+        &auth_ctx,
+    )
+    .await
+    {
+        webhooks::PreHookOutcome::Allow(updated) => updated,
+        webhooks::PreHookOutcome::Reject {
+            status,
+            code,
+            message,
+            field,
+        } => {
+            let http_status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            let mut resp = json_error(http_status, &code, &message, Some(&field));
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(resp);
+        }
+    };
+
+    // Step 7: Final schema validation + mandatory HTML sanitization before INSERT.
+    let sanitized = match schema::validate_and_sanitize_payload_full(
+        &form_schema,
+        &post_hook_draft,
+        auth_ctx.allow_admin_fields,
+        &settings.sanitize_profiles,
+    ) {
         Ok(sanitized) => sanitized,
         Err(err) => {
             return Ok(json_error(
@@ -849,6 +955,12 @@ async fn submit_inner(
                 None,
             ));
         }
+    };
+
+    let actor = if let Some(admin_id) = auth_ctx.admin_id.as_deref() {
+        events::EventActor::admin(admin_id.to_string())
+    } else {
+        events::EventActor::public()
     };
 
     let sub_model = submissions::Model {
@@ -879,7 +991,7 @@ async fn submit_inner(
             submission: &sub_model,
             from_status: None,
             to_status: Some(statuses::UNREAD),
-            actor: events::EventActor::public(),
+            actor,
             reason: None,
             chain_depth: 0,
         },
@@ -889,14 +1001,21 @@ async fn submit_inner(
     tx.commit().await?;
     // New submissions always start in the non-public "new" status, so anonymous
     // public results cannot change until an admin or webhook updates status.
-    // All automation (emails, HTTP calls, status changes) runs asynchronously
-    // via the transactional submission_events -> webhook pipeline.
+    // All post-insert automation (emails, HTTP calls, status changes) runs
+    // asynchronously and in parallel via the transactional submission_events -> webhook pipeline.
 
     if wants_redirect(content_type, headers, &settings.success_redirect_url) {
         return Ok(Redirect::to(&settings.success_redirect_url).into_response());
     }
 
-    Ok((StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response())
+    let mut resp = (StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response();
+    if auth_ctx.is_admin {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        resp.headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Authorization"));
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize, Default)]

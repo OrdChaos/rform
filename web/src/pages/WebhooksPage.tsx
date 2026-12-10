@@ -29,6 +29,7 @@ import {
 import type {
   FormGroupListResponse,
   FormsIndexResponse,
+  PreHookRunsResponse,
   WebhookActionDto,
   WebhookDeliveriesResponse,
   WebhookEndpointDto,
@@ -36,7 +37,7 @@ import type {
   WebhookTemplateDto,
 } from '../lib/types';
 
-type Tab = 'endpoints' | 'deliveries';
+type Tab = 'endpoints' | 'deliveries' | 'pre_runs';
 
 interface EditableAction {
   uid: string;
@@ -44,6 +45,11 @@ interface EditableAction {
   configText: string;
   enabled: boolean;
 }
+
+const PHASE_LABELS: Record<string, string> = {
+  event: '入库后异步事件 (event · 并行)',
+  before_submission_create: '入库前同步前置 Hook (before_submission_create · 严格串行)',
+};
 
 const EVENT_LABELS: Record<string, string> = {
   'submission.created': '提交创建 (submission.created)',
@@ -54,16 +60,44 @@ const EVENT_LABELS: Record<string, string> = {
 
 const ACTION_LABELS: Record<string, string> = {
   read_submission: '读取提交 (read_submission)',
+  read_payload: '读取待插入草稿 (read_payload)',
   read_parent_submission: '读取父提交 (read_parent_submission)',
   query_submissions: '查询提交列表 (query_submissions)',
   condition: '条件判断 (condition)',
   render_template: '渲染模板 (render_template)',
+  sanitize: '安全清洗 HTML/文本 (sanitize)',
+  set_field: '设置草稿字段 (set_field)',
+  reject: '拒绝提交 (reject)',
   send_email: '发送通用邮件 (send_email)',
   set_status: '修改状态 (set_status)',
   archive: '归档提交 (archive)',
   delete: '软删除提交 (delete · 需授权)',
   http_request: '出站 HTTP 请求 (http_request)',
 };
+
+const EVENT_PHASE_ACTIONS = [
+  'read_submission',
+  'read_parent_submission',
+  'query_submissions',
+  'condition',
+  'render_template',
+  'send_email',
+  'set_status',
+  'archive',
+  'delete',
+  'http_request',
+];
+
+const PRE_HOOK_PHASE_ACTIONS = [
+  'read_payload',
+  'read_parent_submission',
+  'query_submissions',
+  'condition',
+  'sanitize',
+  'set_field',
+  'http_request',
+  'reject',
+];
 
 const PERMISSION_LABELS: Record<string, string> = {
   'fields:private': '读取非公开字段 (fields:private)',
@@ -74,16 +108,20 @@ const PERMISSION_LABELS: Record<string, string> = {
 
 const ACTION_DEFAULT_CONFIG: Record<string, Record<string, unknown>> = {
   read_submission: { as: 'sub' },
+  read_payload: {},
   read_parent_submission: { field: 'parent_id', as: 'root' },
   query_submissions: { status: 'new', limit: 20 },
   condition: {
-    path: 'submission.status',
+    path: 'draft.nickname',
     op: 'equals',
-    value: 'new',
+    value: 'admin',
     normalize: 'none',
     on_false: 'stop',
   },
   render_template: { output: 'summary', template: '{{form.name}}: {{submission.id}}' },
+  sanitize: { field: 'content', profile: 'html' },
+  set_field: { field: 'content', value: '{{draft.content}}' },
+  reject: { status: 403, code: 'admin_login_required', message: '需要管理员登录', field: '' },
   send_email: {
     to: ['ops@example.com'],
     dedupe_recipients: true,
@@ -107,10 +145,17 @@ const ACTION_DEFAULT_CONFIG: Record<string, Record<string, unknown>> = {
 };
 
 const ACTION_HINTS: Record<string, string> = {
+  read_payload: '读取当前待插入的提交草稿写入 draft 上下文；可通过 auth.is_admin / auth.admin_id 只读访问后端认证状态。',
   read_parent_submission:
     '支持 field（父提交 ID 字段名，默认 parent_id）与 as（自定义上下文别名，如 root / mention；留空默认 parent，不可为保留名）。',
   condition:
     '支持 value 或 value_path 二选一（不可同时设置）；normalize 支持 none / email（trim+小写）；on_false 支持 stop / skip_next。',
+  sanitize:
+    '基于 ammonia 执行白名单安全清洗，支持 profile（如 html / text 或表单自定义 profile）与可选 inline config；强制移除 script/style/iframe/object/svg/math/on*/javascript:。',
+  set_field:
+    '仅允许替换当前表单已定义的非派生、非系统字段；修改 admin_only 字段要求后端管理员凭证；修改 HTML 字段后自动重新 sanitize。',
+  reject:
+    '立即中止前置 Hook 链并拒绝提交（零数据库/事件/邮件副作用）；status 仅允许 400 / 403 / 409 / 422。',
   send_email:
     'to 支持字符串或最多 20 项数组（静态邮箱或 {{parent.author_email}} / {{root.author_email}} / {{mention.author_email}}），dedupe_recipients 数组默认 true；禁止指定 from。',
 };
@@ -135,7 +180,13 @@ export function WebhooksPage() {
   const { notify, session } = useAuth();
   const initialFormId = searchParams.get('form_id') ?? '';
   const initialGroupId = searchParams.get('group_id') ?? '';
-  const activeTab: Tab = searchParams.get('tab') === 'deliveries' ? 'deliveries' : 'endpoints';
+  const tabParam = searchParams.get('tab');
+  const activeTab: Tab =
+    tabParam === 'deliveries'
+      ? 'deliveries'
+      : tabParam === 'pre_runs'
+        ? 'pre_runs'
+        : 'endpoints';
   const deliveryStatusFilter = searchParams.get('status') ?? '';
   const deliveryPage = parsePageParam(searchParams.get('page'));
 
@@ -150,6 +201,9 @@ export function WebhooksPage() {
   const [deliveriesLoading, setDeliveriesLoading] = useState(false);
   const [retryingId, setRetryingId] = useState('');
 
+  const [preRuns, setPreRuns] = useState<PreHookRunsResponse | null>(null);
+  const [preRunsLoading, setPreRunsLoading] = useState(false);
+
   // Editor state
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -159,6 +213,8 @@ export function WebhooksPage() {
   const [copiedSecret, setCopiedSecret] = useState(false);
 
   const [name, setName] = useState('');
+  const [phase, setPhase] = useState<'event' | 'before_submission_create'>('event');
+  const [position, setPosition] = useState(0);
   const [scopeKind, setScopeKind] = useState<'form' | 'group'>(initialGroupId ? 'group' : 'form');
   const [formId, setFormId] = useState(initialFormId);
   const [groupId, setGroupId] = useState(initialGroupId);
@@ -220,6 +276,25 @@ export function WebhooksPage() {
     }
   }, [deliveryStatusFilter, deliveryPage]);
 
+  const loadPreRuns = useCallback(async () => {
+    setPreRunsLoading(true);
+    setError('');
+    try {
+      const qs = new URLSearchParams();
+      if (initialFormId) qs.set('form_id', initialFormId);
+      if (deliveryStatusFilter) qs.set('status', deliveryStatusFilter);
+      if (deliveryPage > 1) qs.set('page', String(deliveryPage));
+      const res = await apiFetch<PreHookRunsResponse>(
+        `/api/admin/pre-hook-runs${qs.toString() ? `?${qs}` : ''}`
+      );
+      setPreRuns(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载前置 Hook 日志失败');
+    } finally {
+      setPreRunsLoading(false);
+    }
+  }, [initialFormId, deliveryStatusFilter, deliveryPage]);
+
   useEffect(() => {
     void loadEndpoints();
   }, [loadEndpoints]);
@@ -227,14 +302,18 @@ export function WebhooksPage() {
   useEffect(() => {
     if (activeTab === 'deliveries') {
       void loadDeliveries();
+    } else if (activeTab === 'pre_runs') {
+      void loadPreRuns();
     }
-  }, [activeTab, loadDeliveries]);
+  }, [activeTab, loadDeliveries, loadPreRuns]);
 
   const openNewFromTemplate = (tpl?: WebhookTemplateDto) => {
     setEditingId(null);
     setEditorError('');
     setRevealedSecret(null);
     setName(tpl ? tpl.name : '');
+    setPhase('event');
+    setPosition(0);
     setScopeKind(initialGroupId ? 'group' : 'form');
     setFormId(initialFormId || formsList[0]?.id || '');
     setGroupId(initialGroupId || groupsList[0]?.id || '');
@@ -263,6 +342,8 @@ export function WebhooksPage() {
     setEditorError('');
     setRevealedSecret(null);
     setName(ep.name);
+    setPhase(ep.phase === 'before_submission_create' ? 'before_submission_create' : 'event');
+    setPosition(ep.position ?? 0);
     setScopeKind(ep.group_id ? 'group' : 'form');
     setFormId(ep.form_id ?? '');
     setGroupId(ep.group_id ?? '');
@@ -352,9 +433,11 @@ export function WebhooksPage() {
 
     const body: Record<string, unknown> = {
       name,
+      phase,
+      position,
       form_id: scopeKind === 'form' ? formId : null,
       group_id: scopeKind === 'group' ? groupId : null,
-      event_types: eventTypes,
+      event_types: phase === 'before_submission_create' ? [] : eventTypes,
       filters: parsedFilters,
       permissions,
       enabled,
@@ -461,15 +544,18 @@ export function WebhooksPage() {
 
   const setTab = (tab: Tab) => {
     const next = new URLSearchParams(searchParams);
+    next.delete('status');
+    next.delete('page');
     if (tab === 'endpoints') {
       next.delete('tab');
-      next.delete('status');
-      next.delete('page');
     } else {
-      next.set('tab', 'deliveries');
+      next.set('tab', tab);
     }
     setSearchParams(next);
   };
+
+  const allowedActionList =
+    phase === 'before_submission_create' ? PRE_HOOK_PHASE_ACTIONS : EVENT_PHASE_ACTIONS;
 
   const formNameById = new Map(formsList.map((f) => [f.id, `${f.name} (${f.slug})`]));
   const groupNameById = new Map(groupsList.map((g) => [g.id, `${g.name} (${g.slug})`]));
@@ -487,7 +573,13 @@ export function WebhooksPage() {
           <button
             type="button"
             className="btn"
-            onClick={() => (activeTab === 'endpoints' ? void loadEndpoints() : void loadDeliveries())}
+            onClick={() =>
+              activeTab === 'endpoints'
+                ? void loadEndpoints()
+                : activeTab === 'deliveries'
+                  ? void loadDeliveries()
+                  : void loadPreRuns()
+            }
           >
             <RefreshCw size={14} />
             <span>刷新</span>
@@ -549,7 +641,16 @@ export function WebhooksPage() {
           className={`tab-btn${activeTab === 'deliveries' ? ' active' : ''}`}
           onClick={() => setTab('deliveries')}
         >
-          投递日志
+          异步投递日志
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'pre_runs'}
+          className={`tab-btn${activeTab === 'pre_runs' ? ' active' : ''}`}
+          onClick={() => setTab('pre_runs')}
+        >
+          前置 Hook 日志
         </button>
       </div>
 
@@ -585,6 +686,57 @@ export function WebhooksPage() {
                   onChange={(e) => setName(e.target.value)}
                 />
               </div>
+
+              <div className="field">
+                <label htmlFor="wh-phase">执行阶段 (phase)</label>
+                <select
+                  id="wh-phase"
+                  className="select"
+                  value={phase}
+                  onChange={(e) => {
+                    const nextPhase =
+                      e.target.value === 'before_submission_create'
+                        ? 'before_submission_create'
+                        : 'event';
+                    setPhase(nextPhase);
+                    if (nextPhase === 'before_submission_create') {
+                      if (timeoutMs > 5000) setTimeoutMs(2000);
+                      setActions([
+                        {
+                          uid: nextUid(),
+                          action_type: 'read_payload',
+                          configText: '{}',
+                          enabled: true,
+                        },
+                      ]);
+                    }
+                  }}
+                >
+                  {Object.entries(PHASE_LABELS).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {phase === 'before_submission_create' && (
+                <div className="field">
+                  <label htmlFor="wh-position">串行顺序 (position，升序执行)</label>
+                  <input
+                    id="wh-position"
+                    type="number"
+                    min={-1000}
+                    max={10000}
+                    className="input"
+                    value={position}
+                    onChange={(e) => setPosition(Math.trunc(Number(e.target.value)) || 0)}
+                  />
+                  <span className="field-hint">
+                    同一提交的所有前置 Hook 按 position 升序（同值按 created_at / id 升序）严格串行执行。
+                  </span>
+                </div>
+              )}
 
               <div className="field">
                 <label htmlFor="wh-scope-kind">绑定作用域</label>
@@ -652,21 +804,23 @@ export function WebhooksPage() {
               </div>
             </div>
 
-            <div className="field">
-              <label>订阅事件（至少选一项）</label>
-              <div className="filter-pills">
-                {Object.entries(EVENT_LABELS).map(([ev, label]) => (
-                  <label key={ev} className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={eventTypes.includes(ev)}
-                      onChange={() => toggleEvent(ev)}
-                    />
-                    <span>{label}</span>
-                  </label>
-                ))}
+            {phase === 'event' && (
+              <div className="field">
+                <label>订阅事件（至少选一项）</label>
+                <div className="filter-pills">
+                  {Object.entries(EVENT_LABELS).map(([ev, label]) => (
+                    <label key={ev} className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={eventTypes.includes(ev)}
+                        onChange={() => toggleEvent(ev)}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="field">
               <label>显式授权权限（默认最小权限，按需开启）</label>
@@ -773,9 +927,9 @@ export function WebhooksPage() {
                     }}
                   >
                     <option value="">+ 添加动作步骤...</option>
-                    {Object.entries(ACTION_LABELS).map(([k, label]) => (
+                    {allowedActionList.map((k) => (
                       <option key={k} value={k}>
-                        {label}
+                        {ACTION_LABELS[k] ?? k}
                       </option>
                     ))}
                   </select>
@@ -961,11 +1115,17 @@ export function WebhooksPage() {
                         </td>
                         <td>
                           <div className="row-actions" style={{ flexWrap: 'wrap' }}>
-                            {ep.event_types.map((ev) => (
-                              <span key={ev} className="badge mono">
-                                {ev}
+                            {ep.phase === 'before_submission_create' ? (
+                              <span className="badge badge-warn mono">
+                                before_submission_create · #{ep.position}
                               </span>
-                            ))}
+                            ) : (
+                              ep.event_types.map((ev) => (
+                                <span key={ev} className="badge mono">
+                                  {ev}
+                                </span>
+                              ))
+                            )}
                           </div>
                         </td>
                         <td>
@@ -1176,6 +1336,101 @@ export function WebhooksPage() {
               }}
             />
           ) : null}
+        </section>
+      )}
+
+      {activeTab === 'pre_runs' && (
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">前置 Hook 执行日志（pre_hook_runs）</h2>
+              <p className="card-desc">
+                记录同步前置 Hook 的执行耗时、通过/拒绝/超时状态与草稿哈希（不记录完整提交 payload）。
+              </p>
+            </div>
+          </div>
+
+          {preRunsLoading ? (
+            <div className="skeleton-stack">
+              <div className="skeleton-bar" />
+              <div className="skeleton-bar skeleton-bar-mid" />
+            </div>
+          ) : !preRuns || preRuns.runs.length === 0 ? (
+            <div className="empty-state">
+              <p className="empty-title">暂无前置 Hook 执行记录</p>
+              <p className="empty-desc">
+                配置 <code>before_submission_create</code> 阶段 Hook 并收到提交后，执行日志会显示在此。
+              </p>
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Hook / 顺序</th>
+                    <th>表单</th>
+                    <th>草稿哈希</th>
+                    <th>状态</th>
+                    <th>耗时</th>
+                    <th>错误 / 拒绝原因</th>
+                    <th>执行时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {preRuns.runs.map((r) => (
+                    <tr key={r.id}>
+                      <td>
+                        <div className="cell-primary">{r.hook_name}</div>
+                        <div className="cell-sub mono">position #{r.position}</div>
+                      </td>
+                      <td>
+                        <div className="cell-primary">{r.form_name}</div>
+                        <div className="cell-sub mono">{r.form_slug}</div>
+                      </td>
+                      <td className="mono text-muted" title={r.submission_draft_hash}>
+                        {r.submission_draft_hash.slice(0, 12)}
+                      </td>
+                      <td>
+                        <span
+                          className={
+                            r.status === 'ok'
+                              ? 'badge badge-success'
+                              : r.status === 'rejected'
+                                ? 'badge badge-warn'
+                                : 'badge badge-danger'
+                          }
+                        >
+                          {r.status}
+                        </span>
+                      </td>
+                      <td className="mono">{r.duration_ms} ms</td>
+                      <td>
+                        {r.error ? (
+                          <div className="cell-error">{r.error}</div>
+                        ) : (
+                          <span className="text-muted">—</span>
+                        )}
+                      </td>
+                      <td className="mono text-muted">{formatTime(r.created_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {preRuns && (
+            <Pagination
+              pagination={preRuns.pagination}
+              onPageChange={(p) => {
+                const next = new URLSearchParams(searchParams);
+                next.set('tab', 'pre_runs');
+                if (p > 1) next.set('page', String(p));
+                else next.delete('page');
+                setSearchParams(next);
+              }}
+            />
+          )}
         </section>
       )}
     </div>

@@ -50,6 +50,10 @@ pub struct Field {
     /// Read-only value computed from another field (never accepted from clients).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived: Option<DerivedField>,
+    /// Optional HTML sanitization profile name (fields of type `html` ALWAYS
+    /// run sanitization before INSERT even when this is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitize_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +96,7 @@ impl Default for FormSchema {
                 admin_only: false,
                 public: false,
                 derived: None,
+                sanitize_profile: None,
             }],
         }
     }
@@ -149,9 +154,20 @@ pub fn parse_schema(value: &Value) -> Result<FormSchema, String> {
         }
         if !matches!(
             field.kind.as_str(),
-            "text" | "textarea" | "email" | "select" | "url" | "checkbox"
+            "text" | "textarea" | "html" | "email" | "select" | "url" | "checkbox"
         ) {
             return Err(format!("字段 {} 的类型不支持", field.name));
+        }
+        if let Some(profile) = field.sanitize_profile.as_deref() {
+            let trimmed = profile.trim();
+            if trimmed.len() > 64
+                || (!trimmed.is_empty()
+                    && !trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            {
+                return Err(format!("字段 {} 的 sanitize_profile 无效", field.name));
+            }
         }
         if field.kind == "select" && field.options.is_empty() {
             return Err(format!("下拉字段 {} 至少需要一个选项", field.name));
@@ -315,7 +331,7 @@ pub fn validate_and_sanitize_payload(
     schema: &FormSchema,
     payload: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ValidationError> {
-    validate_and_sanitize_payload_with_visibility(schema, payload, false)
+    validate_and_sanitize_payload_full(schema, payload, false, &std::collections::HashMap::new())
 }
 
 /// Admin-side validation includes `admin_only` fields. Public submissions use
@@ -324,7 +340,113 @@ pub fn validate_and_sanitize_payload_for_admin(
     schema: &FormSchema,
     payload: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ValidationError> {
-    validate_and_sanitize_payload_with_visibility(schema, payload, true)
+    validate_and_sanitize_payload_full(schema, payload, true, &std::collections::HashMap::new())
+}
+
+/// Full validation + mandatory HTML sanitization for declared `html` fields (and
+/// any field with `sanitize_profile`) before INSERT.
+pub fn validate_and_sanitize_payload_full(
+    schema: &FormSchema,
+    payload: &Map<String, Value>,
+    include_admin_only: bool,
+    sanitize_profiles: &std::collections::HashMap<
+        String,
+        crate::services::sanitize::SanitizeProfileConfig,
+    >,
+) -> Result<Map<String, Value>, ValidationError> {
+    validate_and_sanitize_payload_with_visibility(
+        schema,
+        payload,
+        include_admin_only,
+        sanitize_profiles,
+    )
+}
+
+/// Preliminary check before `before_submission_create` pre-hooks run:
+/// - Rejects non-string type confusion on submitted fields.
+/// - Strips undeclared & derived fields.
+/// - Enforces `admin_only` visibility (either strips or rejects per policy).
+pub fn prepare_draft_payload(
+    schema: &FormSchema,
+    payload: &Map<String, Value>,
+    allow_admin_fields: bool,
+    reject_unauthorized_admin_fields: bool,
+) -> Result<Map<String, Value>, ValidationError> {
+    if !allow_admin_fields && reject_unauthorized_admin_fields {
+        for field in &schema.fields {
+            if field.admin_only {
+                if let Some(val) = payload.get(&field.name) {
+                    if !val.is_null() && val.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)
+                    {
+                        return Err(ValidationError {
+                            field: field.name.clone(),
+                            code: "admin_field_forbidden",
+                            message: format!("字段 {} 仅限管理员提交", field.label_or_name()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut draft = Map::new();
+    for field in &schema.fields {
+        if field.admin_only && !allow_admin_fields {
+            continue;
+        }
+        if field.derived.is_some() {
+            continue;
+        }
+        let Some(raw) = payload.get(&field.name) else {
+            continue;
+        };
+        if raw.is_null() {
+            continue;
+        }
+        if field.kind == "checkbox" {
+            let checked = match raw {
+                Value::Bool(v) => *v,
+                Value::String(v) => match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "on" | "true" | "yes" | "agree" => true,
+                    "" | "0" | "off" | "false" | "no" => false,
+                    _ => {
+                        return Err(ValidationError {
+                            field: field.name.clone(),
+                            code: "invalid_type",
+                            message: format!("{} 格式无效", field.label_or_name()),
+                        });
+                    }
+                },
+                _ => {
+                    return Err(ValidationError {
+                        field: field.name.clone(),
+                        code: "invalid_type",
+                        message: format!("{} 格式无效", field.label_or_name()),
+                    });
+                }
+            };
+            draft.insert(field.name.clone(), Value::Bool(checked));
+        } else if let Some(s) = raw.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if trimmed.chars().count() > field.max_length {
+                    return Err(ValidationError {
+                        field: field.name.clone(),
+                        code: "too_long",
+                        message: format!("{} 过长", field.label_or_name()),
+                    });
+                }
+                draft.insert(field.name.clone(), Value::String(trimmed.to_string()));
+            }
+        } else {
+            return Err(ValidationError {
+                field: field.name.clone(),
+                code: "invalid_type",
+                message: format!("{} 必须为字符串", field.label_or_name()),
+            });
+        }
+    }
+    Ok(draft)
 }
 
 /// Validates updates to `admin_only` fields on an existing submission without
@@ -369,8 +491,12 @@ pub fn validate_admin_only_updates(
             .cloned()
             .collect(),
     };
-    let validated_admin =
-        validate_and_sanitize_payload_with_visibility(&admin_schema, &merged, true)?;
+    let validated_admin = validate_and_sanitize_payload_with_visibility(
+        &admin_schema,
+        &merged,
+        true,
+        &std::collections::HashMap::new(),
+    )?;
     for field in &admin_schema.fields {
         if let Some(val) = validated_admin.get(&field.name) {
             merged.insert(field.name.clone(), val.clone());
@@ -385,6 +511,10 @@ fn validate_and_sanitize_payload_with_visibility(
     schema: &FormSchema,
     payload: &Map<String, Value>,
     include_admin_only: bool,
+    sanitize_profiles: &std::collections::HashMap<
+        String,
+        crate::services::sanitize::SanitizeProfileConfig,
+    >,
 ) -> Result<Map<String, Value>, ValidationError> {
     let mut sanitized = Map::new();
 
@@ -483,7 +613,33 @@ fn validate_and_sanitize_payload_with_visibility(
             });
         }
 
-        sanitized.insert(field.name.clone(), Value::String(text.to_string()));
+        // Mandatory safety default (§6.4): all HTML fields and fields declaring a
+        // `sanitize_profile` are ALWAYS sanitized before INSERT, regardless of
+        // whether a pre-hook remembered to run `sanitize`.
+        let final_text = if field.kind == "html" || field.sanitize_profile.is_some() {
+            let profile_name = field
+                .sanitize_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("html");
+            let profile =
+                crate::services::sanitize::resolve_profile(profile_name, sanitize_profiles, None);
+            let cleaned =
+                crate::services::sanitize::sanitize_with_profile(text, &profile, field.max_length);
+            if field.required && cleaned.trim().is_empty() {
+                return Err(ValidationError {
+                    field: field.name.clone(),
+                    code: "required",
+                    message: format!("{} 必填", field.label_or_name()),
+                });
+            }
+            cleaned
+        } else {
+            text.to_string()
+        };
+
+        sanitized.insert(field.name.clone(), Value::String(final_text));
     }
 
     Ok(sanitized)
@@ -522,6 +678,7 @@ mod admin_only_tests {
                     admin_only: false,
                     public: true,
                     derived: None,
+                    sanitize_profile: None,
                 },
                 Field {
                     name: "admin_note".to_string(),
@@ -533,6 +690,7 @@ mod admin_only_tests {
                     admin_only: true,
                     public: false,
                     derived: None,
+                    sanitize_profile: None,
                 },
             ],
         }
