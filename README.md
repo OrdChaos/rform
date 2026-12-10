@@ -326,7 +326,8 @@ MIT — see [LICENSE](LICENSE).
 
 List endpoints keep their existing `page` mode and also accept an opaque
 `cursor` returned as `next_cursor`. Page mode remains the default for the admin
-SPA; cursor mode skips `COUNT(*)` and avoids deep `OFFSET` scans.
+SPA; cursor mode avoids deep `OFFSET` scans and skips `COUNT(*)` — except on the
+admin forms list, whose summary card still needs aggregate counts.
 
 ```bash
 # First page also returns next_cursor when more rows exist

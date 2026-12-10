@@ -1,5 +1,4 @@
 # Production topology:
-# Production topology:
 #   client -> [ESA/CDN optional] -> nginx (required) -> rform -> PostgreSQL
 #
 # The app is published only on loopback, for a host nginx. Never map 5150 to

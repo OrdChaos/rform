@@ -10,8 +10,7 @@ use std::time::Duration as StdDuration;
 
 use axum::response::Response;
 use axum_extra::extract::cookie::CookieJar;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use loco_rs::prelude::*;
 use sea_orm::{
     sea_query::{Expr, ExprTrait, Func},
@@ -30,6 +29,7 @@ use crate::controllers::admin::{
 use crate::models::{
     form_group_template_applies, form_group_template_versions, form_groups, forms, submissions,
 };
+use crate::services::cursor;
 use crate::services::form_group_apply;
 use crate::services::form_groups::{self as groups, GroupTemplate};
 use crate::services::ratelimit;
@@ -144,23 +144,6 @@ struct FormPatchBody {
     slug: Option<String>,
     is_active: Option<bool>,
     archived: Option<bool>,
-}
-
-fn encode_cursor(created_at: DateTime<Utc>, id: &str) -> String {
-    URL_SAFE_NO_PAD.encode(format!("{}|{}", created_at.to_rfc3339(), id))
-}
-
-fn decode_cursor(raw: &str) -> Option<(DateTime<Utc>, String)> {
-    let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let (created_at, id) = text.split_once('|')?;
-    let created_at = DateTime::parse_from_rfc3339(created_at)
-        .ok()?
-        .with_timezone(&Utc);
-    if id.is_empty() {
-        return None;
-    }
-    Some((created_at, id.to_string()))
 }
 
 fn validate_group_name(name: &str) -> Result<String, String> {
@@ -605,7 +588,7 @@ async fn api_group_template_jobs(
         .filter(|value| !value.is_empty());
     let cursor_mode = cursor_raw.is_some();
     if let Some(raw) = cursor_raw {
-        let Some((created_at, id)) = decode_cursor(raw) else {
+        let Some((created_at, id)) = cursor::decode(raw) else {
             return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
         };
         base = base.filter(
@@ -632,7 +615,7 @@ async fn api_group_template_jobs(
         }
         let next = if has_more {
             rows.last()
-                .map(|row| encode_cursor(row.created_at, &row.id))
+                .map(|row| cursor::encode(row.created_at, &row.id))
         } else {
             None
         };
@@ -653,7 +636,7 @@ async fn api_group_template_jobs(
         };
         let next = if page < total_pages {
             rows.last()
-                .map(|row| encode_cursor(row.created_at, &row.id))
+                .map(|row| cursor::encode(row.created_at, &row.id))
         } else {
             None
         };
@@ -783,7 +766,7 @@ async fn api_group_forms_index(
         .filter(|value| !value.is_empty());
     let cursor_mode = cursor_raw.is_some();
     if let Some(raw) = cursor_raw {
-        let Some((created_at, id)) = decode_cursor(raw) else {
+        let Some((created_at, id)) = cursor::decode(raw) else {
             return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
         };
         base = base.filter(
@@ -822,7 +805,7 @@ async fn api_group_forms_index(
     }
     let next_cursor = if has_more {
         rows.last()
-            .map(|row| encode_cursor(row.created_at, &row.id))
+            .map(|row| cursor::encode(row.created_at, &row.id))
     } else {
         None
     };
@@ -1125,7 +1108,7 @@ async fn api_group_submissions_index(
         .filter(|value| !value.is_empty());
     let cursor_mode = cursor_raw.is_some();
     if let Some(raw) = cursor_raw {
-        let Some((created_at, id)) = decode_cursor(raw) else {
+        let Some((created_at, id)) = cursor::decode(raw) else {
             return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
         };
         base = base.filter(
@@ -1165,7 +1148,7 @@ async fn api_group_submissions_index(
     }
     let next_cursor = if has_more {
         rows.last()
-            .map(|row| encode_cursor(row.created_at, &row.id))
+            .map(|row| cursor::encode(row.created_at, &row.id))
     } else {
         None
     };

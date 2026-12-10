@@ -38,5 +38,5 @@ database:
 
 cache:
   kind: Redis
-  uri: <%= get_env(name="REDIS_URL", default="redis://rform-redis:6379/0") %>
+  uri: <%= get_env(name="REDIS_URL", default="redis://redis:6379/0") %>
   max_size: <%= get_env(name="REDIS_POOL_SIZE", default="16") %>
