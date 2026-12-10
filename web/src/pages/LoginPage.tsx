@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { BrandIcon } from '../components/BrandIcon';
+import { CapWidget } from '../components/CapWidget';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch } from '../lib/api';
 import { safeAdminRedirect } from '../lib/format';
@@ -13,6 +14,7 @@ export function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [challengeToken, setChallengeToken] = useState('');
+  const [capResetSeq, setCapResetSeq] = useState(0);
   const [loginConfig, setLoginConfig] = useState<LoginConfigResponse | null>(null);
   const [needCaptcha, setNeedCaptcha] = useState(false);
   const [error, setError] = useState('');
@@ -40,10 +42,15 @@ export function LoginPage() {
   }
 
   const capRequired = Boolean(loginConfig?.cap_enabled || needCaptcha);
+  const capConfigured = loginConfig ? loginConfig.cap_configured : true;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    if (capRequired && !challengeToken.trim()) {
+      setError('请先完成 Cap 人机验证');
+      return;
+    }
     setSubmitting(true);
     try {
       const payload: Record<string, string> = { email, password };
@@ -59,6 +66,11 @@ export function LoginPage() {
       const dest = safeAdminRedirect((location.state as { from?: unknown } | null)?.from);
       navigate(dest, { replace: true });
     } catch (err) {
+      if (capRequired) {
+        // Cap tokens are single-use; reset the widget so the admin can re-verify cleanly.
+        setChallengeToken('');
+        setCapResetSeq((seq) => seq + 1);
+      }
       if (err instanceof ApiError) {
         if (err.status === 403 || err.status === 503) {
           setNeedCaptcha(true);
@@ -119,27 +131,29 @@ export function LoginPage() {
               onChange={(e) => setPassword(e.target.value)}
             />
           </div>
-          {capRequired && (
+          {capRequired && capConfigured && (
             <div className="field">
-              <label htmlFor="login-cap-token">Cap 验证 Token</label>
-              <input
-                id="login-cap-token"
-                type="text"
-                className="input mono"
-                required
-                autoComplete="off"
-                placeholder="输入 Cap challenge token"
-                value={challengeToken}
-                onChange={(e) => setChallengeToken(e.target.value)}
+              <label>人机验证</label>
+              <CapWidget
+                apiEndpoint="/api/admin/login-cap/"
+                resetSeq={capResetSeq}
+                onVerify={(token) => {
+                  setChallengeToken(token);
+                  setError('');
+                }}
+                onReset={() => setChallengeToken('')}
+                onError={(msg) => {
+                  setChallengeToken('');
+                  setError(`Cap 验证失败：${msg}`);
+                }}
               />
-              <span className="field-hint">
-                已启用 Cap 登录保护
-                {loginConfig?.sitekey ? ` · sitekey: ${loginConfig.sitekey}` : ''}
-                {loginConfig?.cap_endpoint ? ` · endpoint: ${loginConfig.cap_endpoint}` : ''}
-              </span>
             </div>
           )}
-          <button type="submit" className="btn btn-primary btn-block" disabled={submitting}>
+          <button
+            type="submit"
+            className="btn btn-primary btn-block"
+            disabled={submitting || (capRequired && (!capConfigured || !challengeToken))}
+          >
             {submitting ? '正在登录...' : '登录'}
           </button>
         </form>

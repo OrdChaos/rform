@@ -4,6 +4,8 @@ use std::time::Duration;
 use serde_json::json;
 
 const MAX_CAP_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_CAP_PROXY_REQ_BYTES: usize = 16 * 1024;
+const MAX_CAP_PROXY_RESP_BYTES: usize = 64 * 1024;
 
 fn http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -218,6 +220,49 @@ pub async fn verify_detailed(token: &str) -> CapVerifyResult {
 
 pub async fn verify(token: &str) -> bool {
     matches!(verify_detailed(token).await, CapVerifyResult::Valid)
+}
+
+/// Proxies `<cap-widget>` public `/challenge` or `/redeem` requests to the
+/// configured Cap server derived strictly from `CAP_VERIFY_URL`.
+/// Never attaches `CAP_SECRET` and never accepts user-controlled upstream URLs.
+pub async fn proxy_widget_request(
+    action: &str,
+    request_body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    if !matches!(action, "challenge" | "redeem") {
+        return Err("unsupported Cap proxy action".to_string());
+    }
+    if request_body.len() > MAX_CAP_PROXY_REQ_BYTES {
+        return Err("Cap request body too large".to_string());
+    }
+    let Some(base) = public_endpoint() else {
+        return Err(
+            config_error().unwrap_or_else(|| "Cap public endpoint is not configured".to_string())
+        );
+    };
+    let target = format!("{base}{action}");
+    let url = validate_verify_url(&target)?;
+    let client = http_client()?;
+
+    let body_to_send = if request_body.is_empty() {
+        b"{}".to_vec()
+    } else {
+        request_body.to_vec()
+    };
+
+    let response = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_to_send)
+        .send()
+        .await
+        .map_err(|e| format!("Cap 服务连接失败: {e}"))?;
+
+    let status = response.status().as_u16();
+    let bytes = read_limited_body(response, MAX_CAP_PROXY_RESP_BYTES)
+        .await
+        .map_err(|e| format!("Cap 响应异常: {e}"))?;
+    Ok((status, bytes))
 }
 
 pub fn env_bool(name: &str, default: bool) -> bool {

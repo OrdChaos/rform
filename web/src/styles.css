@@ -1432,3 +1432,34 @@ details.collapsible > .collapsible-body {
   margin: 0;
 }
 
+.cap-widget-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  --cap-widget-width: 100%;
+  --cap-border-radius: var(--radius-sm);
+  --cap-border-color: var(--border);
+  --cap-background: var(--surface-subtle);
+  --cap-color: var(--text);
+  --cap-checkbox-border: 1px solid var(--border-strong);
+  --cap-checkbox-background: var(--surface);
+  --cap-font: inherit;
+}
+
+.cap-widget-wrap cap-widget {
+  width: 100%;
+}
+
+.cap-widget-loading {
+  height: 46px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+

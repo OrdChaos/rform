@@ -12,6 +12,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@cap.js/wasm": "0.0.8",
+    "@cap.js/widget": "0.1.65",
     "lucide-react": "^1.88.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

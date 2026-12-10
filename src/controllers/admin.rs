@@ -100,6 +100,7 @@ fn mime_for_path(path: &FsPath) -> &'static str {
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
+        Some("wasm") => "application/wasm",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -780,6 +781,8 @@ pub fn routes() -> Routes {
         .get("/favicon.svg", spa_favicon)
         // Dynamic Admin JSON API (scoped Path=/api/admin HttpOnly cookie)
         .get("/api/admin/login-config", api_login_config)
+        .post("/api/admin/login-cap/challenge", api_login_cap_challenge)
+        .post("/api/admin/login-cap/redeem", api_login_cap_redeem)
         .get("/api/admin/me", api_me)
         .post("/api/admin/login", api_login)
         .post("/api/admin/logout", api_logout)
@@ -1178,6 +1181,79 @@ async fn api_login_config(
         "cap_configured": status.cap_configured,
         "cap_config_error": status.config_error,
     })))
+}
+
+async fn proxy_admin_login_cap(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+    action: &str,
+    body: Bytes,
+) -> Result<Response> {
+    if !same_origin_ok(ctx, headers) {
+        return Ok(api_error(StatusCode::FORBIDDEN, "跨站请求被拒绝"));
+    }
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(
+        &format!("login_cap:ip:{ip}"),
+        30,
+        StdDuration::from_secs(60),
+    ) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "验证请求过于频繁，请稍后再试",
+        ));
+    }
+    let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    if !status.enabled {
+        return Ok(api_error(StatusCode::NOT_FOUND, "管理员登录 Cap 未启用"));
+    }
+    if !status.cap_configured {
+        return Ok(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            status
+                .config_error
+                .unwrap_or_else(|| "Cap 服务端未正确配置".to_string()),
+        ));
+    }
+    match cap::proxy_widget_request(action, &body).await {
+        Ok((code, resp_bytes)) => {
+            let status_code = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut resp = (status_code, resp_bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(resp)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, action, "admin login Cap proxy failed");
+            Ok(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Cap 验证服务暂不可用：{e}"),
+            ))
+        }
+    }
+}
+
+async fn api_login_cap_challenge(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+    body: Bytes,
+) -> Result<Response> {
+    proxy_admin_login_cap(&ctx, &headers, remote, "challenge", body).await
+}
+
+async fn api_login_cap_redeem(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+    body: Bytes,
+) -> Result<Response> {
+    proxy_admin_login_cap(&ctx, &headers, remote, "redeem", body).await
 }
 
 // Auth & Account

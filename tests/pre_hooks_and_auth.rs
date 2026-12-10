@@ -1335,12 +1335,39 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
         (StatusCode::OK, Json(json!({ "success": ok })))
     }
 
+    async fn cap_challenge_handler() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "challenge": { "c": 1, "s": 8, "d": 1 },
+                "token": "mock-challenge-tok",
+                "expires": 9_999_999_999i64
+            })),
+        )
+    }
+
+    async fn cap_redeem_handler(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+        // Ensure CAP_SECRET is NEVER sent to public /redeem
+        assert!(body.get("secret").is_none());
+        let ok = body["token"].as_str() == Some("mock-challenge-tok");
+        (
+            StatusCode::OK,
+            Json(json!({
+                "success": ok,
+                "token": if ok { "valid-cap-token" } else { "" },
+                "expires": 9_999_999_999i64
+            })),
+        )
+    }
+
     let cap_state = CapMockState {
         mode: Arc::new(Mutex::new("ok".into())),
     };
     let cap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cap_addr = cap_listener.local_addr().unwrap();
     let cap_app = Router::new()
+        .route("/my-sitekey/challenge", post(cap_challenge_handler))
+        .route("/my-sitekey/redeem", post(cap_redeem_handler))
         .route("/my-sitekey/siteverify", post(cap_verify_handler))
         .with_state(cap_state.clone());
     let cap_srv = tokio::spawn(async move {
@@ -1378,6 +1405,37 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
     assert_eq!(cfg_body["sitekey"], json!("my-sitekey"));
     assert_eq!(cfg_body["cap_configured"], json!(true));
     assert!(!cfg_body.to_string().contains("test-cap-secret"));
+
+    // 1b. Same-origin widget proxy endpoints (/api/admin/login-cap/challenge & /redeem)
+    let r_cross_origin = client
+        .post(format!("{base_url}/api/admin/login-cap/challenge"))
+        .header("origin", "https://evil.example")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cross_origin.status(), StatusCode::FORBIDDEN);
+
+    let r_challenge = client
+        .post(format!("{base_url}/api/admin/login-cap/challenge"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_challenge.status(), StatusCode::OK);
+    let ch_body: Value = r_challenge.json().await.unwrap();
+    assert_eq!(ch_body["token"], json!("mock-challenge-tok"));
+
+    let r_redeem = client
+        .post(format!("{base_url}/api/admin/login-cap/redeem"))
+        .json(&json!({ "token": "mock-challenge-tok", "solutions": [1] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_redeem.status(), StatusCode::OK);
+    let redeem_body: Value = r_redeem.json().await.unwrap();
+    assert_eq!(redeem_body["success"], json!(true));
+    assert_eq!(redeem_body["token"], json!("valid-cap-token"));
 
     // 2. Cap failure with CORRECT password and with WRONG password return IDENTICAL 403 response
     //    (proving Cap runs before password and never leaks password validity!)
@@ -1462,6 +1520,15 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
         .unwrap();
     let status_after_cli = system_settings::get_admin_login_cap_status(&db).await;
     assert!(!status_after_cli.enabled);
+
+    // When disabled, same-origin Cap proxy is closed (404).
+    let r_proxy_off = client
+        .post(format!("{base_url}/api/admin/login-cap/challenge"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_proxy_off.status(), StatusCode::NOT_FOUND);
 
     // Cleanup env vars
     std::env::remove_var("CAP_ALLOW_INSECURE");
