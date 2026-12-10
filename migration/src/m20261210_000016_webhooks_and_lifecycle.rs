@@ -405,7 +405,7 @@ async fn seed_builtin_templates(manager: &SchemaManager<'_>) -> Result<(), DbErr
             "tpl_email",
             "email",
             "通用 Email 通知",
-            "向指定收件人或已验证作者邮箱发送邮件，支持变量模板，不绑定特定业务角色。",
+            "向静态收件人列表或已验证父提交作者邮箱发送邮件，支持收件人数组与自动去重，不绑定特定业务角色。",
             "email",
             json!({
                 "event_types": ["submission.created"],
@@ -419,7 +419,8 @@ async fn seed_builtin_templates(manager: &SchemaManager<'_>) -> Result<(), DbErr
                     {
                         "action_type": "send_email",
                         "config": {
-                            "to": "admin@example.com",
+                            "to": ["admin@example.com"],
+                            "dedupe_recipients": true,
                             "subject": "{{form.name}} 新提交",
                             "content": "收到新提交 {{submission.id}}\n\n{{submission.payload_text}}",
                             "format": "text"
@@ -464,7 +465,7 @@ async fn seed_builtin_templates(manager: &SchemaManager<'_>) -> Result<(), DbErr
             "tpl_conditional",
             "conditional_webhook",
             "条件 Webhook",
-            "按事件与条件判断决定是否执行后续状态变更、邮件或 HTTP 动作。",
+            "按事件与条件判断（支持固定值或 value_path 动态路径比较与 email 规范化）决定是否执行后续动作。",
             "conditional",
             json!({
                 "event_types": ["submission.created"],
@@ -481,6 +482,7 @@ async fn seed_builtin_templates(manager: &SchemaManager<'_>) -> Result<(), DbErr
                             "path": "submission.status",
                             "op": "equals",
                             "value": "new",
+                            "normalize": "none",
                             "on_false": "stop"
                         }
                     },
@@ -510,37 +512,80 @@ async fn seed_builtin_templates(manager: &SchemaManager<'_>) -> Result<(), DbErr
             "tpl_read_and_act",
             "read_and_act",
             "读取后动作流水线",
-            "读取当前提交、父提交或同表单提交列表，按条件执行邮件、HTTP 或状态变更。",
+            "读取当前提交与多个父提交（通过 as 写入独立别名），按条件执行邮件、HTTP 或状态变更。",
             "read_and_act",
             json!({
-                "event_types": ["submission.created"],
-                "filters": {},
-                "permissions": ["email:verified_author"],
+                "event_types": ["submission.status_changed"],
+                "filters": { "to_status": "approved" },
+                "permissions": ["fields:private", "email:verified_author"],
                 "actions": [
                     {
                         "action_type": "read_submission",
-                        "config": {}
+                        "config": { "as": "sub" }
                     },
                     {
                         "action_type": "read_parent_submission",
                         "config": {
-                            "field": "parent_id"
+                            "field": "root_id",
+                            "as": "root"
                         }
                     },
                     {
-                        "action_type": "condition",
+                        "action_type": "read_parent_submission",
                         "config": {
-                            "path": "parent.author_email",
-                            "op": "exists",
-                            "on_false": "stop"
+                            "field": "reply_to_id",
+                            "as": "mention"
                         }
                     },
                     {
                         "action_type": "send_email",
                         "config": {
-                            "to": "{{parent.author_email}}",
+                            "to": ["{{root.author_email}}", "{{mention.author_email}}"],
+                            "dedupe_recipients": true,
                             "subject": "{{form.name}} 收到新回复",
-                            "content": "你关注的记录 {{parent.id}} 收到了新提交 {{submission.id}}。",
+                            "content": "你关注的记录收到了新回复 {{sub.id}}：\n\n{{sub.payload_text}}",
+                            "format": "text"
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "tpl_reply_notification",
+            "reply_notification",
+            "多父级回复通知",
+            "通用动作序列：分别读取 root 与 mention 父提交并向已验证邮箱去重发信（不绑定具体业务角色）。",
+            "email",
+            json!({
+                "event_types": ["submission.status_changed"],
+                "filters": { "to_status": "approved" },
+                "permissions": ["fields:private", "email:verified_author"],
+                "actions": [
+                    {
+                        "action_type": "read_submission",
+                        "config": { "as": "sub" }
+                    },
+                    {
+                        "action_type": "read_parent_submission",
+                        "config": {
+                            "field": "root_id",
+                            "as": "root"
+                        }
+                    },
+                    {
+                        "action_type": "read_parent_submission",
+                        "config": {
+                            "field": "reply_to_id",
+                            "as": "mention"
+                        }
+                    },
+                    {
+                        "action_type": "send_email",
+                        "config": {
+                            "to": ["{{root.author_email}}", "{{mention.author_email}}"],
+                            "dedupe_recipients": true,
+                            "subject": "你的提交有了新回复",
+                            "content": "{{sub.payload.author_name}} 回复：{{sub.payload.content}}",
                             "format": "text"
                         }
                     }

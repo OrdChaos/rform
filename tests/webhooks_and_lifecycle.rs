@@ -1280,3 +1280,615 @@ async fn cross_form_set_status_respects_scope_and_target_form_provenance() {
         bad_del.last_error
     );
 }
+
+async fn create_comment_form(db: &DatabaseConnection, slug: &str) -> forms::Model {
+    let now = Utc::now();
+    let settings = FormSettings {
+        public_results: true,
+        statuses: vec![
+            StatusDefinition {
+                key: "approved".into(),
+                label: "已通过".into(),
+                public_read: true,
+                author_read: true,
+                admin_read: true,
+                webhook_read: true,
+            },
+            StatusDefinition {
+                key: "rejected".into(),
+                label: "已拒绝".into(),
+                public_read: false,
+                author_read: true,
+                admin_read: true,
+                webhook_read: true,
+            },
+            StatusDefinition {
+                key: "hidden".into(),
+                label: "不可读".into(),
+                public_read: false,
+                author_read: false,
+                admin_read: true,
+                webhook_read: false,
+            },
+        ],
+        ..FormSettings::default()
+    };
+    let model = forms::Model {
+        id: Uuid::new_v4().to_string(),
+        slug: slug.to_string(),
+        name: format!("Comments {slug}"),
+        description: None,
+        schema: json!({
+            "fields": [
+                {"name": "root_id", "label": "根评论", "type": "text", "required": false, "public": true, "admin_only": false},
+                {"name": "reply_to_id", "label": "被回复评论", "type": "text", "required": false, "public": true, "admin_only": false},
+                {"name": "reply_to_name", "label": "被回复昵称", "type": "text", "required": false, "public": true, "admin_only": false},
+                {"name": "author_name", "label": "昵称", "type": "text", "required": true, "public": true, "admin_only": false},
+                {"name": "author_email", "label": "邮箱", "type": "email", "required": false, "public": false, "admin_only": false},
+                {"name": "content", "label": "内容", "type": "textarea", "required": true, "public": true, "admin_only": false}
+            ]
+        }),
+        settings: settings.to_value(),
+        is_active: true,
+        created_by: "admin-1".to_string(),
+        created_at: now,
+        updated_at: now,
+        group_id: None,
+        form_key: None,
+        template_version: None,
+        archived_at: None,
+        submission_count: 0,
+        pending_count: 0,
+        last_submission_at: None,
+    };
+    let active: forms::ActiveModel = model.clone().into();
+    forms::Entity::insert(active).exec(db).await.unwrap();
+    model
+}
+
+async fn approve_submission(
+    db: &DatabaseConnection,
+    form: &forms::Model,
+    sub: &submissions::Model,
+) {
+    let old = sub.status.clone();
+    submissions::Entity::update_many()
+        .col_expr(submissions::Column::Status, Expr::value("approved"))
+        .col_expr(submissions::Column::Version, Expr::value(sub.version + 1))
+        .filter(submissions::Column::Id.eq(&sub.id))
+        .exec(db)
+        .await
+        .unwrap();
+    let mut after = sub.clone();
+    after.status = "approved".to_string();
+    after.version = sub.version + 1;
+    events::record_status_change(
+        db,
+        form,
+        &after,
+        &old,
+        "approved",
+        EventActor::admin("admin-1"),
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn multi_parent_reply_notification_dedupe_privacy_and_retry_idempotency() {
+    let db = setup_db().await;
+    webhooks::ensure_builtin_templates(&db).await.unwrap();
+    let tpls = webhook_templates::Entity::find().all(&db).await.unwrap();
+    assert!(tpls.iter().any(|t| t.key == "reply_notification"));
+
+    let form = create_comment_form(&db, "post-1").await;
+    let other_form = create_comment_form(&db, "post-2").await;
+
+    // Single generic webhook using root + mention aliases and deduped recipient array
+    let ep = create_webhook(
+        &db,
+        EndpointInput {
+            name: "reply-notify".into(),
+            form_id: Some(form.id.clone()),
+            group_id: None,
+            event_types: vec![events::EVENT_SUBMISSION_STATUS_CHANGED.into()],
+            filters: json!({ "to_status": "approved" }),
+            permissions: vec![
+                webhooks::PERM_FIELDS_PRIVATE.into(),
+                webhooks::PERM_EMAIL_VERIFIED_AUTHOR.into(),
+            ],
+            enabled: true,
+            max_attempts: 3,
+            backoff_secs: 10,
+            timeout_ms: 5000,
+            allow_self_events: false,
+            secret: None,
+            actions: vec![
+                ActionInput {
+                    action_type: "read_submission".into(),
+                    config: json!({ "as": "sub" }),
+                    enabled: true,
+                },
+                ActionInput {
+                    action_type: "read_parent_submission".into(),
+                    config: json!({ "field": "root_id", "as": "root" }),
+                    enabled: true,
+                },
+                ActionInput {
+                    action_type: "read_parent_submission".into(),
+                    config: json!({ "field": "reply_to_id", "as": "mention" }),
+                    enabled: true,
+                },
+                ActionInput {
+                    action_type: "send_email".into(),
+                    config: json!({
+                        "to": ["{{root.author_email}}", "{{mention.author_email}}"],
+                        "dedupe_recipients": true,
+                        "subject": "你的评论有了新回复",
+                        "content": "{{sub.payload.author_name}} 回复：{{sub.payload.content}}",
+                        "format": "text"
+                    }),
+                    enabled: true,
+                },
+            ],
+        },
+    )
+    .await;
+
+    // 1. Top-level comment approved -> no reply notification
+    let root = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "author_name": "Alice",
+            "author_email": "Alice@Example.com",
+            "content": "Root comment"
+        }),
+    )
+    .await;
+    // Unapproved status change (rejected) must NOT trigger to_status=approved notification
+    events::record_status_change(
+        &db,
+        &form,
+        &root,
+        "new",
+        "rejected",
+        EventActor::admin("admin-1"),
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    assert_eq!(email_outbox::Entity::find().count(&db).await.unwrap(), 0);
+
+    // Now approve root
+    approve_submission(&db, &form, &root).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    assert_eq!(email_outbox::Entity::find().count(&db).await.unwrap(), 0);
+
+    // Repeated approve (approved -> approved) must NOT emit a duplicate event
+    let events_before = submission_events::Entity::find().count(&db).await.unwrap();
+    let mut approved_root = root.clone();
+    approved_root.status = "approved".to_string();
+    events::record_status_change(
+        &db,
+        &form,
+        &approved_root,
+        "approved",
+        "approved",
+        EventActor::admin("admin-1"),
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        submission_events::Entity::find().count(&db).await.unwrap(),
+        events_before
+    );
+
+    // 2. Direct reply approved -> only root receives email
+    let reply1 = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "root_id": root.id,
+            "author_name": "Bob",
+            "author_email": "bob@example.com",
+            "content": "Direct reply"
+        }),
+    )
+    .await;
+    approve_submission(&db, &form, &reply1).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let reply1_mails = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&reply1.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(reply1_mails.len(), 1);
+    assert_eq!(reply1_mails[0].recipients, "alice@example.com");
+
+    // 3. Reply-to-reply approved (distinct root & mention) -> 2 separate outbox rows
+    let reply2 = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "root_id": root.id,
+            "reply_to_id": reply1.id,
+            "reply_to_name": "Bob",
+            "author_name": "Carol",
+            "author_email": "carol@example.com",
+            "content": "@Bob thanks"
+        }),
+    )
+    .await;
+    approve_submission(&db, &form, &reply2).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let mut reply2_recips: Vec<String> = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&reply2.id))
+        .all(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.recipients)
+        .collect();
+    reply2_recips.sort();
+    assert_eq!(reply2_recips, vec!["alice@example.com", "bob@example.com"]);
+
+    // Verify execution log & audit log do NOT leak full recipient email addresses
+    let reply2_del = webhook_deliveries::Entity::find()
+        .filter(webhook_deliveries::Column::SubmissionId.eq(&reply2.id))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let log_str = serde_json::to_string(&reply2_del.execution_log).unwrap();
+    assert!(!log_str.contains("alice@example.com"));
+    assert!(!log_str.contains("bob@example.com"));
+    let email_step = reply2_del
+        .execution_log
+        .as_ref()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["action_type"] == "send_email")
+        .unwrap();
+    assert_eq!(email_step["recipient_count"], json!(2));
+    assert_eq!(email_step["skipped_count"], json!(0));
+    assert_eq!(email_step["deduped_count"], json!(0));
+    assert_eq!(email_step["outbox_ids"].as_array().unwrap().len(), 2);
+
+    let audits = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("send_email"))
+        .all(&db)
+        .await
+        .unwrap();
+    for a in &audits {
+        let d = a.detail.as_deref().unwrap_or("");
+        assert!(!d.contains("alice@example.com"));
+        assert!(!d.contains("bob@example.com"));
+    }
+
+    // Webhook retry on reply2 -> same recipients must NOT get duplicate outbox rows
+    assert!(webhooks::retry_delivery(&db, &reply2_del.id).await.unwrap());
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let after_retry_count = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&reply2.id))
+        .count(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_retry_count, 2,
+        "webhook retry must not enqueue duplicate emails for the same recipients"
+    );
+
+    // 4. root & mention share the same email (different case) -> deduped to 1 email
+    let root_self_reply = create_test_submission(
+        &db,
+        &form,
+        "approved",
+        json!({
+            "root_id": root.id,
+            "author_name": "Alice Again",
+            "author_email": "ALICE@example.com",
+            "content": "Followup by Alice"
+        }),
+    )
+    .await;
+    let reply_same_email = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "root_id": root.id,
+            "reply_to_id": root_self_reply.id,
+            "author_name": "Dave",
+            "content": "Replying to Alice"
+        }),
+    )
+    .await;
+    approve_submission(&db, &form, &reply_same_email).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let dedup_mails = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&reply_same_email.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(dedup_mails.len(), 1);
+    assert_eq!(dedup_mails[0].recipients, "alice@example.com");
+
+    // 5. root has no email -> only mention receives; mention has no email -> only root receives
+    let no_email_root = create_test_submission(
+        &db,
+        &form,
+        "approved",
+        json!({ "author_name": "Anon", "content": "No email root" }),
+    )
+    .await;
+    let reply_only_mention = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "root_id": no_email_root.id,
+            "reply_to_id": reply1.id,
+            "author_name": "Eve",
+            "content": "Hi Bob"
+        }),
+    )
+    .await;
+    approve_submission(&db, &form, &reply_only_mention).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let only_mention_mails = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&reply_only_mention.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(only_mention_mails.len(), 1);
+    assert_eq!(only_mention_mails[0].recipients, "bob@example.com");
+
+    let no_email_mention = create_test_submission(
+        &db,
+        &form,
+        "approved",
+        json!({ "author_name": "Anon2", "content": "No email mention" }),
+    )
+    .await;
+    let reply_only_root = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "root_id": root.id,
+            "reply_to_id": no_email_mention.id,
+            "author_name": "Frank",
+            "content": "Hi Anon2"
+        }),
+    )
+    .await;
+    approve_submission(&db, &form, &reply_only_root).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let only_root_mails = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&reply_only_root.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(only_root_mails.len(), 1);
+    assert_eq!(only_root_mails[0].recipients, "alice@example.com");
+
+    // 6. Deleted parent, unreadable-status parent, and cross-form parent resolve to null (0 leaks)
+    let deleted_parent = create_test_submission(
+        &db,
+        &form,
+        "approved",
+        json!({ "author_name": "Del", "author_email": "del@example.com", "content": "gone" }),
+    )
+    .await;
+    submissions::Entity::update_many()
+        .col_expr(
+            submissions::Column::DeletedAt,
+            Expr::value(Some(Utc::now())),
+        )
+        .filter(submissions::Column::Id.eq(&deleted_parent.id))
+        .exec(&db)
+        .await
+        .unwrap();
+    let unreadable_parent = create_test_submission(
+        &db,
+        &form,
+        "hidden",
+        json!({ "author_name": "Hid", "author_email": "hid@example.com", "content": "secret" }),
+    )
+    .await;
+    let cross_form_parent = create_test_submission(
+        &db,
+        &other_form,
+        "approved",
+        json!({ "author_name": "Other", "author_email": "other@example.com", "content": "other" }),
+    )
+    .await;
+
+    for (rid, mid) in [
+        (deleted_parent.id.as_str(), unreadable_parent.id.as_str()),
+        (cross_form_parent.id.as_str(), "nonexistent-id"),
+    ] {
+        let probe = create_test_submission(
+            &db,
+            &form,
+            "new",
+            json!({
+                "root_id": rid,
+                "reply_to_id": mid,
+                "author_name": "Probe",
+                "content": "probe"
+            }),
+        )
+        .await;
+        approve_submission(&db, &form, &probe).await;
+        webhooks::process_all_due_once(&db, None).await.unwrap();
+        assert_eq!(
+            email_outbox::Entity::find()
+                .filter(email_outbox::Column::SubmissionId.eq(&probe.id))
+                .count(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        let del = webhook_deliveries::Entity::find()
+            .filter(webhook_deliveries::Column::EndpointId.eq(&ep.id))
+            .filter(webhook_deliveries::Column::SubmissionId.eq(&probe.id))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(del.status, "succeeded");
+    }
+}
+
+#[tokio::test]
+async fn condition_value_path_with_skip_next_only_skips_one_action() {
+    let db = setup_db().await;
+    let form = create_comment_form(&db, "cond-skip").await;
+
+    create_webhook(
+        &db,
+        EndpointInput {
+            name: "cond-reply".into(),
+            form_id: Some(form.id.clone()),
+            group_id: None,
+            event_types: vec![events::EVENT_SUBMISSION_STATUS_CHANGED.into()],
+            filters: json!({ "to_status": "approved" }),
+            permissions: vec![
+                webhooks::PERM_FIELDS_PRIVATE.into(),
+                webhooks::PERM_EMAIL_VERIFIED_AUTHOR.into(),
+            ],
+            enabled: true,
+            max_attempts: 3,
+            backoff_secs: 10,
+            timeout_ms: 5000,
+            allow_self_events: false,
+            secret: None,
+            actions: vec![
+                ActionInput {
+                    action_type: "read_parent_submission".into(),
+                    config: json!({ "field": "root_id", "as": "root" }),
+                    enabled: true,
+                },
+                ActionInput {
+                    action_type: "read_parent_submission".into(),
+                    config: json!({ "field": "reply_to_id", "as": "mention" }),
+                    enabled: true,
+                },
+                ActionInput {
+                    action_type: "condition".into(),
+                    config: json!({
+                        "path": "root.author_email",
+                        "op": "not_equals",
+                        "value_path": "mention.author_email",
+                        "normalize": "email",
+                        "on_false": "skip_next"
+                    }),
+                    enabled: true,
+                },
+                ActionInput {
+                    action_type: "send_email".into(),
+                    config: json!({
+                        "to": "{{mention.author_email}}",
+                        "subject": "有人 @ 了你",
+                        "content": "mention reply"
+                    }),
+                    enabled: true,
+                },
+                ActionInput {
+                    action_type: "send_email".into(),
+                    config: json!({
+                        "to": "{{root.author_email}}",
+                        "subject": "根评论有新回复",
+                        "content": "root reply"
+                    }),
+                    enabled: true,
+                },
+            ],
+        },
+    )
+    .await;
+
+    let root = create_test_submission(
+        &db,
+        &form,
+        "approved",
+        json!({ "author_name": "Alice", "author_email": "Alice@Example.com", "content": "root" }),
+    )
+    .await;
+    let same_mention = create_test_submission(
+        &db,
+        &form,
+        "approved",
+        json!({ "author_name": "Alice2", "author_email": "  alice@example.com ", "content": "self" }),
+    )
+    .await;
+    let diff_mention = create_test_submission(
+        &db,
+        &form,
+        "approved",
+        json!({ "author_name": "Bob", "author_email": "bob@example.com", "content": "bob" }),
+    )
+    .await;
+
+    // Same email -> condition false -> skip_next skips ONLY mention email, STILL sends root email!
+    let sub_same = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "root_id": root.id,
+            "reply_to_id": same_mention.id,
+            "author_name": "Tester",
+            "content": "hi"
+        }),
+    )
+    .await;
+    approve_submission(&db, &form, &sub_same).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let same_mails = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&sub_same.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(same_mails.len(), 1);
+    assert_eq!(same_mails[0].subject, "根评论有新回复");
+
+    // Different email -> condition true -> BOTH mention email and root email are sent!
+    let sub_diff = create_test_submission(
+        &db,
+        &form,
+        "new",
+        json!({
+            "root_id": root.id,
+            "reply_to_id": diff_mention.id,
+            "author_name": "Tester",
+            "content": "hi bob"
+        }),
+    )
+    .await;
+    approve_submission(&db, &form, &sub_diff).await;
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+    let mut diff_subjects: Vec<String> = email_outbox::Entity::find()
+        .filter(email_outbox::Column::SubmissionId.eq(&sub_diff.id))
+        .all(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.subject)
+        .collect();
+    diff_subjects.sort();
+    assert_eq!(diff_subjects, vec!["有人 @ 了你", "根评论有新回复"]);
+}

@@ -82,6 +82,9 @@ impl Hooks for App {
     }
 
     async fn before_run(ctx: &AppContext) -> Result<()> {
+        if let Err(e) = webhooks::ensure_builtin_templates(&ctx.db).await {
+            tracing::warn!(error = %e, "could not sync built-in webhook templates");
+        }
         email::spawn_worker(ctx.db.clone());
         webhooks::spawn_worker(ctx.db.clone(), ctx.cache.clone());
         maintenance::spawn_worker(ctx.db.clone());

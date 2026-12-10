@@ -127,11 +127,11 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 | Action | 额外权限要求 | 说明 |
 | --- | --- | --- |
 | `read_submission` | *(可选 `fields:private` / `fields:admin_only`)* | 读取触发提交（或同作用域内指定提交）的字段与元信息（受状态 `webhook_read` 约束） |
-| `read_parent_submission` | *(可选 `fields:private` / `email:verified_author`)* | 按 `field`（默认 `parent_id`）读取同一表单内的父级提交，并提取受信任的 `parent.author_email` |
+| `read_parent_submission` | *(可选 `fields:private` / `email:verified_author`)* | 按 `field`（默认 `parent_id`）读取同一表单内的父级提交，支持 `as` 写入独立别名（如 `root`/`mention`，省略默认 `parent`），并为每个别名独立保存受信任的 `<alias>.author_email` |
 | `query_submissions` | *(可选 `fields:private` / `fields:admin_only`)* | 在同作用域内按 `status` / `parent_id` / `field_equals` / `limit`（最大 50）查询提交列表 |
-| `condition` | *(无)* | 按 `path` + `op`（`exists`/`not_exists`/`equals`/`not_equals`/`contains`/`in`/`gt`/`lt`）+ `value` 判断，支持 `on_false: "stop" \| "skip_next"` |
+| `condition` | *(无)* | 按 `path` + `op`（`exists`/`not_exists`/`equals`/`not_equals`/`contains`/`in`/`gt`/`lt`）与 `value` 或 `value_path`（二选一）比较，支持 `normalize: "none" \| "email"` 与 `on_false: "stop" \| "skip_next"`（任一侧缺失或为空时 `equals`/`not_equals` 均返回 `false`） |
 | `render_template` | *(无)* | 渲染文本模板并保存到 `vars.<output>` |
-| `send_email` | *(动态父作者需 `email:verified_author`)* | 通过 `email_outbox` 发送**通用单模板**邮件（`to`、`subject`、`content`、`format: "text" \| "html"`），强制使用服务端 `SMTP_FROM` |
+| `send_email` | *(动态父作者需 `email:verified_author`)* | 通过 `email_outbox` 发送**通用单模板**邮件（`to` 支持字符串或最多 20 项数组、`dedupe_recipients` 数组默认 `true`、`subject`、`content`、`format: "text" \| "html"`），强制使用服务端 `SMTP_FROM`；每个收件人独立入队并自动重试去重 |
 | `set_status` | *(无)* | 修改当前或同作用域目标提交的状态（使用乐观锁并记录事件） |
 | `archive` | *(无)* | 归档目标提交 |
 | `delete` | `submissions:delete` | 对当前提交执行软删除（绝不直接物理删除） |
@@ -139,9 +139,10 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 
 ### 通用单模板邮件安全约束
 
-- `send_email` 不提供角色模板，只有唯一的通用模板字段：`to`、`subject`、`content`、`format`（`text` 或 `html`）。
+- `send_email` 不提供角色模板，只有唯一的通用模板字段：`to`（字符串或数组）、`dedupe_recipients`、`subject`、`content`、`format`（`text` 或 `html`）。
 - **禁止覆写发件人**：发件人固定为服务端 `SMTP_FROM`，配置中包含 `from` 会被拒绝。
-- **防滥用收件人限制**：`to` 仅允许管理员预设的静态邮箱列表，或受信任变量 `{{parent.author_email}}`（仅由 `read_parent_submission` 从数据库同表单且非 `new` 状态的父记录提取，无法被提交者通过表单字段伪造）。
+- **防滥用收件人限制**：`to`（最多 20 个）仅允许管理员预设的静态邮箱，或经 `read_parent_submission` 从数据库同表单且非 `new` 状态父记录提取的受信任变量（如 `{{parent.author_email}}`、`{{root.author_email}}`、`{{mention.author_email}}`），严禁引用 `{{submission.payload.*}}`、`{{env:...}}` 或任意普通模板变量。
+- **自动去重与隐私日志**：数组模式默认开启 `dedupe_recipients: true`（trim + 小写去重），每个收件人独立写入 `email_outbox` 且 Webhook 重试时不会向同一收件人重复发送；执行日志仅记录 `recipient_count`、`skipped_count`、`deduped_count`、`outbox_ids`，绝不记录完整邮箱地址。
 - **注入防护**：`subject` 与邮箱地址严格过滤 `\r`/`\n` 防头注入；当 `format: "html"` 时，所有模板变量插值自动执行 HTML 转义，并对最终内容做危险标签、协议与内联事件处理器检查。
 
 ### 使用 `http_request` 接入外部服务（如 OpenAI 兼容审核）

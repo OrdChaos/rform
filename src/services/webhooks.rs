@@ -12,7 +12,7 @@
 //! Internal actions NEVER register public HTTP routes and NEVER require manual
 //! rform Webhook API Keys.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -23,8 +23,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderName, HeaderValue};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -33,8 +33,8 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::models::{
-    audit_logs, forms, submission_events, submissions, webhook_actions, webhook_deliveries,
-    webhook_endpoints,
+    audit_logs, email_outbox, forms, submission_events, submissions, webhook_actions,
+    webhook_deliveries, webhook_endpoints, webhook_templates,
 };
 use crate::services::cache;
 use crate::services::email;
@@ -82,6 +82,11 @@ const MAX_HTTP_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_ERROR_CHARS: usize = 1000;
 const MAX_TEMPLATE_OUTPUT_BYTES: usize = 32 * 1024;
 const SECRET_ROTATION_GRACE_HOURS: i64 = 24;
+const MAX_EMAIL_RECIPIENTS: usize = 20;
+
+const RESERVED_CONTEXT_KEYS: [&str; 4] = ["event", "form", "vars", "parent"];
+const RESERVED_PARENT_ALIAS_KEYS: [&str; 5] = ["event", "form", "submission", "vars", "parent"];
+const BUILTIN_TRUSTED_PARENT_ALIASES: [&str; 3] = ["parent", "root", "mention"];
 
 fn is_reserved_http_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -96,23 +101,94 @@ fn is_reserved_http_header(name: &str) -> bool {
     ) || lower.starts_with("x-rform-")
 }
 
+fn is_valid_identifier(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_context_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("{{")
+        || trimmed.contains("}}")
+        || trimmed.starts_with("env:")
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    trimmed.split('.').all(is_valid_identifier)
+}
+
 fn validate_context_output_key(cfg: &Map<String, Value>, field: &str) -> Result<(), String> {
-    if let Some(raw) = cfg.get(field).and_then(Value::as_str).map(str::trim) {
+    if let Some(val) = cfg.get(field) {
+        if val.is_null() {
+            return Ok(());
+        }
+        let Some(raw) = val.as_str().map(str::trim) else {
+            return Err("动作输出变量名必须是字符串".to_string());
+        };
         if raw.is_empty() {
             return Ok(());
         }
-        if raw.len() > 64
-            || !raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !is_valid_identifier(raw) {
             return Err(format!("动作输出变量名 {raw} 无效"));
         }
-        if matches!(raw, "event" | "form" | "vars" | "parent") {
+        if RESERVED_CONTEXT_KEYS.contains(&raw) {
             return Err(format!("动作输出变量名不能使用保留名称: {raw}"));
         }
     }
     Ok(())
+}
+
+fn validate_parent_alias_key(cfg: &Map<String, Value>) -> Result<Option<String>, String> {
+    let Some(val) = cfg.get("as") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str().map(str::trim) else {
+        return Err("read_parent_submission 的 as 必须是字符串".to_string());
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_identifier(raw) {
+        return Err(format!(
+            "read_parent_submission 的 as 变量名 {raw} 无效（仅允许字母、数字、_、-，最长 64）"
+        ));
+    }
+    if RESERVED_PARENT_ALIAS_KEYS.contains(&raw) {
+        return Err(format!(
+            "read_parent_submission 的 as 不能使用保留名称: {raw}"
+        ));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+/// Parses an exact `{{<alias>.author_email}}` placeholder and returns `<alias>`.
+fn parse_verified_parent_email_placeholder(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix("{{")?.strip_suffix("}}")?;
+    if inner.contains("{{") || inner.contains("}}") {
+        return None;
+    }
+    let expr = inner.trim();
+    if expr.starts_with("env:") {
+        return None;
+    }
+    let alias = expr.strip_suffix(".author_email")?;
+    if !is_valid_identifier(alias) {
+        return None;
+    }
+    if matches!(alias, "event" | "form" | "submission" | "vars") {
+        return None;
+    }
+    Some(alias)
 }
 
 /// Standard RFC 2104 HMAC-SHA256 returning lowercase hex digest.
@@ -387,6 +463,10 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
     }
 
     let perms: HashSet<&str> = input.permissions.iter().map(String::as_str).collect();
+    let mut allowed_parent_aliases: HashSet<String> = BUILTIN_TRUSTED_PARENT_ALIASES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     for (idx, action) in input.actions.iter_mut().enumerate() {
         action.action_type = action.action_type.trim().to_string();
         if !ALL_ACTION_TYPES.contains(&action.action_type.as_str()) {
@@ -424,11 +504,15 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                         "send_email 动作禁止指定 From，发件人固定为系统 SMTP_FROM".to_string()
                     );
                 }
-                let to = cfg
-                    .get("to")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
+                let Some(to_val) = cfg.get("to") else {
+                    return Err(format!("第 {} 步 send_email 缺少收件人 to", idx + 1));
+                };
+                validate_email_to_value(to_val, &perms, &allowed_parent_aliases)?;
+                if let Some(dedupe) = cfg.get("dedupe_recipients") {
+                    if !dedupe.is_boolean() {
+                        return Err("send_email dedupe_recipients 必须是布尔值".to_string());
+                    }
+                }
                 let subject = cfg
                     .get("subject")
                     .and_then(Value::as_str)
@@ -439,10 +523,6 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                if to.is_empty() {
-                    return Err(format!("第 {} 步 send_email 缺少收件人 to", idx + 1));
-                }
-                validate_email_to_config(to, &perms)?;
                 if subject.is_empty() || subject.chars().count() > 500 {
                     return Err(format!(
                         "第 {} 步 send_email 的 subject 必填且不能过长",
@@ -463,6 +543,26 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
             }
             "read_submission" => {
                 validate_context_output_key(cfg, "as")?;
+            }
+            "read_parent_submission" => {
+                let alias = validate_parent_alias_key(cfg)?;
+                if let Some(field_val) = cfg.get("field") {
+                    let Some(field_str) = field_val.as_str().map(str::trim) else {
+                        return Err("read_parent_submission 的 field 必须是非空字符串".to_string());
+                    };
+                    if field_str.is_empty()
+                        || field_str.len() > 128
+                        || field_str.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "第 {} 步 read_parent_submission 的 field 无效或为空",
+                            idx + 1
+                        ));
+                    }
+                }
+                if let Some(alias_name) = alias {
+                    allowed_parent_aliases.insert(alias_name);
+                }
             }
             "http_request" => {
                 validate_context_output_key(cfg, "as")?;
@@ -518,8 +618,8 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("exists");
-                if path.is_empty() || path.len() > 128 {
-                    return Err(format!("第 {} 步 condition 缺少 path", idx + 1));
+                if !is_valid_context_path(path) {
+                    return Err(format!("第 {} 步 condition 的 path 缺失或无效", idx + 1));
                 }
                 if !matches!(
                     op,
@@ -533,6 +633,53 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                         | "lt"
                 ) {
                     return Err(format!("第 {} 步 condition 不支持操作符: {op}", idx + 1));
+                }
+                let has_value = cfg.get("value").is_some_and(|v| !v.is_null());
+                let has_value_path = cfg.get("value_path").is_some_and(|v| !v.is_null());
+                if has_value && has_value_path {
+                    return Err(format!(
+                        "第 {} 步 condition 不能同时指定 value 和 value_path",
+                        idx + 1
+                    ));
+                }
+                if has_value_path {
+                    let Some(vp) = cfg.get("value_path").and_then(Value::as_str).map(str::trim)
+                    else {
+                        return Err(format!(
+                            "第 {} 步 condition 的 value_path 必须是字符串",
+                            idx + 1
+                        ));
+                    };
+                    if !is_valid_context_path(vp) {
+                        return Err(format!(
+                            "第 {} 步 condition 的 value_path 无效: {vp}",
+                            idx + 1
+                        ));
+                    }
+                }
+                if !matches!(op, "exists" | "not_exists") && !has_value && !has_value_path {
+                    return Err(format!(
+                        "第 {} 步 condition 必须指定 value 或 value_path",
+                        idx + 1
+                    ));
+                }
+                if let Some(norm) = cfg.get("normalize").filter(|v| !v.is_null()) {
+                    let Some(norm_str) = norm.as_str().map(str::trim) else {
+                        return Err("condition normalize 仅支持 none 或 email".to_string());
+                    };
+                    if !matches!(norm_str, "none" | "email") {
+                        return Err(format!(
+                            "condition 不支持的 normalize 模式: {norm_str}（仅支持 none 或 email）"
+                        ));
+                    }
+                }
+                if let Some(on_false) = cfg.get("on_false").filter(|v| !v.is_null()) {
+                    let Some(of_str) = on_false.as_str().map(str::trim) else {
+                        return Err("condition on_false 仅支持 stop 或 skip_next".to_string());
+                    };
+                    if !matches!(of_str, "stop" | "skip_next") {
+                        return Err(format!("condition 不支持的 on_false 模式: {of_str}"));
+                    }
                 }
             }
             "query_submissions" => {
@@ -575,32 +722,84 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
     Ok(())
 }
 
-/// Validates `send_email.to` at configuration time:
-/// - Static email lists must pass mailbox validation.
+/// Validates `send_email.to` (either a string or an array of up to 20 strings):
+/// - Static email addresses must pass mailbox validation.
 /// - Template variables may NEVER point to arbitrary current-submission payload
-///   fields (`submission.payload.*`).
-/// - Dynamic author email (`{{parent.author_email}}`) requires explicit
-///   `email:verified_author` permission and only resolves at runtime from an
-///   already-confirmed (non-`new`) parent submission's email field.
-fn validate_email_to_config(to: &str, perms: &HashSet<&str>) -> Result<(), String> {
-    if !to.contains("{{") {
-        let valid = email::validate_recipients(to)?;
+///   fields (`submission.payload.*`), `env:*`, or ordinary template variables.
+/// - Dynamic author emails (`{{parent.author_email}}`, `{{root.author_email}}`,
+///   `{{mention.author_email}}`, or aliases produced by preceding
+///   `read_parent_submission` steps) require explicit `email:verified_author`
+///   permission and only resolve at runtime from DB-verified non-`new` parent rows.
+fn validate_email_to_value(
+    to_val: &Value,
+    perms: &HashSet<&str>,
+    allowed_parent_aliases: &HashSet<String>,
+) -> Result<(), String> {
+    match to_val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("send_email 收件人不能为空".to_string());
+            }
+            validate_single_email_to_entry(trimmed, perms, allowed_parent_aliases).map(|_| ())
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err("send_email 收件人数组不能为空".to_string());
+            }
+            if items.len() > MAX_EMAIL_RECIPIENTS {
+                return Err(format!(
+                    "send_email 收件人数组最多 {MAX_EMAIL_RECIPIENTS} 个地址"
+                ));
+            }
+            let mut total_count = 0usize;
+            for item in items {
+                let Some(raw) = item.as_str().map(str::trim) else {
+                    return Err("send_email 收件人数组的每一项必须是字符串".to_string());
+                };
+                if raw.is_empty() {
+                    return Err("send_email 收件人数组中不能包含空字符串".to_string());
+                }
+                total_count += validate_single_email_to_entry(raw, perms, allowed_parent_aliases)?;
+                if total_count > MAX_EMAIL_RECIPIENTS {
+                    return Err(format!(
+                        "send_email 收件人总数不能超过 {MAX_EMAIL_RECIPIENTS} 个"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err("send_email 的 to 必须是字符串或字符串数组".to_string()),
+    }
+}
+
+fn validate_single_email_to_entry(
+    entry: &str,
+    perms: &HashSet<&str>,
+    allowed_parent_aliases: &HashSet<String>,
+) -> Result<usize, String> {
+    if !entry.contains("{{") {
+        let valid = email::validate_recipients(entry)?;
         if valid.is_empty() {
             return Err("send_email 收件人不能为空".to_string());
         }
-        return Ok(());
+        return Ok(valid.len());
     }
-    let trimmed = to.trim();
-    if trimmed == "{{parent.author_email}}" {
+    if let Some(alias) = parse_verified_parent_email_placeholder(entry) {
+        if !allowed_parent_aliases.contains(alias) {
+            return Err(format!(
+                "send_email 收件人引用了未授权的父提交别名: {alias}"
+            ));
+        }
         if !perms.contains(PERM_EMAIL_VERIFIED_AUTHOR) {
             return Err(
                 "向已验证父提交作者发信需要显式授予 email:verified_author 权限".to_string(),
             );
         }
-        return Ok(());
+        return Ok(1);
     }
     Err(
-        "send_email 收件人仅允许静态配置邮箱地址或已授权的 {{parent.author_email}}，不允许直接使用任意提交字段作为收件人"
+        "send_email 收件人仅允许静态配置邮箱地址或已授权的父提交作者邮箱（如 {{parent.author_email}} / {{root.author_email}} / {{mention.author_email}}），不允许使用任意提交字段作为收件人"
             .to_string(),
     )
 }
@@ -1050,7 +1249,7 @@ pub async fn set_circuit_breaker(
 struct PipelineContext {
     root: Map<String, Value>,
     last_http_status: Option<i32>,
-    verified_parent_email: Option<String>,
+    verified_parent_emails: HashMap<String, String>,
     logs: Vec<Value>,
 }
 
@@ -1072,7 +1271,7 @@ impl PipelineContext {
         Self {
             root,
             last_http_status: None,
-            verified_parent_email: None,
+            verified_parent_emails: HashMap::new(),
             logs: Vec::new(),
         }
     }
@@ -1292,7 +1491,12 @@ fn extract_verified_author_email(
         }
         if let Some(raw) = map.get(&field.name).and_then(Value::as_str) {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() && email::validate_recipients(trimmed).is_ok() {
+            if !trimmed.is_empty()
+                && !trimmed.contains([',', ';'])
+                && email::validate_recipients(trimmed)
+                    .map(|list| list.len() == 1)
+                    .unwrap_or(false)
+            {
                 return Some(trimmed.to_string());
             }
         }
@@ -1330,6 +1534,24 @@ fn build_submission_view(
     Value::Object(obj)
 }
 
+fn value_is_present(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        _ => true,
+    }
+}
+
+fn normalized_value_string(val: &Value, normalize: &str) -> String {
+    let raw = value_to_string(val);
+    if normalize == "email" {
+        raw.trim().to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
 fn evaluate_condition(ctx: &PipelineContext, cfg: &Map<String, Value>) -> bool {
     let path = cfg
         .get("path")
@@ -1341,40 +1563,62 @@ fn evaluate_condition(ctx: &PipelineContext, cfg: &Map<String, Value>) -> bool {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("exists");
-    let expected = cfg.get("value");
-    let actual = ctx.resolve_path(path);
+    let normalize = cfg
+        .get("normalize")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("none");
 
-    let is_present = match actual {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(Value::Array(arr)) => !arr.is_empty(),
-        _ => true,
+    // `value_path` resolves strictly from the in-memory pipeline context (never env).
+    let expected = match cfg
+        .get("value_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(vp) => ctx.resolve_path(vp),
+        None => cfg.get("value"),
     };
+    let actual = ctx.resolve_path(path);
+    let actual_present = value_is_present(actual);
+    let expected_present = value_is_present(expected);
 
     match op {
-        "exists" => is_present,
-        "not_exists" => !is_present,
-        "equals" => match (actual, expected) {
-            (Some(a), Some(e)) => value_to_string(a) == value_to_string(e),
-            _ => false,
-        },
-        "not_equals" => match (actual, expected) {
-            (Some(a), Some(e)) => value_to_string(a) != value_to_string(e),
-            (None, Some(_)) => true,
-            _ => false,
-        },
-        "contains" => match (actual, expected) {
-            (Some(Value::Array(arr)), Some(e)) => {
-                let needle = value_to_string(e);
-                arr.iter().any(|item| value_to_string(item) == needle)
+        "exists" => actual_present,
+        "not_exists" => !actual_present,
+        "equals" => {
+            if actual_present && expected_present {
+                normalized_value_string(actual.unwrap(), normalize)
+                    == normalized_value_string(expected.unwrap(), normalize)
+            } else {
+                false
             }
-            (Some(a), Some(e)) => value_to_string(a).contains(&value_to_string(e)),
+        }
+        "not_equals" => {
+            if actual_present && expected_present {
+                normalized_value_string(actual.unwrap(), normalize)
+                    != normalized_value_string(expected.unwrap(), normalize)
+            } else {
+                false
+            }
+        }
+        "contains" => match (actual, expected) {
+            (Some(Value::Array(arr)), Some(e)) if expected_present => {
+                let needle = normalized_value_string(e, normalize);
+                arr.iter()
+                    .any(|item| normalized_value_string(item, normalize) == needle)
+            }
+            (Some(a), Some(e)) if actual_present && expected_present => {
+                normalized_value_string(a, normalize)
+                    .contains(&normalized_value_string(e, normalize))
+            }
             _ => false,
         },
         "in" => match (actual, expected) {
-            (Some(a), Some(Value::Array(arr))) => {
-                let actual_str = value_to_string(a);
-                arr.iter().any(|item| value_to_string(item) == actual_str)
+            (Some(a), Some(Value::Array(arr))) if actual_present => {
+                let actual_str = normalized_value_string(a, normalize);
+                arr.iter()
+                    .any(|item| normalized_value_string(item, normalize) == actual_str)
             }
             _ => false,
         },
@@ -1728,15 +1972,21 @@ async fn run_pipeline(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .unwrap_or("submission");
+                ctx.verified_parent_emails.remove(out_key);
                 ctx.root.insert(out_key.to_string(), view);
                 ctx.logs.push(json!({
                     "position": action.position,
                     "action_type": "read_submission",
                     "status": "ok",
+                    "as": out_key,
                     "submission_id": sub.id,
                 }));
             }
             "read_parent_submission" => {
+                let alias = match validate_parent_alias_key(&cfg)? {
+                    Some(name) => name,
+                    None => "parent".to_string(),
+                };
                 let parent_field = cfg
                     .get("field")
                     .and_then(Value::as_str)
@@ -1765,13 +2015,14 @@ async fn run_pipeline(
                         })
                         .unwrap_or_default()
                 };
-                if parent_id.is_empty() {
-                    ctx.root.insert("parent".to_string(), Value::Null);
-                    ctx.verified_parent_email = None;
+                if parent_id.is_empty() || parent_id == delivery.submission_id {
+                    ctx.root.insert(alias.clone(), Value::Null);
+                    ctx.verified_parent_emails.remove(&alias);
                     ctx.logs.push(json!({
                         "position": action.position,
                         "action_type": "read_parent_submission",
                         "status": "ok",
+                        "as": alias,
                         "found": false,
                     }));
                     continue;
@@ -1786,7 +2037,11 @@ async fn run_pipeline(
                     Some(p) if statuses::can_webhook_read(&form_settings, &p.status) => {
                         let verified_email =
                             extract_verified_author_email(form_schema.as_ref(), &p);
-                        ctx.verified_parent_email = verified_email.clone();
+                        if let Some(addr) = verified_email {
+                            ctx.verified_parent_emails.insert(alias.clone(), addr);
+                        } else {
+                            ctx.verified_parent_emails.remove(&alias);
+                        }
                         let allow_author_email = perms.contains(PERM_EMAIL_VERIFIED_AUTHOR);
                         let view = build_submission_view(
                             &p,
@@ -1795,22 +2050,24 @@ async fn run_pipeline(
                             None,
                             allow_author_email,
                         );
-                        ctx.root.insert("parent".to_string(), view);
+                        ctx.root.insert(alias.clone(), view);
                         ctx.logs.push(json!({
                             "position": action.position,
                             "action_type": "read_parent_submission",
                             "status": "ok",
+                            "as": alias,
                             "found": true,
                             "parent_id": p.id,
                         }));
                     }
                     _ => {
-                        ctx.root.insert("parent".to_string(), Value::Null);
-                        ctx.verified_parent_email = None;
+                        ctx.root.insert(alias.clone(), Value::Null);
+                        ctx.verified_parent_emails.remove(&alias);
                         ctx.logs.push(json!({
                             "position": action.position,
                             "action_type": "read_parent_submission",
                             "status": "ok",
+                            "as": alias,
                             "found": false,
                         }));
                     }
@@ -1958,6 +2215,7 @@ async fn run_pipeline(
                     .filter(|v| !v.is_empty())
                     .unwrap_or("submissions");
                 let count = matched.len();
+                ctx.verified_parent_emails.remove(out_key);
                 ctx.root.insert(out_key.to_string(), Value::Array(matched));
                 ctx.logs.push(json!({
                     "position": action.position,
@@ -2008,30 +2266,114 @@ async fn run_pipeline(
                 if cfg.contains_key("from") {
                     return Err("send_email 禁止指定 From".to_string());
                 }
-                let to_raw = cfg
-                    .get("to")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let resolved_to = if to_raw == "{{parent.author_email}}" {
-                    if !perms.contains(PERM_EMAIL_VERIFIED_AUTHOR) {
-                        return Err("send_email: 缺少 email:verified_author 权限".to_string());
-                    }
-                    let Some(addr) = ctx.verified_parent_email.clone() else {
-                        ctx.logs.push(json!({
-                            "position": action.position,
-                            "action_type": "send_email",
-                            "status": "skipped",
-                            "reason": "no_verified_parent_email",
-                        }));
-                        continue;
-                    };
-                    addr
-                } else if to_raw.contains("{{") {
-                    return Err("send_email 收件人不允许使用未授权的动态模板变量".to_string());
-                } else {
-                    to_raw.to_string()
+                let Some(to_val) = cfg.get("to") else {
+                    return Err("send_email 缺少收件人 to".to_string());
                 };
+                let is_array = to_val.is_array();
+                let dedupe = cfg
+                    .get("dedupe_recipients")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(is_array);
+
+                let raw_entries: Vec<&str> = match to_val {
+                    Value::String(s) => vec![s.as_str()],
+                    Value::Array(items) => {
+                        if items.len() > MAX_EMAIL_RECIPIENTS {
+                            return Err(format!(
+                                "send_email 收件人数组最多 {MAX_EMAIL_RECIPIENTS} 个地址"
+                            ));
+                        }
+                        let mut list = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(s) = item.as_str() else {
+                                return Err("send_email 收件人数组的每一项必须是字符串".to_string());
+                            };
+                            list.push(s);
+                        }
+                        list
+                    }
+                    _ => return Err("send_email 的 to 必须是字符串或字符串数组".to_string()),
+                };
+
+                let mut raw_candidates: Vec<String> = Vec::new();
+                let mut skipped_count = 0usize;
+                let mut deduped_count = 0usize;
+
+                for entry in raw_entries {
+                    let trimmed = entry.trim();
+                    if trimmed.is_empty() {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    if let Some(alias) = parse_verified_parent_email_placeholder(trimmed) {
+                        if !perms.contains(PERM_EMAIL_VERIFIED_AUTHOR) {
+                            return Err("send_email: 缺少 email:verified_author 权限".to_string());
+                        }
+                        if let Some(addr) = ctx.verified_parent_emails.get(alias) {
+                            raw_candidates.push(addr.clone());
+                        } else {
+                            skipped_count += 1;
+                        }
+                    } else if trimmed.contains("{{") {
+                        return Err("send_email 收件人不允许使用未授权的动态模板变量".to_string());
+                    } else {
+                        for piece in trimmed.split([',', ';']) {
+                            let piece = piece.trim();
+                            if piece.is_empty() {
+                                continue;
+                            }
+                            raw_candidates.push(piece.to_string());
+                        }
+                    }
+                }
+
+                let mut final_recipients: Vec<String> = Vec::new();
+                let mut seen_lower: HashSet<String> = HashSet::new();
+                for candidate in raw_candidates {
+                    let trimmed = candidate.trim();
+                    if trimmed.is_empty() {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    if trimmed.contains([',', ';'])
+                        || !email::validate_recipients(trimmed)
+                            .map(|list| list.len() == 1)
+                            .unwrap_or(false)
+                    {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    if dedupe {
+                        let lower = trimmed.to_ascii_lowercase();
+                        if !seen_lower.insert(lower.clone()) {
+                            deduped_count += 1;
+                            continue;
+                        }
+                        final_recipients.push(lower);
+                    } else {
+                        final_recipients.push(trimmed.to_string());
+                    }
+                }
+
+                if final_recipients.len() > MAX_EMAIL_RECIPIENTS {
+                    return Err(format!(
+                        "send_email 收件人总数不能超过 {MAX_EMAIL_RECIPIENTS} 个"
+                    ));
+                }
+
+                if final_recipients.is_empty() {
+                    ctx.logs.push(json!({
+                        "position": action.position,
+                        "action_type": "send_email",
+                        "status": "skipped",
+                        "reason": "no_recipients",
+                        "recipient_count": 0,
+                        "skipped_count": skipped_count,
+                        "deduped_count": deduped_count,
+                        "outbox_ids": [],
+                    }));
+                    continue;
+                }
 
                 if !ratelimit::allow(
                     &format!("webhook_email:{}", endpoint.id),
@@ -2045,6 +2387,7 @@ async fn run_pipeline(
                 let content_tpl = cfg.get("content").and_then(Value::as_str).unwrap_or("");
                 let format = cfg.get("format").and_then(Value::as_str).unwrap_or("text");
                 let subject = ctx.render_string(subject_tpl, false)?;
+                let clean_subject = email::sanitize_header_text(&subject);
                 // Always HTML-escape interpolated template variables when format == "html"
                 // so untrusted submission data can never inject tags or attributes into emails.
                 let content = if format.trim().eq_ignore_ascii_case("html") {
@@ -2053,18 +2396,51 @@ async fn run_pipeline(
                     ctx.render_string(content_tpl, false)?
                 };
 
-                let outbox_id = email::enqueue_generic(
-                    db,
-                    email::GenericEmail {
-                        form_id: &form.id,
-                        submission_id: &delivery.submission_id,
-                        to: &resolved_to,
-                        subject: &subject,
-                        content: &content,
-                        format,
-                    },
-                )
-                .await?;
+                // Idempotent retry guard: skip recipients that already have an outbox row
+                // for the same (form_id, submission_id, recipient, subject) so webhook retries
+                // never send duplicate emails to the same recipient.
+                let existing_rows = email_outbox::Entity::find()
+                    .filter(email_outbox::Column::FormId.eq(&form.id))
+                    .filter(email_outbox::Column::SubmissionId.eq(&delivery.submission_id))
+                    .all(db)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let existing_keys: HashSet<String> = existing_rows
+                    .into_iter()
+                    .filter(|row| row.subject == clean_subject)
+                    .flat_map(|row| {
+                        row.recipients
+                            .split([',', ';'])
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+
+                let mut outbox_ids: Vec<String> = Vec::new();
+                for recipient in &final_recipients {
+                    if existing_keys.contains(&recipient.to_ascii_lowercase()) {
+                        deduped_count += 1;
+                        continue;
+                    }
+                    if let Some(oid) = email::enqueue_generic(
+                        db,
+                        email::GenericEmail {
+                            form_id: &form.id,
+                            submission_id: &delivery.submission_id,
+                            to: recipient,
+                            subject: &subject,
+                            content: &content,
+                            format,
+                        },
+                    )
+                    .await?
+                    {
+                        outbox_ids.push(oid);
+                    }
+                }
+
+                // Never log full recipient email addresses in audit or execution logs.
                 write_webhook_audit(
                     db,
                     &endpoint.id,
@@ -2072,16 +2448,22 @@ async fn run_pipeline(
                     "submission",
                     &delivery.submission_id,
                     &format!(
-                        "to={resolved_to}, outbox_id={}",
-                        outbox_id.as_deref().unwrap_or("")
+                        "recipient_count={}, skipped={}, deduped={}, outbox_ids={}",
+                        outbox_ids.len(),
+                        skipped_count,
+                        deduped_count,
+                        outbox_ids.join(",")
                     ),
                 )
                 .await;
                 ctx.logs.push(json!({
                     "position": action.position,
                     "action_type": "send_email",
-                    "status": "ok",
-                    "outbox_id": outbox_id,
+                    "status": if outbox_ids.is_empty() { "skipped" } else { "ok" },
+                    "recipient_count": outbox_ids.len(),
+                    "skipped_count": skipped_count,
+                    "deduped_count": deduped_count,
+                    "outbox_ids": outbox_ids,
                 }));
             }
             "set_status" | "archive" => {
@@ -2403,6 +2785,7 @@ async fn run_pipeline(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .unwrap_or("http");
+                ctx.verified_parent_emails.remove(out_key);
                 ctx.root.insert(
                     out_key.to_string(),
                     json!({
@@ -2538,6 +2921,238 @@ pub async fn delete_for_group<C: sea_orm::ConnectionTrait>(
         .filter(submission_events::Column::GroupId.eq(group_id))
         .exec(db)
         .await?;
+    Ok(())
+}
+
+/// Ensures built-in generic webhook templates exist and stay up to date without
+/// requiring a new database migration on already-upgraded deployments.
+pub async fn ensure_builtin_templates(db: &DatabaseConnection) -> Result<(), String> {
+    let now = Utc::now();
+    let templates: Vec<(&str, &str, &str, &str, &str, Value)> = vec![
+        (
+            "tpl_email",
+            "email",
+            "通用 Email 通知",
+            "向静态收件人列表或已验证父提交作者邮箱发送邮件，支持收件人数组与自动去重，不绑定特定业务角色。",
+            "email",
+            json!({
+                "event_types": ["submission.created"],
+                "filters": {},
+                "permissions": [],
+                "actions": [
+                    {
+                        "action_type": "read_submission",
+                        "config": {}
+                    },
+                    {
+                        "action_type": "send_email",
+                        "config": {
+                            "to": ["admin@example.com"],
+                            "dedupe_recipients": true,
+                            "subject": "{{form.name}} 新提交",
+                            "content": "收到新提交 {{submission.id}}\n\n{{submission.payload_text}}",
+                            "format": "text"
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "tpl_http_request",
+            "http_request",
+            "通用 HTTP 请求",
+            "向外部服务或 OpenAI-compatible 接口发送签名 HTTP 请求。",
+            "http",
+            json!({
+                "event_types": ["submission.created"],
+                "filters": {},
+                "permissions": [],
+                "actions": [
+                    {
+                        "action_type": "read_submission",
+                        "config": {}
+                    },
+                    {
+                        "action_type": "http_request",
+                        "config": {
+                            "url": "https://api.example.com/webhook",
+                            "method": "POST",
+                            "headers": {},
+                            "body": {
+                                "event": "{{event.type}}",
+                                "form_slug": "{{form.slug}}",
+                                "submission_id": "{{submission.id}}",
+                                "payload": "{{submission.payload}}"
+                            }
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "tpl_conditional",
+            "conditional_webhook",
+            "条件 Webhook",
+            "按事件与条件判断（支持固定值或 value_path 动态路径比较与 email 规范化）决定是否执行后续动作。",
+            "conditional",
+            json!({
+                "event_types": ["submission.created"],
+                "filters": {},
+                "permissions": [],
+                "actions": [
+                    {
+                        "action_type": "read_submission",
+                        "config": {}
+                    },
+                    {
+                        "action_type": "condition",
+                        "config": {
+                            "path": "submission.status",
+                            "op": "equals",
+                            "value": "new",
+                            "normalize": "none",
+                            "on_false": "stop"
+                        }
+                    },
+                    {
+                        "action_type": "http_request",
+                        "config": {
+                            "url": "https://api.example.com/check",
+                            "method": "POST",
+                            "headers": {},
+                            "body": {
+                                "submission_id": "{{submission.id}}",
+                                "payload": "{{submission.payload}}"
+                            }
+                        }
+                    },
+                    {
+                        "action_type": "set_status",
+                        "config": {
+                            "status": "handled",
+                            "reason": "automated pipeline"
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "tpl_read_and_act",
+            "read_and_act",
+            "读取后动作流水线",
+            "读取当前提交与多个父提交（通过 as 写入独立别名），按条件执行邮件、HTTP 或状态变更。",
+            "read_and_act",
+            json!({
+                "event_types": ["submission.status_changed"],
+                "filters": { "to_status": "approved" },
+                "permissions": ["fields:private", "email:verified_author"],
+                "actions": [
+                    {
+                        "action_type": "read_submission",
+                        "config": { "as": "sub" }
+                    },
+                    {
+                        "action_type": "read_parent_submission",
+                        "config": {
+                            "field": "root_id",
+                            "as": "root"
+                        }
+                    },
+                    {
+                        "action_type": "read_parent_submission",
+                        "config": {
+                            "field": "reply_to_id",
+                            "as": "mention"
+                        }
+                    },
+                    {
+                        "action_type": "send_email",
+                        "config": {
+                            "to": ["{{root.author_email}}", "{{mention.author_email}}"],
+                            "dedupe_recipients": true,
+                            "subject": "{{form.name}} 收到新回复",
+                            "content": "你关注的记录收到了新回复 {{sub.id}}：\n\n{{sub.payload_text}}",
+                            "format": "text"
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "tpl_reply_notification",
+            "reply_notification",
+            "多父级回复通知",
+            "通用动作序列：分别读取 root 与 mention 父提交并向已验证邮箱去重发信（不绑定具体业务角色）。",
+            "email",
+            json!({
+                "event_types": ["submission.status_changed"],
+                "filters": { "to_status": "approved" },
+                "permissions": ["fields:private", "email:verified_author"],
+                "actions": [
+                    {
+                        "action_type": "read_submission",
+                        "config": { "as": "sub" }
+                    },
+                    {
+                        "action_type": "read_parent_submission",
+                        "config": {
+                            "field": "root_id",
+                            "as": "root"
+                        }
+                    },
+                    {
+                        "action_type": "read_parent_submission",
+                        "config": {
+                            "field": "reply_to_id",
+                            "as": "mention"
+                        }
+                    },
+                    {
+                        "action_type": "send_email",
+                        "config": {
+                            "to": ["{{root.author_email}}", "{{mention.author_email}}"],
+                            "dedupe_recipients": true,
+                            "subject": "你的提交有了新回复",
+                            "content": "{{sub.payload.author_name}} 回复：{{sub.payload.content}}",
+                            "format": "text"
+                        }
+                    }
+                ]
+            }),
+        ),
+    ];
+
+    for (id, key, name, desc, category, definition) in templates {
+        if let Some(existing) = webhook_templates::Entity::find()
+            .filter(webhook_templates::Column::Key.eq(key))
+            .one(db)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if existing.builtin {
+                let mut active: webhook_templates::ActiveModel = existing.into();
+                active.name = Set(name.to_string());
+                active.description = Set(desc.to_string());
+                active.category = Set(category.to_string());
+                active.definition = Set(definition);
+                active.updated_at = Set(now);
+                active.update(db).await.map_err(|e| e.to_string())?;
+            }
+        } else {
+            let active = webhook_templates::ActiveModel {
+                id: Set(id.to_string()),
+                key: Set(key.to_string()),
+                name: Set(name.to_string()),
+                description: Set(desc.to_string()),
+                category: Set(category.to_string()),
+                definition: Set(definition),
+                builtin: Set(true),
+                created_at: Set(now),
+                updated_at: Set(now),
+            };
+            let _ = webhook_templates::Entity::insert(active).exec(db).await;
+        }
+    }
     Ok(())
 }
 
@@ -2703,7 +3318,7 @@ mod tests {
         let ctx = PipelineContext {
             root,
             last_http_status: None,
-            verified_parent_email: None,
+            verified_parent_emails: HashMap::new(),
             logs: Vec::new(),
         };
         assert_eq!(
@@ -2715,5 +3330,269 @@ mod tests {
             .render_string_html_escaped("<p>内容：{{submission.payload.message}}</p>")
             .expect("render");
         assert_eq!(escaped, "<p>内容：&lt;img src=x onerror=alert(1)&gt;</p>");
+    }
+
+    #[test]
+    fn read_parent_submission_validation_enforces_alias_and_field_rules() {
+        let make = |cfg: Value| EndpointInput {
+            name: "parent check".to_string(),
+            form_id: Some("f1".to_string()),
+            group_id: None,
+            event_types: vec![events::EVENT_SUBMISSION_CREATED.to_string()],
+            filters: json!({}),
+            permissions: vec![],
+            enabled: true,
+            max_attempts: 3,
+            backoff_secs: 30,
+            timeout_ms: 5000,
+            allow_self_events: false,
+            secret: None,
+            actions: vec![ActionInput {
+                action_type: "read_parent_submission".to_string(),
+                config: cfg,
+                enabled: true,
+            }],
+        };
+
+        // Omitting `as` stays valid (defaults to `parent`)
+        assert!(validate_endpoint_input(&mut make(json!({"field": "parent_id"}))).is_ok());
+        // Valid custom aliases
+        assert!(
+            validate_endpoint_input(&mut make(json!({"field": "root_id", "as": "root"}))).is_ok()
+        );
+        assert!(validate_endpoint_input(&mut make(
+            json!({"field": "reply_to_id", "as": "mention_1"})
+        ))
+        .is_ok());
+
+        // Reserved names rejected
+        for reserved in ["event", "form", "submission", "vars", "parent"] {
+            assert!(
+                validate_endpoint_input(&mut make(json!({"field": "root_id", "as": reserved})))
+                    .is_err(),
+                "expected reserved alias {reserved} to be rejected"
+            );
+        }
+        // Invalid characters / length / empty field rejected
+        assert!(
+            validate_endpoint_input(&mut make(json!({"field": "root_id", "as": "a.b"}))).is_err()
+        );
+        assert!(validate_endpoint_input(&mut make(json!({"field": "", "as": "root"}))).is_err());
+    }
+
+    #[test]
+    fn condition_validation_and_value_path_evaluation_rules() {
+        let make = |cfg: Value| EndpointInput {
+            name: "cond check".to_string(),
+            form_id: Some("f1".to_string()),
+            group_id: None,
+            event_types: vec![events::EVENT_SUBMISSION_CREATED.to_string()],
+            filters: json!({}),
+            permissions: vec![],
+            enabled: true,
+            max_attempts: 3,
+            backoff_secs: 30,
+            timeout_ms: 5000,
+            allow_self_events: false,
+            secret: None,
+            actions: vec![ActionInput {
+                action_type: "condition".to_string(),
+                config: cfg,
+                enabled: true,
+            }],
+        };
+
+        // Reject simultaneous value & value_path
+        assert!(validate_endpoint_input(&mut make(json!({
+            "path": "root.author_email",
+            "op": "not_equals",
+            "value": "a@example.com",
+            "value_path": "mention.author_email"
+        })))
+        .is_err());
+
+        // Reject missing both value & value_path for binary op
+        assert!(validate_endpoint_input(&mut make(json!({
+            "path": "root.author_email",
+            "op": "not_equals"
+        })))
+        .is_err());
+
+        // Reject env: or invalid path in value_path, and invalid normalize
+        assert!(validate_endpoint_input(&mut make(json!({
+            "path": "root.author_email",
+            "op": "equals",
+            "value_path": "env:DATABASE_URL"
+        })))
+        .is_err());
+        assert!(validate_endpoint_input(&mut make(json!({
+            "path": "root.author_email",
+            "op": "equals",
+            "value_path": "mention.author_email",
+            "normalize": "lowercase_all"
+        })))
+        .is_err());
+
+        // Valid value_path + email normalize
+        assert!(validate_endpoint_input(&mut make(json!({
+            "path": "root.author_email",
+            "op": "not_equals",
+            "value_path": "mention.author_email",
+            "normalize": "email",
+            "on_false": "skip_next"
+        })))
+        .is_ok());
+
+        // Runtime evaluation semantics
+        let mut root = Map::new();
+        root.insert(
+            "root".to_string(),
+            json!({ "author_email": "  Alice@Example.com " }),
+        );
+        root.insert(
+            "mention".to_string(),
+            json!({ "author_email": "alice@example.com" }),
+        );
+        root.insert(
+            "other".to_string(),
+            json!({ "author_email": "bob@example.com" }),
+        );
+        root.insert("empty".to_string(), json!({ "author_email": "   " }));
+        let ctx = PipelineContext {
+            root,
+            last_http_status: None,
+            verified_parent_emails: HashMap::new(),
+            logs: Vec::new(),
+        };
+
+        // Case & whitespace insensitive equality when normalize == "email"
+        assert!(evaluate_condition(
+            &ctx,
+            json!({
+                "path": "root.author_email",
+                "op": "equals",
+                "value_path": "mention.author_email",
+                "normalize": "email"
+            })
+            .as_object()
+            .unwrap()
+        ));
+        assert!(!evaluate_condition(
+            &ctx,
+            json!({
+                "path": "root.author_email",
+                "op": "not_equals",
+                "value_path": "mention.author_email",
+                "normalize": "email"
+            })
+            .as_object()
+            .unwrap()
+        ));
+        // Without normalize, whitespace/case differs
+        assert!(evaluate_condition(
+            &ctx,
+            json!({
+                "path": "root.author_email",
+                "op": "not_equals",
+                "value_path": "mention.author_email",
+                "normalize": "none"
+            })
+            .as_object()
+            .unwrap()
+        ));
+        // Distinct emails -> not_equals true
+        assert!(evaluate_condition(
+            &ctx,
+            json!({
+                "path": "root.author_email",
+                "op": "not_equals",
+                "value_path": "other.author_email",
+                "normalize": "email"
+            })
+            .as_object()
+            .unwrap()
+        ));
+        // Missing or empty side -> BOTH equals and not_equals return false
+        for (l, r) in [
+            ("root.author_email", "empty.author_email"),
+            ("root.author_email", "missing.author_email"),
+            ("missing.author_email", "empty.author_email"),
+        ] {
+            for op in ["equals", "not_equals"] {
+                assert!(
+                    !evaluate_condition(
+                        &ctx,
+                        json!({ "path": l, "op": op, "value_path": r, "normalize": "email" })
+                            .as_object()
+                            .unwrap()
+                    ),
+                    "expected {l} {op} {r} to be false when a side is missing/empty"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn send_email_array_validation_enforces_limits_and_trusted_aliases() {
+        let make = |to: Value, perms: Vec<&str>| EndpointInput {
+            name: "email array check".to_string(),
+            form_id: Some("f1".to_string()),
+            group_id: None,
+            event_types: vec![events::EVENT_SUBMISSION_STATUS_CHANGED.to_string()],
+            filters: json!({}),
+            permissions: perms.into_iter().map(ToString::to_string).collect(),
+            enabled: true,
+            max_attempts: 3,
+            backoff_secs: 30,
+            timeout_ms: 5000,
+            allow_self_events: false,
+            secret: None,
+            actions: vec![ActionInput {
+                action_type: "send_email".to_string(),
+                config: json!({
+                    "to": to,
+                    "dedupe_recipients": true,
+                    "subject": "hello",
+                    "content": "world"
+                }),
+                enabled: true,
+            }],
+        };
+
+        // Valid mixed static + trusted parent aliases with permission
+        assert!(validate_endpoint_input(&mut make(
+            json!([
+                "ops@example.com",
+                "{{root.author_email}}",
+                "{{mention.author_email}}"
+            ]),
+            vec![PERM_EMAIL_VERIFIED_AUTHOR],
+        ))
+        .is_ok());
+
+        // Missing permission rejected
+        assert!(
+            validate_endpoint_input(&mut make(json!(["{{root.author_email}}"]), vec![],)).is_err()
+        );
+
+        // Untrusted payload field, env ref, or undeclared alias rejected
+        for bad in [
+            json!(["{{submission.payload.author_email}}"]),
+            json!(["{{env:RFORM_WEBHOOK_EMAIL}}"]),
+            json!(["{{undeclared.author_email}}"]),
+            json!([]),
+        ] {
+            assert!(
+                validate_endpoint_input(&mut make(bad.clone(), vec![PERM_EMAIL_VERIFIED_AUTHOR]))
+                    .is_err(),
+                "expected invalid to={bad} to fail"
+            );
+        }
+
+        // Over 20 recipients rejected
+        let too_many: Vec<Value> = (0..21)
+            .map(|i| Value::String(format!("u{i}@example.com")))
+            .collect();
+        assert!(validate_endpoint_input(&mut make(Value::Array(too_many), vec![])).is_err());
     }
 }

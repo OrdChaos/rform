@@ -73,13 +73,20 @@ const PERMISSION_LABELS: Record<string, string> = {
 };
 
 const ACTION_DEFAULT_CONFIG: Record<string, Record<string, unknown>> = {
-  read_submission: {},
-  read_parent_submission: { field: 'parent_id' },
+  read_submission: { as: 'sub' },
+  read_parent_submission: { field: 'parent_id', as: 'root' },
   query_submissions: { status: 'new', limit: 20 },
-  condition: { path: 'submission.status', op: 'equals', value: 'new', on_false: 'stop' },
+  condition: {
+    path: 'submission.status',
+    op: 'equals',
+    value: 'new',
+    normalize: 'none',
+    on_false: 'stop',
+  },
   render_template: { output: 'summary', template: '{{form.name}}: {{submission.id}}' },
   send_email: {
-    to: 'ops@example.com',
+    to: ['ops@example.com'],
+    dedupe_recipients: true,
     subject: '{{form.name}} 新提交',
     content: '{{submission.payload_text}}',
     format: 'text',
@@ -97,6 +104,15 @@ const ACTION_DEFAULT_CONFIG: Record<string, Record<string, unknown>> = {
       payload: '{{submission.payload}}',
     },
   },
+};
+
+const ACTION_HINTS: Record<string, string> = {
+  read_parent_submission:
+    '支持 field（父提交 ID 字段名，默认 parent_id）与 as（自定义上下文别名，如 root / mention；留空默认 parent，不可为保留名）。',
+  condition:
+    '支持 value 或 value_path 二选一（不可同时设置）；normalize 支持 none / email（trim+小写）；on_false 支持 stop / skip_next。',
+  send_email:
+    'to 支持字符串或最多 20 项数组（静态邮箱或 {{parent.author_email}} / {{root.author_email}} / {{mention.author_email}}），dedupe_recipients 数组默认 true；禁止指定 from。',
 };
 
 let uidSeq = 0;
@@ -831,6 +847,9 @@ export function WebhooksPage() {
                         )
                       }
                     />
+                    {ACTION_HINTS[act.action_type] && (
+                      <span className="field-hint">{ACTION_HINTS[act.action_type]}</span>
+                    )}
                   </div>
                 ))}
               </div>
