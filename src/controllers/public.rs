@@ -10,15 +10,15 @@ use chrono::Utc;
 use loco_rs::controller::middleware::remote_ip::RemoteIP;
 use loco_rs::environment::Environment;
 use loco_rs::prelude::*;
-use sea_orm::TransactionTrait;
+use sea_orm::{Condition, TransactionTrait};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::models::{form_groups, forms, submissions};
 use crate::services::{
-    api_tokens, challenge, email, form_counters, hooks, ratelimit, schema, settings::FormSettings,
-    statuses,
+    api_tokens, cache, challenge, cursor, email, form_counters, hooks, ratelimit, schema,
+    settings::FormSettings, statuses,
 };
 
 const MAX_BODY: usize = 16 * 1024;
@@ -157,6 +157,18 @@ struct ResultsQuery {
     page: Option<u64>,
     limit: Option<u64>,
     status: Option<String>,
+    cursor: Option<String>,
+}
+
+fn results_response(body: Value) -> Response {
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Authorization"));
+    response
 }
 
 fn results_json_error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -340,47 +352,138 @@ async fn results_inner(
         .unwrap_or_default();
 
     let page = query.page.unwrap_or(1).max(1);
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    let cursor_pos = match cursor_raw {
+        Some(raw) => match cursor::decode(raw) {
+            Some(pos) => Some(pos),
+            None => {
+                return results_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_cursor",
+                    "分页游标无效",
+                );
+            }
+        },
+        None => None,
+    };
+
+    // Only anonymous, page-based, first-three-page reads are cacheable. Tokens,
+    // cursor pages, admin fields and later pages intentionally bypass the cache.
+    let cache_key = if !authenticated && !cursor_mode && cache::page_is_cacheable(page) {
+        let version = cache::results_version(ctx, &form.id).await;
+        let key = cache::results_key(&form, version, &status_filter, page, limit);
+        if let Some(body) = cache::get_json(ctx, &key).await {
+            return results_response(body);
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     let mut base = submissions::Entity::find()
         .filter(submissions::Column::FormId.eq(form.id.clone()))
         .filter(submissions::Column::Status.is_in(visible_statuses));
     if !status_filter.is_empty() {
         base = base.filter(submissions::Column::Status.eq(status_filter));
     }
-    let total_count = match base.clone().count(&ctx.db).await {
-        Ok(count) => count,
-        Err(e) => {
-            tracing::warn!(error = %e, "public results count failed");
-            return results_json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "could not load results",
-            );
-        }
-    };
-    let total_pages = total_count.div_ceil(limit).max(1);
-    let page = page.min(total_pages.max(1));
-    let offset = (page - 1) * limit;
-    let rows = if total_count == 0 {
-        Vec::new()
-    } else {
-        match base
+
+    let (rows, pagination, next_cursor) = if let Some((last_created_at, last_id)) = cursor_pos {
+        base = base.filter(
+            Condition::any()
+                .add(submissions::Column::CreatedAt.lt(last_created_at))
+                .add(
+                    Condition::all()
+                        .add(submissions::Column::CreatedAt.eq(last_created_at))
+                        .add(submissions::Column::Id.lt(last_id)),
+                ),
+        );
+        let mut rows = match base
             .order_by_desc(submissions::Column::CreatedAt)
             .order_by_desc(submissions::Column::Id)
-            .offset(offset)
-            .limit(limit)
+            .limit(limit + 1)
             .all(&ctx.db)
             .await
         {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::warn!(error = %e, "public results query failed");
+                tracing::warn!(error = %e, "public results cursor query failed");
                 return results_json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
                     "could not load results",
                 );
             }
+        };
+        let has_more = rows.len() as u64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
         }
+        let next = if has_more {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, Value::Null, next)
+    } else {
+        let total_count = match base.clone().count(&ctx.db).await {
+            Ok(count) => count,
+            Err(e) => {
+                tracing::warn!(error = %e, "public results count failed");
+                return results_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "could not load results",
+                );
+            }
+        };
+        let total_pages = total_count.div_ceil(limit).max(1);
+        let page = page.min(total_pages.max(1));
+        let offset = (page - 1) * limit;
+        let rows = if total_count == 0 {
+            Vec::new()
+        } else {
+            match base
+                .order_by_desc(submissions::Column::CreatedAt)
+                .order_by_desc(submissions::Column::Id)
+                .offset(offset)
+                .limit(limit)
+                .all(&ctx.db)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!(error = %e, "public results query failed");
+                    return results_json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "could not load results",
+                    );
+                }
+            }
+        };
+        let has_more = page < total_pages;
+        let next = if has_more {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (
+            rows,
+            json!({
+                "page": page,
+                "page_size": limit,
+                "total_pages": total_pages,
+                "total_count": total_count,
+            }),
+            next,
+        )
     };
 
     let items: Vec<Value> = rows
@@ -409,36 +512,27 @@ async fn results_inner(
         })
         .collect();
 
-    let mut response = (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "form": {
-                "id": form.id,
-                "slug": form.slug,
-                "name": form.name,
-                "description": form.description,
-            },
-            "authenticated": authenticated,
-            "restricted_fields": include_admin_fields,
-            "statuses": exposed_statuses,
-            "results": items,
-            "pagination": {
-                "page": page,
-                "page_size": limit,
-                "total_pages": total_pages,
-                "total_count": total_count,
-            },
-        })),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("Authorization"));
-    response
+    let has_more = next_cursor.is_some();
+    let body = json!({
+        "ok": true,
+        "form": {
+            "id": form.id,
+            "slug": form.slug,
+            "name": form.name,
+            "description": form.description,
+        },
+        "authenticated": authenticated,
+        "restricted_fields": include_admin_fields,
+        "statuses": exposed_statuses,
+        "results": items,
+        "pagination": pagination,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    });
+    if let Some(key) = cache_key {
+        cache::put_json(ctx, &key, &body).await;
+    }
+    results_response(body)
 }
 
 async fn form_meta(
@@ -480,6 +574,14 @@ async fn form_meta_inner(
         return json_error(StatusCode::NOT_FOUND, "not_found", "form not found", None);
     };
     let settings = FormSettings::from_value(&form.settings);
+    let cache_key = format!(
+        "rform:cache:meta:{}:u{}",
+        form.id,
+        form.updated_at.timestamp_millis()
+    );
+    if let Some(body) = cache::get_json(ctx, &cache_key).await {
+        return form_meta_response(body);
+    }
     let provider = match challenge::provider_for(&settings) {
         Ok(provider) => provider,
         Err(e) => {
@@ -504,23 +606,25 @@ async fn form_meta_inner(
     }
 
     let challenge = provider.map(|p| p.public_config()).unwrap_or(Value::Null);
-    let mut response = (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "slug": form.slug,
-            "name": form.name,
-            "description": form.description,
-            "schema": public_schema,
-            "public_results": settings.public_results,
-            "statuses": statuses::views(&settings)
-                .into_iter()
-                .filter(|status| status.public)
-                .collect::<Vec<_>>(),
-            "challenge": challenge,
-        })),
-    )
-        .into_response();
+    let body = json!({
+        "ok": true,
+        "slug": form.slug,
+        "name": form.name,
+        "description": form.description,
+        "schema": public_schema,
+        "public_results": settings.public_results,
+        "statuses": statuses::views(&settings)
+            .into_iter()
+            .filter(|status| status.public)
+            .collect::<Vec<_>>(),
+        "challenge": challenge,
+    });
+    cache::put_json(ctx, &cache_key, &body).await;
+    form_meta_response(body)
+}
+
+fn form_meta_response(body: Value) -> Response {
+    let mut response = (StatusCode::OK, Json(body)).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=15"),
@@ -768,6 +872,7 @@ async fn submit_inner(
     submissions::Entity::insert(model).exec(&tx).await?;
     form_counters::on_submission_created(&tx, &form.id, true, now).await;
     tx.commit().await?;
+    cache::bump_form_results(ctx, &form.id).await;
 
     if has_hooks {
         let hook_res: std::result::Result<(), String> = async {
@@ -819,6 +924,15 @@ async fn submit_inner(
 struct MineQuery {
     page: Option<u64>,
     limit: Option<u64>,
+    cursor: Option<String>,
+}
+
+fn mine_response(body: Value) -> Response {
+    let mut response = results_response(body);
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("X-Submitter-Token"));
+    response
 }
 
 async fn mine(
@@ -862,23 +976,37 @@ async fn mine_inner(
     };
 
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    let cursor_pos = match cursor_raw {
+        Some(raw) => match cursor::decode(raw) {
+            Some(pos) => Some(pos),
+            None => {
+                return results_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_cursor",
+                    "分页游标无效",
+                );
+            }
+        },
+        None => None,
+    };
     let empty = || {
-        let mut response = (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "submissions": [],
-                "pagination": { "page": 1, "page_size": limit, "total_pages": 1, "total_count": 0 },
-            })),
-        )
-            .into_response();
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response
-            .headers_mut()
-            .append(header::VARY, HeaderValue::from_static("X-Submitter-Token"));
-        response
+        mine_response(json!({
+            "ok": true,
+            "submissions": [],
+            "pagination": if cursor_mode {
+                Value::Null
+            } else {
+                json!({ "page": 1, "page_size": limit, "total_pages": 1, "total_count": 0 })
+            },
+            "next_cursor": Value::Null,
+            "has_more": false,
+        }))
     };
 
     let token = match submitter_token(headers) {
@@ -887,48 +1015,103 @@ async fn mine_inner(
     };
     let hash = crate::services::auth::hash_token(&token);
 
-    let total_count = match submissions::Entity::find()
+    let mut base = submissions::Entity::find()
         .filter(submissions::Column::FormId.eq(form.id.clone()))
-        .filter(submissions::Column::SubmitterHash.eq(hash.clone()))
-        .count(&ctx.db)
-        .await
-    {
-        Ok(count) => count,
-        Err(e) => {
-            tracing::warn!(error = %e, "mine count failed");
-            return results_json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "could not load submissions",
-            );
-        }
-    };
-    if total_count == 0 {
-        return empty();
+        .filter(submissions::Column::SubmitterHash.eq(hash));
+    if let Some((last_created_at, last_id)) = cursor_pos {
+        base = base.filter(
+            Condition::any()
+                .add(submissions::Column::CreatedAt.lt(last_created_at))
+                .add(
+                    Condition::all()
+                        .add(submissions::Column::CreatedAt.eq(last_created_at))
+                        .add(submissions::Column::Id.lt(last_id)),
+                ),
+        );
     }
 
-    let total_pages = std::cmp::max(total_count.div_ceil(limit), 1);
-    let page = query.page.unwrap_or(1).max(1).min(total_pages);
-    let offset = (page - 1) * limit;
-    let rows = match submissions::Entity::find()
-        .filter(submissions::Column::FormId.eq(form.id.clone()))
-        .filter(submissions::Column::SubmitterHash.eq(hash))
-        .order_by_desc(submissions::Column::CreatedAt)
-        .order_by_desc(submissions::Column::Id)
-        .offset(offset)
-        .limit(limit)
-        .all(&ctx.db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, "mine query failed");
-            return results_json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "could not load submissions",
-            );
+    let (rows, pagination, next_cursor) = if cursor_mode {
+        let mut rows = match base
+            .order_by_desc(submissions::Column::CreatedAt)
+            .order_by_desc(submissions::Column::Id)
+            .limit(limit + 1)
+            .all(&ctx.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "mine cursor query failed");
+                return results_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "could not load submissions",
+                );
+            }
+        };
+        let has_more = rows.len() as u64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
         }
+        let next = if has_more {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, Value::Null, next)
+    } else {
+        let total_count = match base.clone().count(&ctx.db).await {
+            Ok(count) => count,
+            Err(e) => {
+                tracing::warn!(error = %e, "mine count failed");
+                return results_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "could not load submissions",
+                );
+            }
+        };
+        if total_count == 0 {
+            return empty();
+        }
+        let total_pages = std::cmp::max(total_count.div_ceil(limit), 1);
+        let page = query.page.unwrap_or(1).max(1).min(total_pages);
+        let offset = (page - 1) * limit;
+        let rows = match base
+            .order_by_desc(submissions::Column::CreatedAt)
+            .order_by_desc(submissions::Column::Id)
+            .offset(offset)
+            .limit(limit)
+            .all(&ctx.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "mine query failed");
+                return results_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "could not load submissions",
+                );
+            }
+        };
+        let has_more = page < total_pages;
+        let next = if has_more {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (
+            rows,
+            json!({
+                "page": page,
+                "page_size": limit,
+                "total_pages": total_pages,
+                "total_count": total_count,
+            }),
+            next,
+        )
     };
 
     let settings = FormSettings::from_value(&form.settings);
@@ -964,27 +1147,14 @@ async fn mine_inner(
         })
         .collect();
 
-    let mut response = (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "submissions": items,
-            "pagination": {
-                "page": page,
-                "page_size": limit,
-                "total_pages": total_pages,
-                "total_count": total_count,
-            },
-        })),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("X-Submitter-Token"));
-    response
+    let has_more = next_cursor.is_some();
+    mine_response(json!({
+        "ok": true,
+        "submissions": items,
+        "pagination": pagination,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }))
 }
 
 async fn group_form_lookup(

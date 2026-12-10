@@ -83,6 +83,7 @@ pub fn routes() -> Routes {
 #[derive(Deserialize, Default)]
 struct PageQuery {
     page: Option<u64>,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -595,25 +596,78 @@ async fn api_group_template_jobs(
         Ok(group) => group,
         Err(resp) => return Ok(resp),
     };
-    let base = form_group_template_applies::Entity::find()
+    let mut base = form_group_template_applies::Entity::find()
         .filter(form_group_template_applies::Column::GroupId.eq(group.id));
-    let total_count = base.clone().count(&ctx.db).await?;
-    let (page, total_pages, offset) =
-        pagination_meta_with_size(total_count, query.page.unwrap_or(1), JOBS_PAGE_SIZE);
-    let rows = if total_count == 0 {
-        Vec::new()
-    } else {
-        base.order_by_desc(form_group_template_applies::Column::CreatedAt)
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = decode_cursor(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        base = base.filter(
+            Condition::any()
+                .add(form_group_template_applies::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(form_group_template_applies::Column::CreatedAt.eq(created_at))
+                        .add(form_group_template_applies::Column::Id.lt(id)),
+                ),
+        );
+    }
+
+    let (rows, pagination, next_cursor) = if cursor_mode {
+        let mut rows = base
+            .order_by_desc(form_group_template_applies::Column::CreatedAt)
             .order_by_desc(form_group_template_applies::Column::Id)
-            .offset(offset)
-            .limit(JOBS_PAGE_SIZE)
+            .limit(JOBS_PAGE_SIZE + 1)
             .all(&ctx.db)
-            .await?
+            .await?;
+        let has_more = rows.len() as u64 > JOBS_PAGE_SIZE;
+        if has_more {
+            rows.truncate(JOBS_PAGE_SIZE as usize);
+        }
+        let next = if has_more {
+            rows.last()
+                .map(|row| encode_cursor(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, Value::Null, next)
+    } else {
+        let total_count = base.clone().count(&ctx.db).await?;
+        let (page, total_pages, offset) =
+            pagination_meta_with_size(total_count, query.page.unwrap_or(1), JOBS_PAGE_SIZE);
+        let rows = if total_count == 0 {
+            Vec::new()
+        } else {
+            base.order_by_desc(form_group_template_applies::Column::CreatedAt)
+                .order_by_desc(form_group_template_applies::Column::Id)
+                .offset(offset)
+                .limit(JOBS_PAGE_SIZE)
+                .all(&ctx.db)
+                .await?
+        };
+        let next = if page < total_pages {
+            rows.last()
+                .map(|row| encode_cursor(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (
+            rows,
+            pagination_json_with_size(page, total_pages, total_count, JOBS_PAGE_SIZE),
+            next,
+        )
     };
     let jobs: Vec<Value> = rows.iter().map(form_group_apply::job_json).collect();
     Ok(api_ok(json!({
         "jobs": jobs,
-        "pagination": pagination_json_with_size(page, total_pages, total_count, JOBS_PAGE_SIZE),
+        "pagination": pagination,
+        "next_cursor": next_cursor,
     })))
 }
 

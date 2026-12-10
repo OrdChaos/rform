@@ -321,3 +321,46 @@ Pin production deployments to an immutable version tag or `@sha256:` digest rath
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### 4. Cursor Pagination
+
+List endpoints keep their existing `page` mode and also accept an opaque
+`cursor` returned as `next_cursor`. Page mode remains the default for the admin
+SPA; cursor mode skips `COUNT(*)` and avoids deep `OFFSET` scans.
+
+```bash
+# First page also returns next_cursor when more rows exist
+curl -s "https://forms.example.com/api/forms/feedback/results?limit=20"
+
+# Continue from the returned cursor
+curl -s "https://forms.example.com/api/forms/feedback/results?limit=20&cursor=<next_cursor>"
+```
+
+Cursor mode returns `pagination: null`, `next_cursor`, and `has_more`. The same
+`page`/`cursor` pair is supported by public `mine`, admin submissions, forms,
+hooks, outbox, audit, group forms/submissions, and template jobs.
+
+## Cache
+
+rform uses Loco's optional Redis cache driver (`cache_redis`). Local
+development uses `Null`; production can use Redis or Valkey.
+
+```yaml
+cache:
+  kind: Redis
+  uri: redis://redis:6379/0
+  max_size: 16
+```
+
+Only public form metadata and anonymous public result pages are cached. The
+cache uses Loco's generation keys for invalidation and falls back to the
+database on read/write errors. Authenticated results, admin fields, submission
+details, admin lists and exports are never cached.
+
+```env
+REDIS_URL=redis://redis:6379/0
+REDIS_POOL_SIZE=16
+```
+
+Use a dedicated Redis database. Loco's Redis cache has no key prefix and
+`clear()` performs `FLUSHDB`; do not share it with Cap or another application.

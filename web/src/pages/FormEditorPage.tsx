@@ -1037,7 +1037,7 @@ function FormEditor({ id }: { id: string | undefined }) {
             )}
             {snippetTab === 'results' && snippets.results_url && (
               <>
-                <pre className="code-block">{`# 匿名读取公开状态的公开字段\ncurl -s "${snippets.results_url}?page=1&limit=20"\n\n# 使用管理员 API Token 读取全部状态与管理员字段\ncurl -s -H "Authorization: Bearer <rform_pat_...>" "${snippets.results_url}?page=1&limit=20"`}</pre>
+                <pre className="code-block">{`# 匿名读取公开状态的公开字段\ncurl -s "${snippets.results_url}?page=1&limit=20"\n\n# 游标翻页（使用上一页返回的 next_cursor）\ncurl -s "${snippets.results_url}?limit=20&cursor=<next_cursor>"\n\n# 使用管理员 API Token 读取全部状态与管理员字段\ncurl -s -H "Authorization: Bearer <rform_pat_...>" "${snippets.results_url}?page=1&limit=20"`}</pre>
                 <div>
                   <button
                     type="button"

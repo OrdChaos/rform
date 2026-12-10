@@ -35,3 +35,6 @@ database:
   dangerously_recreate: false
   min_connections: 1
   max_connections: <%= get_env(name="DB_MAX_CONNECTIONS", default="1") %>
+
+cache:
+  kind: "Null"

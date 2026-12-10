@@ -28,6 +28,8 @@ use crate::services::api_tokens;
 use crate::services::auth::{
     constant_time_eq, hash_password_async, hash_token, random_hex, verify_password_timing_safe,
 };
+use crate::services::cache;
+use crate::services::cursor;
 use crate::services::email;
 use crate::services::form_counters;
 use crate::services::hooks;
@@ -1233,6 +1235,7 @@ struct FormsIndexQuery {
     include_grouped: Option<bool>,
     page: Option<u64>,
     q: Option<String>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -1292,13 +1295,35 @@ async fn api_forms_index(
                 .add(lower(forms::Column::Description)),
         );
     }
+    let summary_query = form_query.clone();
+    let mut list_base = form_query;
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = cursor::decode(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        list_base = list_base.filter(
+            Condition::any()
+                .add(forms::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(forms::Column::CreatedAt.eq(created_at))
+                        .add(forms::Column::Id.lt(id)),
+                ),
+        );
+    }
 
-    let total_count = form_query.clone().count(&ctx.db).await?;
+    let total_count = summary_query.clone().count(&ctx.db).await?;
     let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let form_list = if total_count == 0 {
+    let mut form_list = if total_count == 0 {
         Vec::new()
     } else {
-        form_query
+        let mut list_query = list_base
             .clone()
             .select_only()
             .column(forms::Column::Id)
@@ -1314,12 +1339,39 @@ async fn api_forms_index(
             .column(forms::Column::SubmissionCount)
             .column(forms::Column::PendingCount)
             .order_by_desc(forms::Column::CreatedAt)
-            .order_by_desc(forms::Column::Id)
-            .offset(offset)
-            .limit(PAGE_SIZE)
+            .order_by_desc(forms::Column::Id);
+        if !cursor_mode {
+            list_query = list_query.offset(offset);
+        }
+        list_query
+            .limit(if cursor_mode {
+                PAGE_SIZE + 1
+            } else {
+                PAGE_SIZE
+            })
             .into_model::<FormIndexRow>()
             .all(&ctx.db)
             .await?
+    };
+    let has_more = if cursor_mode {
+        form_list.len() as u64 > PAGE_SIZE
+    } else {
+        page < total_pages
+    };
+    if has_more {
+        form_list.truncate(PAGE_SIZE as usize);
+    }
+    let next_cursor = if has_more {
+        form_list
+            .last()
+            .map(|form| cursor::encode(form.created_at, &form.id))
+    } else {
+        None
+    };
+    let pagination = if cursor_mode {
+        Value::Null
+    } else {
+        pagination_json(page, total_pages, total_count)
     };
 
     let (summary_row, total_review) = if total_count == 0 {
@@ -1331,7 +1383,7 @@ async fn api_forms_index(
             0u64,
         )
     } else {
-        let summary_row = form_query
+        let summary_row = summary_query
             .clone()
             .select_only()
             .column_as(
@@ -1354,7 +1406,7 @@ async fn api_forms_index(
                 total_unread: None,
             });
 
-        let form_ids_query = form_query
+        let form_ids_query = summary_query
             .select_only()
             .column(forms::Column::Id)
             .into_query();
@@ -1411,7 +1463,8 @@ async fn api_forms_index(
 
     Ok(api_ok(json!({
         "forms": display_forms,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
+        "next_cursor": next_cursor,
         "summary": {
             "total_forms": total_count,
             "total_submissions": summary_row.total_submissions.unwrap_or(0),
@@ -1654,6 +1707,7 @@ async fn api_form_update(
             return Ok(api_error(status, msg));
         }
     };
+    cache::bump_form_results(&ctx, &id).await;
     let detail = if old_slug != slug {
         format!("slug: {old_slug} -> {slug}, is_active={is_active}")
     } else {
@@ -1743,6 +1797,7 @@ async fn api_form_delete(
         .await?;
     forms::Entity::delete_by_id(id.clone()).exec(&tx).await?;
     tx.commit().await?;
+    cache::bump_form_results(&ctx, &id).await;
 
     audit(
         &ctx,
@@ -1766,6 +1821,7 @@ struct SubmissionsQuery {
     hook_status: Option<String>,
     q: Option<String>,
     page: Option<u64>,
+    cursor: Option<String>,
 }
 
 fn summarize_payload(schema: Option<&FormSchema>, payload: &Value) -> String {
@@ -1890,21 +1946,67 @@ async fn api_submissions_index(
         .unwrap_or("")
         .to_string();
     let search_query = query.q.unwrap_or_default().trim().to_string();
+    let mut base_query = submission_filter(&id, &status_filter, &hook_status_filter, &search_query);
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = cursor::decode(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        base_query = base_query.filter(
+            Condition::any()
+                .add(submissions::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(submissions::Column::CreatedAt.eq(created_at))
+                        .add(submissions::Column::Id.lt(id)),
+                ),
+        );
+    }
 
-    let base_query = submission_filter(&id, &status_filter, &hook_status_filter, &search_query);
-
-    let total_count = base_query.clone().count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
-    let rows = if total_count == 0 {
-        Vec::new()
-    } else {
-        base_query
+    let (rows, pagination, next_cursor) = if cursor_mode {
+        let mut rows = base_query
             .order_by_desc(submissions::Column::CreatedAt)
             .order_by_desc(submissions::Column::Id)
-            .offset(offset)
-            .limit(PAGE_SIZE)
+            .limit(PAGE_SIZE + 1)
             .all(&ctx.db)
-            .await?
+            .await?;
+        let has_more = rows.len() as u64 > PAGE_SIZE;
+        if has_more {
+            rows.truncate(PAGE_SIZE as usize);
+        }
+        let next = if has_more {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, Value::Null, next)
+    } else {
+        let total_count = base_query.clone().count(&ctx.db).await?;
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+        let rows = if total_count == 0 {
+            Vec::new()
+        } else {
+            base_query
+                .order_by_desc(submissions::Column::CreatedAt)
+                .order_by_desc(submissions::Column::Id)
+                .offset(offset)
+                .limit(PAGE_SIZE)
+                .all(&ctx.db)
+                .await?
+        };
+        let next = if page < total_pages {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, pagination_json(page, total_pages, total_count), next)
     };
 
     let parsed_schema = parse_schema(&form.schema).ok();
@@ -1933,7 +2035,8 @@ async fn api_submissions_index(
         },
         "statuses": crate::services::statuses::views(&settings),
         "submissions": display_rows,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
+        "next_cursor": next_cursor,
     })))
 }
 
@@ -2451,6 +2554,7 @@ async fn api_submissions_bulk(
         _ => return Ok(api_error(StatusCode::BAD_REQUEST, "无效的批量操作")),
     }
 
+    cache::bump_form_results(&ctx, &form_id).await;
     Ok(api_ok(json!({ "ok": true, "affected": ids.len() })))
 }
 
@@ -2830,6 +2934,7 @@ async fn api_submission_update(
         form_counters::adjust_pending(&tx, &existing.form_id, delta).await;
     }
     tx.commit().await?;
+    cache::bump_form_results(&ctx, &existing.form_id).await;
     let Some(updated) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -2918,6 +3023,7 @@ async fn api_submission_hook_action(
             "审核操作失败，请稍后重试",
         ));
     }
+    cache::bump_form_results(&ctx, &submission.form_id).await;
     audit(&ctx, &admin.id, action, "submission", Some(&id), None).await;
 
     let refreshed = submissions::Entity::find_by_id(id)
@@ -2962,6 +3068,7 @@ async fn api_submission_delete(
         form_counters::on_submission_deleted(&tx, &form_id, existing.status == "new").await;
     }
     tx.commit().await?;
+    cache::bump_form_results(&ctx, &existing.form_id).await;
     audit(&ctx, &admin.id, "delete", "submission", Some(&id), None).await;
     Ok(api_ok(json!({ "ok": true, "form_id": form_id })))
 }
@@ -2973,12 +3080,14 @@ async fn api_submission_delete(
 #[derive(Deserialize, Default)]
 struct PageQuery {
     page: Option<u64>,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 struct HooksPageQuery {
     status: Option<String>,
     page: Option<u64>,
+    cursor: Option<String>,
 }
 
 #[derive(FromQueryResult)]
@@ -3025,18 +3134,65 @@ async fn api_hooks_index(
     if !status_filter.is_empty() {
         q = q.filter(hook_jobs::Column::Status.eq(&status_filter));
     }
-    let total_count = q.clone().count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((updated_at, id)) = cursor::decode(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        q = q.filter(
+            Condition::any()
+                .add(hook_jobs::Column::UpdatedAt.lt(updated_at))
+                .add(
+                    Condition::all()
+                        .add(hook_jobs::Column::UpdatedAt.eq(updated_at))
+                        .add(hook_jobs::Column::Id.lt(id)),
+                ),
+        );
+    }
 
-    let rows = if total_count == 0 {
-        Vec::new()
-    } else {
-        q.order_by_desc(hook_jobs::Column::UpdatedAt)
+    let (rows, pagination, next_cursor) = if cursor_mode {
+        let mut rows = q
+            .order_by_desc(hook_jobs::Column::UpdatedAt)
             .order_by_desc(hook_jobs::Column::Id)
-            .offset(offset)
-            .limit(PAGE_SIZE)
+            .limit(PAGE_SIZE + 1)
             .all(&ctx.db)
-            .await?
+            .await?;
+        let has_more = rows.len() as u64 > PAGE_SIZE;
+        if has_more {
+            rows.truncate(PAGE_SIZE as usize);
+        }
+        let next = if has_more {
+            rows.last()
+                .map(|job| cursor::encode(job.updated_at, &job.id))
+        } else {
+            None
+        };
+        (rows, Value::Null, next)
+    } else {
+        let total_count = q.clone().count(&ctx.db).await?;
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+        let rows = if total_count == 0 {
+            Vec::new()
+        } else {
+            q.order_by_desc(hook_jobs::Column::UpdatedAt)
+                .order_by_desc(hook_jobs::Column::Id)
+                .offset(offset)
+                .limit(PAGE_SIZE)
+                .all(&ctx.db)
+                .await?
+        };
+        let next = if page < total_pages {
+            rows.last()
+                .map(|row| cursor::encode(row.updated_at, &row.id))
+        } else {
+            None
+        };
+        (rows, pagination_json(page, total_pages, total_count), next)
     };
 
     let page_form_ids: Vec<String> = rows
@@ -3092,7 +3248,8 @@ async fn api_hooks_index(
     Ok(api_ok(json!({
         "rows": display_rows,
         "status_filter": status_filter,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
+        "next_cursor": next_cursor,
     })))
 }
 
@@ -3133,19 +3290,66 @@ async fn api_outbox_index(
     if current_admin(&ctx, &jar).await.is_none() {
         return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     }
-    let total_count = email_outbox::Entity::find().count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let mut q = email_outbox::Entity::find();
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = cursor::decode(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        q = q.filter(
+            Condition::any()
+                .add(email_outbox::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(email_outbox::Column::CreatedAt.eq(created_at))
+                        .add(email_outbox::Column::Id.lt(id)),
+                ),
+        );
+    }
 
-    let rows = if total_count == 0 {
-        Vec::new()
-    } else {
-        email_outbox::Entity::find()
+    let (rows, pagination, next_cursor) = if cursor_mode {
+        let mut rows = q
             .order_by_desc(email_outbox::Column::CreatedAt)
             .order_by_desc(email_outbox::Column::Id)
-            .offset(offset)
-            .limit(PAGE_SIZE)
+            .limit(PAGE_SIZE + 1)
             .all(&ctx.db)
-            .await?
+            .await?;
+        let has_more = rows.len() as u64 > PAGE_SIZE;
+        if has_more {
+            rows.truncate(PAGE_SIZE as usize);
+        }
+        let next = if has_more {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, Value::Null, next)
+    } else {
+        let total_count = q.clone().count(&ctx.db).await?;
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+        let rows = if total_count == 0 {
+            Vec::new()
+        } else {
+            q.order_by_desc(email_outbox::Column::CreatedAt)
+                .order_by_desc(email_outbox::Column::Id)
+                .offset(offset)
+                .limit(PAGE_SIZE)
+                .all(&ctx.db)
+                .await?
+        };
+        let next = if page < total_pages {
+            rows.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (rows, pagination_json(page, total_pages, total_count), next)
     };
 
     let display_rows: Vec<Value> = rows
@@ -3167,7 +3371,8 @@ async fn api_outbox_index(
 
     Ok(api_ok(json!({
         "rows": display_rows,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
+        "next_cursor": next_cursor,
     })))
 }
 
@@ -3208,19 +3413,66 @@ async fn api_audit_index(
     if current_admin(&ctx, &jar).await.is_none() {
         return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
     }
-    let total_count = audit_logs::Entity::find().count(&ctx.db).await?;
-    let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+    let mut q = audit_logs::Entity::find();
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    if let Some(raw) = cursor_raw {
+        let Some((created_at, id)) = cursor::decode(raw) else {
+            return Ok(api_error(StatusCode::BAD_REQUEST, "分页游标无效"));
+        };
+        q = q.filter(
+            Condition::any()
+                .add(audit_logs::Column::CreatedAt.lt(created_at))
+                .add(
+                    Condition::all()
+                        .add(audit_logs::Column::CreatedAt.eq(created_at))
+                        .add(audit_logs::Column::Id.lt(id)),
+                ),
+        );
+    }
 
-    let logs = if total_count == 0 {
-        Vec::new()
-    } else {
-        audit_logs::Entity::find()
+    let (logs, pagination, next_cursor) = if cursor_mode {
+        let mut logs = q
             .order_by_desc(audit_logs::Column::CreatedAt)
             .order_by_desc(audit_logs::Column::Id)
-            .offset(offset)
-            .limit(PAGE_SIZE)
+            .limit(PAGE_SIZE + 1)
             .all(&ctx.db)
-            .await?
+            .await?;
+        let has_more = logs.len() as u64 > PAGE_SIZE;
+        if has_more {
+            logs.truncate(PAGE_SIZE as usize);
+        }
+        let next = if has_more {
+            logs.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (logs, Value::Null, next)
+    } else {
+        let total_count = q.clone().count(&ctx.db).await?;
+        let (page, total_pages, offset) = pagination_meta(total_count, query.page.unwrap_or(1));
+        let logs = if total_count == 0 {
+            Vec::new()
+        } else {
+            q.order_by_desc(audit_logs::Column::CreatedAt)
+                .order_by_desc(audit_logs::Column::Id)
+                .offset(offset)
+                .limit(PAGE_SIZE)
+                .all(&ctx.db)
+                .await?
+        };
+        let next = if page < total_pages {
+            logs.last()
+                .map(|row| cursor::encode(row.created_at, &row.id))
+        } else {
+            None
+        };
+        (logs, pagination_json(page, total_pages, total_count), next)
     };
 
     let page_admin_ids: Vec<String> = logs
@@ -3278,7 +3530,8 @@ async fn api_audit_index(
 
     Ok(api_ok(json!({
         "logs": display_logs,
-        "pagination": pagination_json(page, total_pages, total_count),
+        "pagination": pagination,
+        "next_cursor": next_cursor,
     })))
 }
 

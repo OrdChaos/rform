@@ -25,3 +25,6 @@ database:
   dangerously_recreate: true
   min_connections: 1
   max_connections: 1
+
+cache:
+  kind: "Null"

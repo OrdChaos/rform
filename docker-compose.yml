@@ -1,4 +1,5 @@
 # Production topology:
+# Production topology:
 #   client -> [ESA/CDN optional] -> nginx (required) -> rform -> PostgreSQL
 #
 # The app is published only on loopback, for a host nginx. Never map 5150 to
@@ -51,6 +52,8 @@ services:
       # interpolation; deploy/compose-secrets.yml supplies a placeholder and
       # then empties it.)
       DATABASE_URL_FILE: ${DATABASE_URL_FILE:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_POOL_SIZE: ${REDIS_POOL_SIZE:-16}
       BINDING: 0.0.0.0
       PORT: 5150
       APP_URL: ${APP_URL:-https://forms.example.com}
@@ -88,6 +91,8 @@ services:
       - "127.0.0.1:8090:5150"
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/rform-cli", "healthcheck"]
@@ -137,6 +142,30 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    networks:
+      - db_net
+
+  redis:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     networks:
       - db_net
 

@@ -35,3 +35,8 @@ database:
   dangerously_recreate: false
   min_connections: 1
   max_connections: <%= get_env(name="DB_MAX_CONNECTIONS", default="10") %>
+
+cache:
+  kind: Redis
+  uri: <%= get_env(name="REDIS_URL", default="redis://rform-redis:6379/0") %>
+  max_size: <%= get_env(name="REDIS_POOL_SIZE", default="16") %>
