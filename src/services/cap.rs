@@ -55,14 +55,16 @@ pub fn config_error() -> Option<String> {
 /// and without exposing `CAP_SECRET`).
 pub fn public_endpoint() -> Option<String> {
     let raw = std::env::var("CAP_VERIFY_URL").ok()?;
-    let trimmed = raw.trim();
-    let parsed = validate_verify_url(trimmed).ok()?;
-    let mut url_str = parsed.as_str().trim_end_matches('/').to_string();
-    if let Some(prefix) = url_str.strip_suffix("/siteverify") {
-        url_str = format!("{prefix}/");
-        return Some(url_str);
+    let mut parsed = validate_verify_url(raw.trim()).ok()?;
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let prefix = trimmed_path.strip_suffix("/siteverify")?;
+    if prefix.is_empty() {
+        return None;
     }
-    None
+    parsed.set_path(&format!("{prefix}/"));
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
 }
 
 pub fn sitekey() -> Option<String> {
@@ -96,6 +98,12 @@ fn extract_sitekey_from_url(raw: &str) -> Option<String> {
 
 fn validate_verify_url(raw: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("invalid CAP_VERIFY_URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("CAP_VERIFY_URL must not embed credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("CAP_VERIFY_URL must not contain query parameters or fragments".to_string());
+    }
     let allow_insecure = env_bool("CAP_ALLOW_INSECURE", false);
     match parsed.scheme() {
         "https" if parsed.has_host() => Ok(parsed),
@@ -222,47 +230,101 @@ pub async fn verify(token: &str) -> bool {
     matches!(verify_detailed(token).await, CapVerifyResult::Valid)
 }
 
+#[derive(Debug)]
+pub enum ProxyError {
+    BadRequest(String),
+    UpstreamUnavailable(String),
+}
+
 /// Proxies `<cap-widget>` public `/challenge` or `/redeem` requests to the
 /// configured Cap server derived strictly from `CAP_VERIFY_URL`.
-/// Never attaches `CAP_SECRET` and never accepts user-controlled upstream URLs.
+/// Never attaches `CAP_SECRET`, validates client JSON before forwarding, and
+/// validates upstream JSON before returning so upstream HTML/stack traces never leak.
 pub async fn proxy_widget_request(
     action: &str,
     request_body: &[u8],
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, serde_json::Value), ProxyError> {
     if !matches!(action, "challenge" | "redeem") {
-        return Err("unsupported Cap proxy action".to_string());
+        return Err(ProxyError::BadRequest("unsupported Cap action".to_string()));
     }
     if request_body.len() > MAX_CAP_PROXY_REQ_BYTES {
-        return Err("Cap request body too large".to_string());
+        return Err(ProxyError::BadRequest("request body too large".to_string()));
     }
+
+    // Validate request payload before touching the upstream Cap server.
+    let forward_json: serde_json::Value = if action == "challenge" {
+        if !request_body.is_empty() {
+            let parsed: serde_json::Value = serde_json::from_slice(request_body)
+                .map_err(|_| ProxyError::BadRequest("invalid JSON body".to_string()))?;
+            if !parsed.is_object() {
+                return Err(ProxyError::BadRequest(
+                    "request body must be a JSON object".to_string(),
+                ));
+            }
+        }
+        json!({})
+    } else {
+        let parsed: serde_json::Value = serde_json::from_slice(request_body)
+            .map_err(|_| ProxyError::BadRequest("invalid JSON body".to_string()))?;
+        let Some(obj) = parsed.as_object() else {
+            return Err(ProxyError::BadRequest(
+                "request body must be a JSON object".to_string(),
+            ));
+        };
+        if obj.contains_key("secret") {
+            return Err(ProxyError::BadRequest(
+                "unexpected secret field in redeem request".to_string(),
+            ));
+        }
+        parsed
+    };
+
     let Some(base) = public_endpoint() else {
-        return Err(
-            config_error().unwrap_or_else(|| "Cap public endpoint is not configured".to_string())
-        );
+        return Err(ProxyError::UpstreamUnavailable(
+            config_error().unwrap_or_else(|| "Cap public endpoint is not configured".to_string()),
+        ));
     };
     let target = format!("{base}{action}");
-    let url = validate_verify_url(&target)?;
-    let client = http_client()?;
+    let url = validate_verify_url(&target).map_err(ProxyError::UpstreamUnavailable)?;
+    let client = http_client().map_err(ProxyError::UpstreamUnavailable)?;
 
-    let body_to_send = if request_body.is_empty() {
-        b"{}".to_vec()
-    } else {
-        request_body.to_vec()
-    };
+    let body_bytes = serde_json::to_vec(&forward_json)
+        .map_err(|e| ProxyError::BadRequest(format!("serialize failed: {e}")))?;
 
     let response = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body_to_send)
+        .body(body_bytes)
         .send()
         .await
-        .map_err(|e| format!("Cap 服务连接失败: {e}"))?;
+        .map_err(|e| ProxyError::UpstreamUnavailable(format!("upstream request failed: {e}")))?;
 
-    let status = response.status().as_u16();
+    let status = response.status();
+    if status.is_redirection() || status.is_server_error() {
+        return Err(ProxyError::UpstreamUnavailable(format!(
+            "upstream returned status {status}"
+        )));
+    }
     let bytes = read_limited_body(response, MAX_CAP_PROXY_RESP_BYTES)
         .await
-        .map_err(|e| format!("Cap 响应异常: {e}"))?;
-    Ok((status, bytes))
+        .map_err(|e| ProxyError::UpstreamUnavailable(format!("upstream body read failed: {e}")))?;
+    let parsed_resp: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ProxyError::UpstreamUnavailable("upstream returned non-JSON".to_string()))?;
+    if !parsed_resp.is_object() {
+        return Err(ProxyError::UpstreamUnavailable(
+            "upstream returned non-object JSON".to_string(),
+        ));
+    }
+
+    if status.is_success() {
+        Ok((200, parsed_resp))
+    } else {
+        // Normalize 4xx client errors from Cap without forwarding arbitrary upstream internals.
+        Ok((
+            400,
+            json!({ "success": false, "error": "verification_failed" }),
+        ))
+    }
 }
 
 pub fn env_bool(name: &str, default: bool) -> bool {

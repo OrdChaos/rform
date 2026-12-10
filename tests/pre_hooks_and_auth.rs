@@ -1404,7 +1404,9 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
     assert_eq!(cfg_body["cap_enabled"], json!(true));
     assert_eq!(cfg_body["sitekey"], json!("my-sitekey"));
     assert_eq!(cfg_body["cap_configured"], json!(true));
+    assert!(cfg_body.get("cap_endpoint").is_none());
     assert!(!cfg_body.to_string().contains("test-cap-secret"));
+    assert!(!cfg_body.to_string().contains(&cap_addr.to_string()));
 
     // 1b. Same-origin widget proxy endpoints (/api/admin/login-cap/challenge & /redeem)
     let r_cross_origin = client
@@ -1415,6 +1417,22 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
         .await
         .unwrap();
     assert_eq!(r_cross_origin.status(), StatusCode::FORBIDDEN);
+
+    let r_bad_json = client
+        .post(format!("{base_url}/api/admin/login-cap/redeem"))
+        .body("not-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_json.status(), StatusCode::BAD_REQUEST);
+
+    let r_secret_field = client
+        .post(format!("{base_url}/api/admin/login-cap/redeem"))
+        .json(&json!({ "token": "mock-challenge-tok", "secret": "injected" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_secret_field.status(), StatusCode::BAD_REQUEST);
 
     let r_challenge = client
         .post(format!("{base_url}/api/admin/login-cap/challenge"))
@@ -1490,6 +1508,7 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
     assert_eq!(r_outage.status(), StatusCode::SERVICE_UNAVAILABLE);
     let outage_body: Value = r_outage.json().await.unwrap();
     assert_eq!(outage_body["code"], json!("captcha_unavailable"));
+    assert!(!outage_body.to_string().contains(&cap_addr.to_string()));
     *cap_state.mode.lock().await = "ok".into();
 
     // 4. Valid Cap token + correct password -> 200 OK login succeeds!

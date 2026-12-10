@@ -1174,12 +1174,13 @@ async fn api_login_config(
         ));
     }
     let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    // Public login-config never leaks internal CAP_VERIFY_URL / cap_endpoint or
+    // detailed server-side error strings; those are only visible to signed-in admins
+    // on GET /api/admin/security-settings.
     Ok(api_ok(json!({
         "cap_enabled": status.enabled,
         "sitekey": status.sitekey.unwrap_or_default(),
-        "cap_endpoint": status.cap_endpoint.unwrap_or_default(),
         "cap_configured": status.cap_configured,
-        "cap_config_error": status.config_error,
     })))
 }
 
@@ -1192,6 +1193,17 @@ async fn proxy_admin_login_cap(
 ) -> Result<Response> {
     if !same_origin_ok(ctx, headers) {
         return Ok(api_error(StatusCode::FORBIDDEN, "跨站请求被拒绝"));
+    }
+    let global_limit = std::env::var("LOGIN_GLOBAL_PER_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(300);
+    if !ratelimit::allow("login_cap:global", global_limit, StdDuration::from_secs(60)) {
+        return Ok(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "验证服务繁忙，请稍后再试",
+        ));
     }
     let ip = ratelimit::client_ip(headers, remote);
     if !ratelimit::allow(
@@ -1209,30 +1221,28 @@ async fn proxy_admin_login_cap(
         return Ok(api_error(StatusCode::NOT_FOUND, "管理员登录 Cap 未启用"));
     }
     if !status.cap_configured {
+        tracing::error!(
+            detail = ?status.config_error,
+            "admin login Cap proxy rejected request: Cap misconfigured"
+        );
         return Ok(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            status
-                .config_error
-                .unwrap_or_else(|| "Cap 服务端未正确配置".to_string()),
+            "Cap 验证服务未就绪，请检查服务端配置",
         ));
     }
     match cap::proxy_widget_request(action, &body).await {
-        Ok((code, resp_bytes)) => {
+        Ok((code, json_body)) => {
             let status_code = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut resp = (status_code, resp_bytes).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            Ok(resp)
+            Ok(json_response(status_code, json_body))
         }
-        Err(e) => {
-            tracing::warn!(error = %e, action, "admin login Cap proxy failed");
+        Err(cap::ProxyError::BadRequest(_)) => {
+            Ok(api_error(StatusCode::BAD_REQUEST, "无效的验证请求载荷"))
+        }
+        Err(cap::ProxyError::UpstreamUnavailable(e)) => {
+            tracing::warn!(error = %e, action, "admin login Cap proxy upstream unavailable");
             Ok(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("Cap 验证服务暂不可用：{e}"),
+                "Cap 验证服务暂时不可用，请稍后重试",
             ))
         }
     }
@@ -1339,7 +1349,7 @@ async fn api_login(
                     "ok": false,
                     "code": "captcha_unavailable",
                     "need_captcha": true,
-                    "error": format!("管理员登录 Cap 验证已开启，但配置异常：{detail}（可通过设置环境变量 ADMIN_LOGIN_CAP_ENABLED=false 或运行 rform-cli disable-login-cap 恢复）"),
+                    "error": "管理员登录 Cap 验证已开启，但服务端 Cap 配置异常，请检查服务日志（可通过 ADMIN_LOGIN_CAP_ENABLED=false 或 rform-cli disable-login-cap 恢复）",
                 }),
             ));
         }
@@ -1399,7 +1409,7 @@ async fn api_login(
                         "ok": false,
                         "code": "captcha_unavailable",
                         "need_captcha": true,
-                        "error": format!("Cap 验证服务暂时不可用（{reason}），请稍后重试或通过 ADMIN_LOGIN_CAP_ENABLED=false / rform-cli disable-login-cap 恢复"),
+                        "error": "Cap 验证服务暂时不可用，请稍后重试（或通过 ADMIN_LOGIN_CAP_ENABLED=false / rform-cli disable-login-cap 恢复）",
                     }),
                 ));
             }

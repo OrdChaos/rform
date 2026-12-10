@@ -100,9 +100,8 @@ export function LoginPage() {
           {error && <div className="alert alert-danger">{error}</div>}
           {capRequired && loginConfig && !loginConfig.cap_configured && (
             <div className="alert alert-warn" role="alert">
-              管理员登录 Cap 已开启，但服务端 Cap 配置异常：
-              {loginConfig.cap_config_error ?? '缺少 CAP_SITEKEY / CAP_SECRET'}。
-              可通过环境变量 <code>ADMIN_LOGIN_CAP_ENABLED=false</code> 或运行{' '}
+              管理员登录 Cap 已开启，但服务端 Cap 配置异常（详情请查看服务端日志）。可通过环境变量{' '}
+              <code>ADMIN_LOGIN_CAP_ENABLED=false</code> 或运行{' '}
               <code>rform-cli disable-login-cap</code> 紧急关闭。
             </div>
           )}
