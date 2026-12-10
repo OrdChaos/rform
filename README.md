@@ -297,7 +297,7 @@ cache:
   max_size: 16
 ```
 
-Only anonymous public result pages (first 3 pages with standard page sizes `10`/`20`/`50`, 15 s TTL) are cached. Invalidation writes a monotonic generation key, and reads/writes enforce a `150 ms` timeout plus a `10 s` circuit breaker so Redis outages fall back immediately to PostgreSQL. Authenticated results, admin fields, submission details, admin lists and exports are never cached.
+Only anonymous public result pages (first 3 pages with standard page sizes `10`/`20`/`50`, 15 s TTL) are cached. Invalidation writes a fresh generation key, and reads/writes enforce a `150 ms` timeout plus a `10 s` circuit breaker so Redis outages fall back immediately to PostgreSQL. Authenticated results, admin fields, submission details, admin lists and exports are never cached.
 
 ```env
 CACHE_ENABLED=true

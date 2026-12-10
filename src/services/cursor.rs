@@ -1,4 +1,4 @@
-//! Opaque keyset cursors for `(created_at, id)` descending lists.
+//! Opaque keyset cursors for a `(timestamp, id)` descending sort key.
 //!
 //! Cursors deliberately carry only the last row's sort key. Every query still
 //! applies its own authorization/status filters, so a forged cursor cannot

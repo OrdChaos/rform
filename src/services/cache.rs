@@ -73,9 +73,10 @@ fn version_key(form_id: &str) -> String {
     format!("rform:cache:form:{form_id}:results-version")
 }
 
-/// Generates a strictly non-zero, monotonically advancing generation token
-/// without a prior Redis GET, eliminating read-modify-write races and version
-/// rollbacks on transient read errors.
+/// Generates a non-zero, practically unique generation token without a prior
+/// Redis GET. Invalidation only requires the token to differ from the stored
+/// version, so a backward clock step cannot resurface stale pages. This also
+/// eliminates read-modify-write races and version rollbacks on read errors.
 fn next_generation() -> u64 {
     let micros = chrono::Utc::now().timestamp_micros().max(1) as u64;
     let seq = GEN_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x3ff;
@@ -113,7 +114,7 @@ pub async fn bump_form_results_with_cache(cache: &Cache, form_id: &str) {
 /// Invalidate every cached public result page for a form.
 ///
 /// Loco's cache API has no prefix delete and its `clear()` would flush the
-/// whole Redis database, so write a fresh monotonic generation key instead.
+/// whole Redis database, so write a fresh generation key instead.
 pub async fn bump_form_results(ctx: &AppContext, form_id: &str) {
     bump_form_results_with_cache(&ctx.cache, form_id).await;
 }
