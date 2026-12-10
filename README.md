@@ -174,6 +174,20 @@ curl -s -H "Authorization: Bearer rform_pat_..." \
 - Always sends `Cache-Control: no-store` and `Vary: Authorization`.
 - Token scopes: `results:read` (all statuses) and `results:admin_fields` (includes non-public & `admin_only` fields; requires `results:read`).
 
+### 4. Cursor Pagination
+
+List endpoints keep their existing `page` mode and also accept an opaque `cursor` returned as `next_cursor`. Page mode remains the default for the admin SPA; cursor mode avoids deep `OFFSET` scans and skips `COUNT(*)` — except on the admin forms list, whose summary card still needs aggregate counts.
+
+```bash
+# First page also returns next_cursor when more rows exist
+curl -s "https://forms.example.com/api/forms/feedback/results?limit=20"
+
+# Continue from the returned cursor
+curl -s "https://forms.example.com/api/forms/feedback/results?limit=20&cursor=<next_cursor>"
+```
+
+Cursor mode returns `pagination: null`, `next_cursor`, and `has_more`. The same `page`/`cursor` pair is supported by public `results` and `mine`, admin `forms`, `submissions`, `hooks`, `outbox`, `audit`, `form-groups`, group `forms`/`submissions`, and `template/jobs`.
+
 ## Form Groups & Templates
 
 A **form group** is a collection of forms plus exactly one template. It is useful when many forms share one schema/policy (for example, one form per blog post for comments).
@@ -270,6 +284,28 @@ Pinning is a normal custom status (`pinned`, `public: true`) rather than a paylo
 - **Cap Challenge**: `CAP_ENABLED=true`, `CAP_VERIFY_URL=https://.../<sitekey>/siteverify`, `CAP_SECRET` (or `CAP_SECRET_FILE`), optional `CAP_SITEKEY`.
 - **SMTP Email**: `EMAIL_ENABLED=true`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` (or `SMTP_PASSWORD_FILE`), `SMTP_FROM`, `NOTIFY_EMAIL`.
 - **Async Hooks**: `HOOK_ALLOWED_HOSTS` (recommended allow-list) and `RFORM_HOOK_*` secrets in `./hooks.env` — see [HOOKS.md](HOOKS.md).
+- **Redis / Valkey Cache**: `CACHE_ENABLED=true` (set `false` or empty `REDIS_URL` to disable), `REDIS_URL` (or `REDIS_URL_FILE`), `REDIS_POOL_SIZE` (default `16`).
+
+## Cache
+
+rform uses Loco's optional Redis cache driver (`cache_redis`). Local development uses `Null`; production can use Redis or Valkey over a private network (`redis://`, without TLS).
+
+```yaml
+cache:
+  kind: Redis
+  uri: redis://redis:6379/0
+  max_size: 16
+```
+
+Only anonymous public result pages (first 3 pages with standard page sizes `10`/`20`/`50`, 15 s TTL) are cached. Invalidation writes a monotonic generation key, and reads/writes enforce a `150 ms` timeout plus a `10 s` circuit breaker so Redis outages fall back immediately to PostgreSQL. Authenticated results, admin fields, submission details, admin lists and exports are never cached.
+
+```env
+CACHE_ENABLED=true
+REDIS_URL=redis://redis:6379/0
+REDIS_POOL_SIZE=16
+```
+
+Use a dedicated Redis database. Loco's Redis cache has no key prefix and `clear()` performs `FLUSHDB`; do not share it with Cap or another application.
 
 ## Security Design
 
@@ -313,7 +349,8 @@ Pin production deployments to an immutable version tag or `@sha256:` digest rath
 
 - **Server upgrades**: Follow [UPGRADING.md](UPGRADING.md) before updating production containers or Nginx snippets.
 - **Known limits**:
-  - In-process rate limiting and background workers are designed for single-instance deployment; multi-replica setups need edge rate limiting and distributed job leasing.
+  - Background workers (`hook_jobs`, `email_outbox`, `form_group_apply`) use database leases and fencing tokens safe for multi-replica deployments, while in-process rate limiting is per-instance (use Nginx/edge rate limiting when running multiple replicas).
+  - Redis cache uses plain `redis://` (no TLS feature enabled) and is intended for private internal networks.
   - Admin 2FA/WebAuthn is not yet implemented.
   - `chrono` and `unsafe-libyaml` are currently unmaintained transitive dependencies ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543), [RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)); no fixed upstream release exists yet. CI runs `cargo audit` on every push — re-check with `cargo audit` before releases.
   - Loco currently pins `axum-extra 0.10` while rform uses `0.12`; both resolve in the lockfile and are compiled. Revisit when Loco upgrades.
@@ -321,47 +358,3 @@ Pin production deployments to an immutable version tag or `@sha256:` digest rath
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-### 4. Cursor Pagination
-
-List endpoints keep their existing `page` mode and also accept an opaque
-`cursor` returned as `next_cursor`. Page mode remains the default for the admin
-SPA; cursor mode avoids deep `OFFSET` scans and skips `COUNT(*)` — except on the
-admin forms list, whose summary card still needs aggregate counts.
-
-```bash
-# First page also returns next_cursor when more rows exist
-curl -s "https://forms.example.com/api/forms/feedback/results?limit=20"
-
-# Continue from the returned cursor
-curl -s "https://forms.example.com/api/forms/feedback/results?limit=20&cursor=<next_cursor>"
-```
-
-Cursor mode returns `pagination: null`, `next_cursor`, and `has_more`. The same
-`page`/`cursor` pair is supported by public `mine`, admin submissions, forms,
-hooks, outbox, audit, group forms/submissions, and template jobs.
-
-## Cache
-
-rform uses Loco's optional Redis cache driver (`cache_redis`). Local
-development uses `Null`; production can use Redis or Valkey.
-
-```yaml
-cache:
-  kind: Redis
-  uri: redis://redis:6379/0
-  max_size: 16
-```
-
-Only public form metadata and anonymous public result pages are cached. The
-cache uses Loco's generation keys for invalidation and falls back to the
-database on read/write errors. Authenticated results, admin fields, submission
-details, admin lists and exports are never cached.
-
-```env
-REDIS_URL=redis://redis:6379/0
-REDIS_POOL_SIZE=16
-```
-
-Use a dedicated Redis database. Loco's Redis cache has no key prefix and
-`clear()` performs `FLUSHDB`; do not share it with Cap or another application.

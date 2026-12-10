@@ -41,6 +41,7 @@ fn main() -> loco_rs::Result<()> {
     dotenvy::dotenv().ok();
     // Resolve file-backed config secrets before the Tera config template runs.
     secret::export_file_secret_to_env("DATABASE_URL");
+    secret::export_file_secret_to_env("REDIS_URL");
 
     // The default blocking pool (512 threads) combined with Argon2's 19 MiB
     // per verification is an OOM amplifier: bound it explicitly.

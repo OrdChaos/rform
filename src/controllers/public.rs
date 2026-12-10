@@ -286,37 +286,53 @@ async fn results_inner(
         .map(|status| status.key.clone())
         .collect();
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let page = query.page.unwrap_or(1).max(1);
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor_mode = cursor_raw.is_some();
+    let cursor_pos = match cursor_raw {
+        Some(raw) => match cursor::decode(raw) {
+            Some(pos) => Some(pos),
+            None => {
+                return results_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_cursor",
+                    "invalid cursor",
+                );
+            }
+        },
+        None => None,
+    };
+
     if visible_statuses.is_empty() {
-        let mut response = (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "form": {
-                    "id": form.id,
-                    "slug": form.slug,
-                    "name": form.name,
-                    "description": form.description,
-                },
-                "authenticated": authenticated,
-                "restricted_fields": include_admin_fields,
-                "statuses": [],
-                "results": [],
-                "pagination": {
+        return results_response(json!({
+            "ok": true,
+            "form": {
+                "id": form.id,
+                "slug": form.slug,
+                "name": form.name,
+                "description": form.description,
+            },
+            "authenticated": authenticated,
+            "restricted_fields": include_admin_fields,
+            "statuses": [],
+            "results": [],
+            "pagination": if cursor_mode {
+                Value::Null
+            } else {
+                json!({
                     "page": 1,
                     "page_size": limit,
                     "total_pages": 1,
                     "total_count": 0,
-                },
-            })),
-        )
-            .into_response();
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response
-            .headers_mut()
-            .append(header::VARY, HeaderValue::from_static("Authorization"));
-        return response;
+                })
+            },
+            "next_cursor": Value::Null,
+            "has_more": false,
+        }));
     }
     let exposed_statuses: Vec<&statuses::StatusView> = status_views
         .iter()
@@ -351,30 +367,10 @@ async fn results_inner(
         })
         .unwrap_or_default();
 
-    let page = query.page.unwrap_or(1).max(1);
-    let cursor_raw = query
-        .cursor
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let cursor_mode = cursor_raw.is_some();
-    let cursor_pos = match cursor_raw {
-        Some(raw) => match cursor::decode(raw) {
-            Some(pos) => Some(pos),
-            None => {
-                return results_json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_cursor",
-                    "分页游标无效",
-                );
-            }
-        },
-        None => None,
-    };
-
-    // Only anonymous, page-based, first-three-page reads are cacheable. Tokens,
-    // cursor pages, admin fields and later pages intentionally bypass the cache.
-    let cache_key = if !authenticated && !cursor_mode && cache::page_is_cacheable(page) {
+    // Only anonymous, page-based, first-three-page reads with standard page
+    // sizes are cacheable. Tokens, cursor pages, admin fields, custom limits
+    // and later pages intentionally bypass the cache.
+    let cache_key = if !authenticated && !cursor_mode && cache::query_is_cacheable(page, limit) {
         let version = cache::results_version(ctx, &form.id).await;
         let key = cache::results_key(&form, version, &status_filter, page, limit);
         if let Some(body) = cache::get_json(ctx, &key).await {
@@ -574,14 +570,6 @@ async fn form_meta_inner(
         return json_error(StatusCode::NOT_FOUND, "not_found", "form not found", None);
     };
     let settings = FormSettings::from_value(&form.settings);
-    let cache_key = format!(
-        "rform:cache:meta:{}:u{}",
-        form.id,
-        form.updated_at.timestamp_millis()
-    );
-    if let Some(body) = cache::get_json(ctx, &cache_key).await {
-        return form_meta_response(body);
-    }
     let provider = match challenge::provider_for(&settings) {
         Ok(provider) => provider,
         Err(e) => {
@@ -619,7 +607,6 @@ async fn form_meta_inner(
             .collect::<Vec<_>>(),
         "challenge": challenge,
     });
-    cache::put_json(ctx, &cache_key, &body).await;
     form_meta_response(body)
 }
 
@@ -872,7 +859,8 @@ async fn submit_inner(
     submissions::Entity::insert(model).exec(&tx).await?;
     form_counters::on_submission_created(&tx, &form.id, true, now).await;
     tx.commit().await?;
-    cache::bump_form_results(ctx, &form.id).await;
+    // New submissions always start in the non-public "new" status, so anonymous
+    // public results cannot change until an admin or hook updates status.
 
     if has_hooks {
         let hook_res: std::result::Result<(), String> = async {
@@ -989,7 +977,7 @@ async fn mine_inner(
                 return results_json_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_cursor",
-                    "分页游标无效",
+                    "invalid cursor",
                 );
             }
         },

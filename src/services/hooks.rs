@@ -150,7 +150,11 @@ async fn recover_stale_running_jobs(db: &DatabaseConnection) {
     }
 }
 
-pub fn spawn_worker(db: DatabaseConnection, default_app_url: String) {
+pub fn spawn_worker(
+    db: DatabaseConnection,
+    cache: Arc<loco_rs::cache::Cache>,
+    default_app_url: String,
+) {
     tokio::spawn(async move {
         recover_stale_running_jobs(&db).await;
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS));
@@ -163,7 +167,7 @@ pub fn spawn_worker(db: DatabaseConnection, default_app_url: String) {
             }
             let slots = semaphore.available_permits();
             let dispatched = if slots > 0 {
-                match dispatch_due(&db, &default_app_url, &semaphore, slots as u64).await {
+                match dispatch_due(&db, &cache, &default_app_url, &semaphore, slots as u64).await {
                     Ok(count) => count,
                     Err(e) => {
                         tracing::warn!(error = %e, "hook worker failed");
@@ -478,6 +482,7 @@ pub async fn retry_single_job(db: &DatabaseConnection, job_id: &str) -> Result<b
 
 async fn dispatch_due(
     db: &DatabaseConnection,
+    cache: &Arc<loco_rs::cache::Cache>,
     default_app_url: &str,
     semaphore: &Arc<Semaphore>,
     limit: u64,
@@ -518,10 +523,11 @@ async fn dispatch_due(
         }
         dispatched += 1;
         let db = db.clone();
+        let cache = cache.clone();
         let app_url = default_app_url.to_string();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = process_job(&db, &job, lease_until, &app_url).await {
+            if let Err(e) = process_job(&db, &cache, &job, lease_until, &app_url).await {
                 tracing::warn!(error = %e, job = %job.id, "hook job failed");
             }
         });
@@ -531,6 +537,7 @@ async fn dispatch_due(
 
 async fn process_job(
     db: &DatabaseConnection,
+    cache: &loco_rs::cache::Cache,
     job: &hook_jobs::Model,
     lease_token: DateTime<Utc>,
     default_app_url: &str,
@@ -558,14 +565,14 @@ async fn process_job(
         .find(|h| h.id == job.hook_id && h.enabled)
     else {
         if mark_job_error_if_running(db, job, lease_token, "Hook 已被删除或禁用").await? {
-            aggregate_submission(db, &job.submission_id, default_app_url).await?;
+            aggregate_submission(db, cache, &job.submission_id, default_app_url).await?;
         }
         return Ok(());
     };
 
     let Some(executor) = executor(&hook.kind) else {
         if mark_job_error_if_running(db, job, lease_token, "未知 Hook 类型").await? {
-            aggregate_submission(db, &job.submission_id, default_app_url).await?;
+            aggregate_submission(db, cache, &job.submission_id, default_app_url).await?;
         }
         return Ok(());
     };
@@ -645,7 +652,7 @@ async fn process_job(
         return Ok(());
     }
 
-    aggregate_submission(db, &job.submission_id, default_app_url).await
+    aggregate_submission(db, cache, &job.submission_id, default_app_url).await
 }
 
 async fn mark_job_error_if_running(
@@ -696,6 +703,7 @@ fn compute_aggregate_status(jobs: &[hook_jobs::Model]) -> Option<&'static str> {
 
 async fn aggregate_submission(
     db: &DatabaseConnection,
+    cache: &loco_rs::cache::Cache,
     submission_id: &str,
     default_app_url: &str,
 ) -> Result<(), String> {
@@ -722,6 +730,7 @@ async fn aggregate_submission(
         .await
         .map_err(|e| e.to_string())?;
     let mut applied = false;
+    let mut status_changed = false;
     if prev_status != status {
         let old_status = submission.status.clone();
         let mut new_status = old_status.clone();
@@ -750,12 +759,13 @@ async fn aggregate_submission(
         }
         let now = Utc::now();
         if new_status != old_status {
+            status_changed = true;
             update = update.col_expr(submissions::Column::StatusUpdatedAt, Expr::value(Some(now)));
         }
         update = update.col_expr(submissions::Column::UpdatedAt, Expr::value(now));
         let result = update.exec(&tx).await.map_err(|e| e.to_string())?;
         applied = result.rows_affected == 1;
-        if applied && new_status != old_status {
+        if applied && status_changed {
             let delta = i64::from(new_status == "new") - i64::from(old_status == "new");
             form_counters::adjust_pending(&tx, &submission.form_id, delta).await;
         }
@@ -773,6 +783,9 @@ async fn aggregate_submission(
         }
     }
     tx.commit().await.map_err(|e| e.to_string())?;
+    if applied && status_changed {
+        crate::services::cache::bump_form_results_with_cache(cache, &submission.form_id).await;
+    }
     if applied && status == "approved" && prev_status != "approved" {
         if let Some(form) = form.as_ref() {
             if let Err(e) = notify_approved(db, form, &submission, default_app_url).await {
