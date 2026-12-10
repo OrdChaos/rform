@@ -17,6 +17,5 @@ pub mod schema;
 pub mod secret;
 pub mod settings;
 pub mod statuses;
-pub mod submission_tokens;
 pub mod system_settings;
 pub mod webhooks;

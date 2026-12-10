@@ -15,10 +15,11 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::controllers::admin::{audit, login_config_payload, verify_admin_login_attempt};
 use crate::models::{form_groups, forms, submissions};
 use crate::services::{
     api_tokens, cache, challenge, cursor, events, form_counters, ratelimit, schema,
-    settings::FormSettings, statuses, submission_tokens, webhooks,
+    settings::FormSettings, statuses, webhooks,
 };
 
 const MAX_BODY: usize = 16 * 1024;
@@ -53,6 +54,14 @@ fn submitter_token(headers: &HeaderMap) -> std::result::Result<Option<String>, (
 
 pub fn routes() -> Routes {
     Routes::new()
+        .get("/api/auth/config", auth_config)
+        .options("/api/auth/config", preflight)
+        .post("/api/auth/token", auth_token)
+        .options("/api/auth/token", preflight)
+        .get("/api/auth/status", auth_status)
+        .options("/api/auth/status", preflight)
+        .post("/api/auth/logout", auth_logout)
+        .options("/api/auth/logout", preflight)
         .get("/api/forms/{slug}", form_meta)
         .options("/api/forms/{slug}", preflight)
         .get("/api/forms/{slug}/results", results)
@@ -211,9 +220,16 @@ async fn results_inner(
     }
 
     let token = match api_tokens::bearer(headers) {
-        Some(raw) => match api_tokens::authenticate(&ctx.db, &raw).await {
-            Ok(Some(auth)) => Some(auth),
-            Ok(None) => {
+        Some(raw) => match api_tokens::verify_token(&ctx.db, &raw).await {
+            Ok(api_tokens::VerifyOutcome::Valid(auth)) => Some(auth),
+            Ok(api_tokens::VerifyOutcome::Expired) => {
+                return results_json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "token_expired",
+                    "token expired",
+                );
+            }
+            Ok(api_tokens::VerifyOutcome::Invalid | api_tokens::VerifyOutcome::ScopeMismatch) => {
                 tracing::warn!(ip = %ip, slug = %log_safe(slug), "invalid api token on results endpoint");
                 if !ratelimit::allow(
                     &format!("results_auth_fail:{ip}"),
@@ -229,7 +245,7 @@ async fn results_inner(
                 return results_json_error(
                     StatusCode::UNAUTHORIZED,
                     "invalid_token",
-                    "invalid or expired token",
+                    "invalid or revoked token",
                 );
             }
             Err(e) => {
@@ -277,6 +293,15 @@ async fn results_inner(
     let settings = FormSettings::from_value(&form.settings);
     if !settings.public_results {
         return results_json_error(StatusCode::NOT_FOUND, "not_found", "form not found");
+    }
+    if let Some(auth) = token.as_ref() {
+        if !api_tokens::matches_form(&auth.token, &form) {
+            return results_json_error(
+                StatusCode::FORBIDDEN,
+                "token_scope_mismatch",
+                "token is not authorized for this form",
+            );
+        }
     }
 
     let status_views = statuses::views(&settings);
@@ -371,8 +396,8 @@ async fn results_inner(
                         true
                     } else {
                         // Anonymous callers only see fields explicitly marked
-                        // public; admin_only fields are never exposed.
-                        !f.admin_only && f.public
+                        // public; `admin_only` controls write permission only.
+                        f.public
                     }
                 })
                 .collect()
@@ -763,31 +788,51 @@ async fn submit_inner(
         }
     };
 
-    // Step 3: Optional short-lived scoped admin submission authentication (`rform_sub_*`).
-    // Never trusts payload fields; only backend-verified token hashes grant admin context.
+    // Step 3: Optional scoped short-lived admin Bearer authentication (unified `admin_api_tokens`).
+    // Never trusts payload fields; only backend-verified token hashes with explicit write scopes
+    // and form/group binding + finite expiration grant admin submission context.
     let auth_ctx = match api_tokens::bearer(headers) {
-        Some(raw) => match submission_tokens::verify_for_form(&ctx.db, &raw, &form).await {
-            Ok(submission_tokens::VerifyOutcome::Valid(verified)) => webhooks::SubmitAuthContext {
-                is_admin: true,
-                admin_id: Some(verified.admin_id),
-                allow_admin_fields: verified.allow_admin_fields,
-                token_id: Some(verified.token_id),
-            },
-            Ok(submission_tokens::VerifyOutcome::Expired) => {
+        Some(raw) => match api_tokens::verify_for_form(&ctx.db, &raw, &form).await {
+            Ok(api_tokens::VerifyOutcome::Valid(verified)) => {
+                let has_submit_scope = api_tokens::has_scope(
+                    &verified.token,
+                    api_tokens::SCOPE_SUBMISSIONS_ADMIN_SUBMIT,
+                );
+                let is_scoped_and_bounded = (verified.token.form_id.is_some()
+                    || verified.token.group_id.is_some())
+                    && verified.token.expires_at.is_some();
+                if !has_submit_scope || !is_scoped_and_bounded {
+                    return Ok(results_json_error(
+                        StatusCode::FORBIDDEN,
+                        "insufficient_scope",
+                        "token lacks scoped submissions:admin_submit permission",
+                    ));
+                }
+                webhooks::SubmitAuthContext {
+                    is_admin: true,
+                    admin_id: Some(verified.admin.id),
+                    allow_admin_fields: api_tokens::has_scope(
+                        &verified.token,
+                        api_tokens::SCOPE_SUBMISSIONS_ADMIN_FIELDS,
+                    ),
+                    token_id: Some(verified.token.id),
+                }
+            }
+            Ok(api_tokens::VerifyOutcome::Expired) => {
                 return Ok(results_json_error(
                     StatusCode::UNAUTHORIZED,
                     "admin_token_expired",
-                    "admin submission token expired",
+                    "admin token expired",
                 ));
             }
-            Ok(submission_tokens::VerifyOutcome::ScopeMismatch) => {
+            Ok(api_tokens::VerifyOutcome::ScopeMismatch) => {
                 return Ok(results_json_error(
                     StatusCode::FORBIDDEN,
                     "admin_token_scope_mismatch",
-                    "admin submission token is not authorized for this form",
+                    "admin token is not authorized for this form",
                 ));
             }
-            Ok(submission_tokens::VerifyOutcome::Invalid) => {
+            Ok(api_tokens::VerifyOutcome::Invalid) => {
                 if !ratelimit::allow(
                     &format!("submit_auth_fail:{ip}"),
                     10,
@@ -802,7 +847,7 @@ async fn submit_inner(
                 return Ok(results_json_error(
                     StatusCode::UNAUTHORIZED,
                     "invalid_admin_token",
-                    "invalid or revoked admin submission token",
+                    "invalid or revoked admin token",
                 ));
             }
             Err(e) => {
@@ -1232,7 +1277,7 @@ async fn mine_inner(
             let mut fields = Map::new();
             if let Some(schema) = &form_schema {
                 for field in &schema.fields {
-                    if field.admin_only {
+                    if field.admin_only && !field.public {
                         continue;
                     }
                     if field.derived.is_some() {
@@ -1334,4 +1379,552 @@ async fn group_form_lookup_inner(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+// ---------------------------------------------------------------------------
+// Cross-origin public admin Bearer authentication (`/api/auth/*`)
+// ---------------------------------------------------------------------------
+
+async fn auth_config(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+) -> Response {
+    let mut response = auth_config_inner(&ctx, &headers, remote).await;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+async fn auth_config_inner(ctx: &AppContext, headers: &HeaderMap, remote: RemoteIP) -> Response {
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(
+        &format!("login_config:ip:{ip}"),
+        60,
+        Duration::from_secs(60),
+    ) {
+        return results_json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+        );
+    }
+    let mut payload = login_config_payload(ctx).await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+    }
+    let mut response = (StatusCode::OK, Json(payload)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Deserialize)]
+struct PublicAuthTokenBody {
+    email: String,
+    password: String,
+    #[serde(default)]
+    form: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    challenge_token: Option<String>,
+    #[serde(default)]
+    cap_token: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
+}
+
+async fn auth_token(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+    body: Bytes,
+) -> Result<Response> {
+    let mut response = auth_token_inner(&ctx, &headers, remote, body).await?;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    Ok(response)
+}
+
+async fn auth_token_inner(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+    body: Bytes,
+) -> Result<Response> {
+    if body.len() > MAX_BODY {
+        return Ok(results_json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "payload too large",
+        ));
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+    {
+        return Ok(results_json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "content-type must be application/json",
+        ));
+    }
+    let parsed: PublicAuthTokenBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(results_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "invalid json body",
+            ));
+        }
+    };
+
+    let ip = ratelimit::client_ip(headers, remote);
+    // Verify rate limits, Cap, and password BEFORE looking up target form/group
+    // so unauthenticated callers cannot enumerate private or inactive slugs.
+    let admin = match verify_admin_login_attempt(
+        ctx,
+        &ip,
+        &parsed.email,
+        parsed.password,
+        parsed.challenge_token.as_deref(),
+        parsed.cap_token.as_deref(),
+        "public_auth_token",
+    )
+    .await?
+    {
+        Ok(admin) => admin,
+        Err(resp) => return Ok(resp),
+    };
+
+    let form_slug = parsed
+        .form
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let group_slug = parsed
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
+    let (form_id, group_id, scope_target, token_name) = match (form_slug, group_slug) {
+        (Some(slug), None) => {
+            let Some(form) = forms::Entity::find()
+                .filter(forms::Column::Slug.eq(slug))
+                .filter(forms::Column::ArchivedAt.is_null())
+                .filter(forms::Column::IsActive.eq(true))
+                .one(&ctx.db)
+                .await?
+            else {
+                return Ok(results_json_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "form not found",
+                ));
+            };
+            let target = json!({
+                "type": "form",
+                "id": form.id,
+                "slug": form.slug,
+            });
+            let safe_slug: String = form
+                .slug
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            (
+                Some(form.id),
+                None,
+                target,
+                format!("login:form:{safe_slug}"),
+            )
+        }
+        (None, Some(slug)) => {
+            let Some(group) = form_groups::Entity::find()
+                .filter(form_groups::Column::Slug.eq(slug))
+                .filter(form_groups::Column::DeletedAt.is_null())
+                .one(&ctx.db)
+                .await?
+            else {
+                return Ok(results_json_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "form group not found",
+                ));
+            };
+            let target = json!({
+                "type": "group",
+                "id": group.id,
+                "slug": group.slug,
+            });
+            let safe_slug: String = group
+                .slug
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            (
+                None,
+                Some(group.id),
+                target,
+                format!("login:group:{safe_slug}"),
+            )
+        }
+        (Some(_), Some(_)) | (None, None) => {
+            return Ok(results_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_scope_target",
+                "must specify exactly one of `form` or `group` slug",
+            ));
+        }
+    };
+
+    let requested_scopes: Vec<String> = if parsed.scopes.is_empty() {
+        api_tokens::PUBLIC_LOGIN_DEFAULT_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        parsed.scopes
+    };
+
+    let (model, raw) = match api_tokens::create(
+        &ctx.db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: &token_name,
+            requested_scopes: &requested_scopes,
+            form_id: form_id.as_deref(),
+            group_id: group_id.as_deref(),
+            expires_days: None,
+            ttl_seconds: parsed.ttl_seconds,
+            origin: api_tokens::ORIGIN_LOGIN,
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(api_tokens::CreateTokenError::Validation(msg)) => {
+            return Ok(results_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &msg,
+            ));
+        }
+        Err(api_tokens::CreateTokenError::NotFound(msg)) => {
+            return Ok(results_json_error(StatusCode::NOT_FOUND, "not_found", &msg));
+        }
+        Err(api_tokens::CreateTokenError::Internal(err)) => {
+            tracing::warn!(error = %err, "public auth token creation failed");
+            return Ok(results_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to issue token",
+            ));
+        }
+    };
+
+    audit(
+        ctx,
+        &admin.id,
+        "login_token",
+        "api_token",
+        Some(&model.id),
+        Some(&format!(
+            "ip={ip}, form_id={:?}, group_id={:?}",
+            model.form_id, model.group_id
+        )),
+    )
+    .await;
+
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "token": raw,
+            "expires_at": model.expires_at,
+            "scopes": api_tokens::scopes(&model.scopes),
+            "scope_target": scope_target,
+            "admin": {
+                "id": admin.id,
+                "email": admin.email,
+                "is_admin": true,
+            },
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+#[derive(Deserialize, Default)]
+struct AuthStatusQuery {
+    form: Option<String>,
+    group: Option<String>,
+}
+
+async fn resolve_scope_target(
+    ctx: &AppContext,
+    token: &crate::models::admin_api_tokens::Model,
+) -> Value {
+    if let Some(fid) = token.form_id.as_deref() {
+        let slug = forms::Entity::find_by_id(fid.to_string())
+            .one(&ctx.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|f| f.slug)
+            .unwrap_or_default();
+        json!({ "type": "form", "id": fid, "slug": slug })
+    } else if let Some(gid) = token.group_id.as_deref() {
+        let slug = form_groups::Entity::find_by_id(gid.to_string())
+            .one(&ctx.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|g| g.slug)
+            .unwrap_or_default();
+        json!({ "type": "group", "id": gid, "slug": slug })
+    } else {
+        Value::Null
+    }
+}
+
+async fn auth_status(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+    Query(query): Query<AuthStatusQuery>,
+) -> Response {
+    let mut response = auth_status_inner(&ctx, &headers, remote, query).await;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+async fn auth_status_inner(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    remote: RemoteIP,
+    query: AuthStatusQuery,
+) -> Response {
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(&format!("auth_status:{ip}"), 120, Duration::from_secs(60)) {
+        return results_json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+        );
+    }
+
+    let form_slug = query
+        .form
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let group_slug = query
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if form_slug.is_some() && group_slug.is_some() {
+        return results_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "cannot query both `form` and `group`",
+        );
+    }
+
+    let Some(raw) = api_tokens::bearer(headers) else {
+        return results_response(json!({
+            "ok": true,
+            "authenticated": false,
+            "is_admin": false,
+        }));
+    };
+
+    let verified = match api_tokens::verify_token(&ctx.db, &raw).await {
+        Ok(api_tokens::VerifyOutcome::Valid(v)) => v,
+        Ok(api_tokens::VerifyOutcome::Expired) => {
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "authenticated": false,
+                    "is_admin": false,
+                    "code": "token_expired",
+                    "error": "token expired",
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .append(header::VARY, HeaderValue::from_static("Authorization"));
+            return resp;
+        }
+        Ok(api_tokens::VerifyOutcome::Invalid | api_tokens::VerifyOutcome::ScopeMismatch) => {
+            if !ratelimit::allow(
+                &format!("auth_status_fail:{ip}"),
+                10,
+                Duration::from_secs(60),
+            ) {
+                return results_json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many invalid token attempts",
+                );
+            }
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "authenticated": false,
+                    "is_admin": false,
+                    "code": "invalid_token",
+                    "error": "invalid or revoked token",
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .append(header::VARY, HeaderValue::from_static("Authorization"));
+            return resp;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "auth status verification failed");
+            return results_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "authentication failed",
+            );
+        }
+    };
+
+    let in_scope = if let Some(slug) = form_slug {
+        forms::Entity::find()
+            .filter(forms::Column::Slug.eq(slug))
+            .filter(forms::Column::ArchivedAt.is_null())
+            .filter(forms::Column::IsActive.eq(true))
+            .one(&ctx.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|f| api_tokens::matches_form(&verified.token, &f))
+            .unwrap_or(false)
+    } else if let Some(slug) = group_slug {
+        form_groups::Entity::find()
+            .filter(form_groups::Column::Slug.eq(slug))
+            .filter(form_groups::Column::DeletedAt.is_null())
+            .one(&ctx.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|g| {
+                verified.token.group_id.as_deref() == Some(g.id.as_str())
+                    || (verified.token.form_id.is_none() && verified.token.group_id.is_none())
+            })
+            .unwrap_or(false)
+    } else {
+        true
+    };
+
+    let scope_target = resolve_scope_target(ctx, &verified.token).await;
+    results_response(json!({
+        "ok": true,
+        "authenticated": true,
+        "is_admin": true,
+        "admin": {
+            "id": verified.admin.id,
+            "email": verified.admin.email,
+        },
+        "scopes": api_tokens::scopes(&verified.token.scopes),
+        "scope_target": scope_target,
+        "in_scope": in_scope,
+        "expires_at": verified.token.expires_at,
+    }))
+}
+
+async fn auth_logout(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    remote: RemoteIP,
+) -> Response {
+    let mut response = auth_logout_inner(&ctx, &headers, remote).await;
+    apply_cors_headers(&mut response, &headers, &ctx.environment);
+    response
+}
+
+async fn auth_logout_inner(ctx: &AppContext, headers: &HeaderMap, remote: RemoteIP) -> Response {
+    let ip = ratelimit::client_ip(headers, remote);
+    if !ratelimit::allow(&format!("auth_logout:{ip}"), 30, Duration::from_secs(60)) {
+        return results_json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests",
+        );
+    }
+
+    let Some(raw) = api_tokens::bearer(headers) else {
+        return results_json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "missing bearer token",
+        );
+    };
+
+    match api_tokens::revoke_by_raw(&ctx.db, &raw).await {
+        Ok(Some((token_id, admin_id))) => {
+            audit(
+                ctx,
+                &admin_id,
+                "logout_token",
+                "api_token",
+                Some(&token_id),
+                Some(&format!("ip={ip}")),
+            )
+            .await;
+            results_response(json!({ "ok": true }))
+        }
+        Ok(None) => {
+            if !ratelimit::allow(
+                &format!("auth_logout_fail:{ip}"),
+                10,
+                Duration::from_secs(60),
+            ) {
+                return results_json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many invalid token attempts",
+                );
+            }
+            results_json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "invalid or already revoked token",
+            )
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "public auth logout failed");
+            results_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "logout failed",
+            )
+        }
+    }
 }

@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::models::{
     admin_api_tokens, audit_logs, email_outbox, form_group_template_applies, pre_hook_runs,
-    sessions, submission_admin_tokens, submission_events, submissions, webhook_deliveries,
+    sessions, submission_events, submissions, webhook_deliveries,
 };
 use crate::services::form_counters;
 
@@ -167,17 +167,6 @@ pub async fn run_cleanup(db: &DatabaseConnection) {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "could not purge stale api tokens"),
     }
-
-    // Purge short-lived submission admin tokens expired or revoked more than 7 days ago
-    let sub_token_cutoff = now - ChronoDuration::days(7);
-    let _ = submission_admin_tokens::Entity::delete_many()
-        .filter(
-            Condition::any()
-                .add(submission_admin_tokens::Column::RevokedAt.lt(sub_token_cutoff))
-                .add(submission_admin_tokens::Column::ExpiresAt.lt(sub_token_cutoff)),
-        )
-        .exec(db)
-        .await;
 
     // Two-stage deletion phase 2: physically purge soft-deleted submissions
     // whose grace period has elapsed.

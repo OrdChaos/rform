@@ -53,7 +53,7 @@ export interface FieldItem {
   max_length: number;
   options: string[];
   admin_only: boolean;
-  /** Include this field in anonymous public results (ignored when admin_only). */
+  /** Include this field in public results/snapshots (independent of admin_only write restriction). */
   public: boolean;
   /** Read-only server-computed field (derived from another field). */
   derived?: DerivedField;
@@ -235,6 +235,9 @@ export interface ApiTokenRecord {
   id: string;
   name: string;
   scopes: string[];
+  form_id: string | null;
+  group_id: string | null;
+  origin: 'manual' | 'login' | string;
   created_at: string;
   expires_at: string | null;
   last_used_at: string | null;
@@ -245,6 +248,9 @@ export interface ApiTokenRecord {
 export interface ApiTokensResponse {
   tokens: ApiTokenRecord[];
   available_scopes: string[];
+  min_write_ttl_seconds?: number;
+  max_write_ttl_seconds?: number;
+  default_write_ttl_seconds?: number;
 }
 
 export interface LoginConfigResponse {
@@ -262,27 +268,6 @@ export interface SecuritySettingsResponse {
   cap_config_error: string | null;
   sitekey: string;
   cap_endpoint: string;
-}
-
-export interface SubmissionTokenRecord {
-  id: string;
-  name: string;
-  form_id: string | null;
-  group_id: string | null;
-  scopes: string[];
-  created_at: string;
-  expires_at: string;
-  last_used_at: string | null;
-  revoked: boolean;
-  expired: boolean;
-}
-
-export interface SubmissionTokensResponse {
-  tokens: SubmissionTokenRecord[];
-  available_scopes: string[];
-  min_ttl_seconds: number;
-  max_ttl_seconds: number;
-  default_ttl_seconds: number;
 }
 
 export interface PasswordChangeResponse {

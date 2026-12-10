@@ -42,7 +42,6 @@ use crate::services::sanitize::SanitizeProfileConfig;
 use crate::services::schema::{parse_schema, Field, FormSchema};
 use crate::services::settings::{validate_redirect_url, FormSettings, StatusDefinition};
 use crate::services::statuses;
-use crate::services::submission_tokens;
 use crate::services::system_settings;
 use crate::services::webhooks;
 
@@ -611,7 +610,7 @@ fn validate_fields_dto(
             max_length: row.max_length.clamp(1, 20_000),
             options,
             admin_only: row.admin_only,
-            public: row.public && !row.admin_only,
+            public: row.public,
             derived: row.derived.clone(),
             sanitize_profile: row
                 .sanitize_profile
@@ -849,12 +848,6 @@ pub fn routes() -> Routes {
         .get("/api/admin/tokens", api_tokens_index)
         .post("/api/admin/tokens", api_token_create)
         .delete("/api/admin/tokens/{id}", api_token_revoke)
-        .get("/api/admin/submission-tokens", api_submission_tokens_index)
-        .post("/api/admin/submission-tokens", api_submission_token_create)
-        .delete(
-            "/api/admin/submission-tokens/{id}",
-            api_submission_token_revoke,
-        )
         .get("/api/admin/forms", api_forms_index)
         .post("/api/admin/forms", api_form_create)
         .get("/api/admin/forms/{id}", api_form_show)
@@ -898,14 +891,21 @@ async fn root_home() -> Result<Response> {
 }
 
 // ---------------------------------------------------------------------------
-// Admin API tokens
+// Unified Admin API tokens
 // ---------------------------------------------------------------------------
 #[derive(Deserialize)]
 struct TokenCreateBody {
     name: String,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default)]
+    form_id: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
     expires_days: Option<i64>,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
 }
 
 async fn api_tokens_index(State(ctx): State<AppContext>, jar: CookieJar) -> Result<Response> {
@@ -925,6 +925,9 @@ async fn api_tokens_index(State(ctx): State<AppContext>, jar: CookieJar) -> Resu
     Ok(api_ok(json!({
         "tokens": rows.iter().map(api_tokens::public_json).collect::<Vec<_>>(),
         "available_scopes": api_tokens::ALL_SCOPES,
+        "min_write_ttl_seconds": api_tokens::WRITE_MIN_TTL_SECS,
+        "max_write_ttl_seconds": api_tokens::WRITE_MAX_TTL_SECS,
+        "default_write_ttl_seconds": api_tokens::MANUAL_WRITE_DEFAULT_TTL_SECS,
     })))
 }
 
@@ -940,16 +943,25 @@ async fn api_token_create(
     };
     let (model, raw) = match api_tokens::create(
         &ctx.db,
-        &admin.id,
-        &body.name,
-        &body.scopes,
-        body.expires_days,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: &body.name,
+            requested_scopes: &body.scopes,
+            form_id: body.form_id.as_deref(),
+            group_id: body.group_id.as_deref(),
+            expires_days: body.expires_days,
+            ttl_seconds: body.ttl_seconds,
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
     )
     .await
     {
         Ok(v) => v,
         Err(api_tokens::CreateTokenError::Validation(msg)) => {
             return Ok(api_error(StatusCode::BAD_REQUEST, msg));
+        }
+        Err(api_tokens::CreateTokenError::NotFound(msg)) => {
+            return Ok(api_error(StatusCode::NOT_FOUND, msg));
         }
         Err(api_tokens::CreateTokenError::Internal(err)) => {
             tracing::warn!(error = %err, "create api token failed");
@@ -965,7 +977,10 @@ async fn api_token_create(
         "create",
         "api_token",
         Some(&model.id),
-        Some(&format!("name={}", model.name)),
+        Some(&format!(
+            "name={}, form_id={:?}, group_id={:?}, origin={}",
+            model.name, model.form_id, model.group_id, model.origin
+        )),
     )
     .await;
     Ok(json_response(
@@ -999,143 +1014,6 @@ async fn api_token_revoke(
             Ok(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "吊销 Token 失败",
-            ))
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Short-lived Scoped Submission Admin Tokens (`rform_sub_*`)
-// ---------------------------------------------------------------------------
-#[derive(Deserialize)]
-struct SubmissionTokenCreateBody {
-    name: String,
-    #[serde(default)]
-    form_id: Option<String>,
-    #[serde(default)]
-    group_id: Option<String>,
-    #[serde(default)]
-    scopes: Vec<String>,
-    #[serde(default)]
-    ttl_seconds: Option<i64>,
-}
-
-async fn api_submission_tokens_index(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-) -> Result<Response> {
-    let Some((admin, _session)) = current_admin(&ctx, &jar).await else {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    };
-    let rows = match submission_tokens::list(&ctx.db, &admin.id).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, "list submission admin tokens failed");
-            return Ok(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "读取短期提交凭证失败",
-            ));
-        }
-    };
-    Ok(api_ok(json!({
-        "tokens": rows
-            .iter()
-            .map(submission_tokens::public_json)
-            .collect::<Vec<_>>(),
-        "available_scopes": submission_tokens::ALL_SCOPES,
-        "min_ttl_seconds": submission_tokens::MIN_TTL_SECS,
-        "max_ttl_seconds": submission_tokens::MAX_TTL_SECS,
-        "default_ttl_seconds": submission_tokens::DEFAULT_TTL_SECS,
-    })))
-}
-
-async fn api_submission_token_create(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
-    Json(body): Json<SubmissionTokenCreateBody>,
-) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
-    let (model, raw) = match submission_tokens::create(
-        &ctx.db,
-        &admin.id,
-        &body.name,
-        body.form_id.as_deref(),
-        body.group_id.as_deref(),
-        &body.scopes,
-        body.ttl_seconds,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(submission_tokens::CreateError::Validation(msg)) => {
-            return Ok(api_error(StatusCode::BAD_REQUEST, msg));
-        }
-        Err(submission_tokens::CreateError::NotFound(msg)) => {
-            return Ok(api_error(StatusCode::NOT_FOUND, msg));
-        }
-        Err(submission_tokens::CreateError::Internal(err)) => {
-            tracing::warn!(error = %err, "create submission admin token failed");
-            return Ok(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "创建短期提交凭证失败",
-            ));
-        }
-    };
-    audit(
-        &ctx,
-        &admin.id,
-        "create",
-        "submission_admin_token",
-        Some(&model.id),
-        Some(&format!(
-            "name={}, form_id={:?}, group_id={:?}",
-            model.name, model.form_id, model.group_id
-        )),
-    )
-    .await;
-    Ok(json_response(
-        StatusCode::CREATED,
-        json!({
-            "ok": true,
-            "token": raw,
-            "record": submission_tokens::public_json(&model),
-        }),
-    ))
-}
-
-async fn api_submission_token_revoke(
-    State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
-    match submission_tokens::revoke(&ctx.db, &admin.id, &id).await {
-        Ok(true) => {
-            audit(
-                &ctx,
-                &admin.id,
-                "revoke",
-                "submission_admin_token",
-                Some(&id),
-                None,
-            )
-            .await;
-            Ok(api_ok(json!({ "ok": true })))
-        }
-        Ok(false) => Ok(api_error(StatusCode::NOT_FOUND, "短期提交凭证不存在")),
-        Err(e) => {
-            tracing::warn!(error = %e, "revoke submission admin token failed");
-            Ok(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "吊销短期提交凭证失败",
             ))
         }
     }
@@ -1213,6 +1091,24 @@ async fn api_security_settings_update(
     Ok(api_ok(payload))
 }
 
+pub(crate) async fn login_config_payload(ctx: &AppContext) -> Value {
+    let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    // Public login-config exposes the same public Cap endpoint used by public forms
+    // only when admin login Cap is enabled & configured, and never leaks CAP_SECRET
+    // or raw server-side error details.
+    let cap_endpoint = if status.enabled && status.cap_configured {
+        status.cap_endpoint.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    json!({
+        "cap_enabled": status.enabled,
+        "sitekey": status.sitekey.unwrap_or_default(),
+        "cap_endpoint": cap_endpoint,
+        "cap_configured": status.cap_configured,
+    })
+}
+
 async fn api_login_config(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
@@ -1229,21 +1125,183 @@ async fn api_login_config(
             "请求过于频繁，请稍后再试",
         ));
     }
-    let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
-    // Public login-config exposes the same public Cap endpoint used by public forms
-    // only when admin login Cap is enabled & configured, and never leaks CAP_SECRET
-    // or raw server-side error details.
-    let cap_endpoint = if status.enabled && status.cap_configured {
-        status.cap_endpoint.unwrap_or_default()
-    } else {
-        String::new()
+    Ok(api_ok(login_config_payload(&ctx).await))
+}
+
+/// Shared credential, rate-limit, and Cap verification used by both the
+/// same-origin admin panel login (`POST /api/admin/login`) and the cross-origin
+/// public Bearer token login (`POST /api/auth/token`).
+pub(crate) async fn verify_admin_login_attempt(
+    ctx: &AppContext,
+    ip: &str,
+    raw_email: &str,
+    password: String,
+    challenge_token: Option<&str>,
+    cap_token: Option<&str>,
+    via: &str,
+) -> Result<std::result::Result<admins::Model, Response>> {
+    // Global ceiling: bounds total Argon2 work even when per-IP/account buckets
+    // are bypassed by a distributed attacker.
+    let global_limit = std::env::var("LOGIN_GLOBAL_PER_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(300);
+    if !ratelimit::allow("login:global", global_limit, StdDuration::from_secs(60)) {
+        return Ok(Err(json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "ok": false,
+                "code": "rate_limited",
+                "error": "登录服务繁忙，请稍后再试",
+            }),
+        )));
+    }
+
+    if !ratelimit::allow(&format!("login:ip:{ip}"), 5, StdDuration::from_secs(60)) {
+        return Ok(Err(json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "ok": false,
+                "code": "rate_limited",
+                "error": "登录尝试过于频繁，请稍后再试",
+            }),
+        )));
+    }
+
+    // Verify Cap BEFORE checking admin email or running password verification so a
+    // failed Cap never acts as an account/password oracle and cannot trigger Argon2 DoS.
+    let login_cap_status = system_settings::get_admin_login_cap_status(&ctx.db).await;
+    if login_cap_status.enabled {
+        if !login_cap_status.cap_configured {
+            let detail = login_cap_status
+                .config_error
+                .unwrap_or_else(|| "Cap 服务端未配置 CAP_SITEKEY / CAP_SECRET".to_string());
+            tracing::error!(detail = %detail, via = %via, "admin login Cap is enabled but misconfigured");
+            return Ok(Err(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "code": "captcha_unavailable",
+                    "need_captcha": true,
+                    "error": "管理员登录 Cap 验证已开启，但服务端 Cap 配置异常，请检查服务日志（可通过 ADMIN_LOGIN_CAP_ENABLED=false 或 rform-cli disable-login-cap 恢复）",
+                }),
+            )));
+        }
+        let token = challenge_token.or(cap_token).unwrap_or("").trim();
+        if token.is_empty() {
+            audit(
+                ctx,
+                "anonymous",
+                "login_captcha_failed",
+                "admin",
+                None,
+                Some(&format!("ip={ip}, via={via}")),
+            )
+            .await;
+            return Ok(Err(json_response(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "ok": false,
+                    "code": "captcha_failed",
+                    "need_captcha": true,
+                    "error": "需要验证码",
+                }),
+            )));
+        }
+        match cap::verify_detailed(token).await {
+            cap::CapVerifyResult::Valid => {}
+            cap::CapVerifyResult::Invalid => {
+                audit(
+                    ctx,
+                    "anonymous",
+                    "login_captcha_failed",
+                    "admin",
+                    None,
+                    Some(&format!("ip={ip}, via={via}")),
+                )
+                .await;
+                return Ok(Err(json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({
+                        "ok": false,
+                        "code": "captcha_failed",
+                        "need_captcha": true,
+                        "error": "需要验证码",
+                    }),
+                )));
+            }
+            cap::CapVerifyResult::ServiceUnavailable(reason) => {
+                tracing::error!(reason = %reason, via = %via, "admin login Cap verification service unavailable");
+                return Ok(Err(json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "ok": false,
+                        "code": "captcha_unavailable",
+                        "need_captcha": true,
+                        "error": "Cap 验证服务暂时不可用，请稍后重试（或通过 ADMIN_LOGIN_CAP_ENABLED=false / rform-cli disable-login-cap 恢复）",
+                    }),
+                )));
+            }
+        }
+    }
+
+    let email = raw_email.trim().to_ascii_lowercase();
+    if email.is_empty() || email.len() > 320 || password.len() > 256 {
+        return Ok(Err(json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "ok": false,
+                "code": "invalid_credentials",
+                "error": "邮箱或密码错误",
+            }),
+        )));
+    }
+
+    if !ratelimit::allow(
+        &format!("login:acct:{email}"),
+        10,
+        StdDuration::from_secs(900),
+    ) {
+        return Ok(Err(json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "ok": false,
+                "code": "rate_limited",
+                "error": "该账号登录尝试过多，请稍后再试",
+            }),
+        )));
+    }
+
+    let admin = admins::Entity::find()
+        .filter(admins::Column::Email.eq(&email))
+        .one(&ctx.db)
+        .await?;
+
+    let hash_opt = admin.as_ref().map(|a| a.password_hash.clone());
+    let verified = verify_password_timing_safe(password, hash_opt).await;
+
+    let Some(admin) = admin.filter(|_| verified) else {
+        audit(
+            ctx,
+            "anonymous",
+            "login_failed",
+            "admin",
+            None,
+            Some(&format!("email={email}, ip={ip}, via={via}")),
+        )
+        .await;
+        return Ok(Err(json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "ok": false,
+                "code": "invalid_credentials",
+                "error": "邮箱或密码错误",
+            }),
+        )));
     };
-    Ok(api_ok(json!({
-        "cap_enabled": status.enabled,
-        "sitekey": status.sitekey.unwrap_or_default(),
-        "cap_endpoint": cap_endpoint,
-        "cap_configured": status.cap_configured,
-    })))
+
+    Ok(Ok(admin))
 }
 
 // Auth & Account
@@ -1292,146 +1350,19 @@ async fn api_login(
     }
 
     let ip = ratelimit::client_ip(&headers, remote);
-
-    // Global ceiling: bounds total Argon2 work even when per-IP/account buckets
-    // are bypassed by a distributed attacker.
-    let global_limit = std::env::var("LOGIN_GLOBAL_PER_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(300);
-    if !ratelimit::allow("login:global", global_limit, StdDuration::from_secs(60)) {
-        return Ok(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "登录服务繁忙，请稍后再试",
-        ));
-    }
-
-    if !ratelimit::allow(&format!("login:ip:{ip}"), 5, StdDuration::from_secs(60)) {
-        return Ok(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "登录尝试过于频繁，请稍后再试",
-        ));
-    }
-
-    // Verify Cap BEFORE checking admin email or running password verification so a
-    // failed Cap never acts as an account/password oracle and cannot trigger Argon2 DoS.
-    let login_cap_status = system_settings::get_admin_login_cap_status(&ctx.db).await;
-    if login_cap_status.enabled {
-        if !login_cap_status.cap_configured {
-            let detail = login_cap_status
-                .config_error
-                .unwrap_or_else(|| "Cap 服务端未配置 CAP_SITEKEY / CAP_SECRET".to_string());
-            tracing::error!(detail = %detail, "admin login Cap is enabled but misconfigured");
-            return Ok(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({
-                    "ok": false,
-                    "code": "captcha_unavailable",
-                    "need_captcha": true,
-                    "error": "管理员登录 Cap 验证已开启，但服务端 Cap 配置异常，请检查服务日志（可通过 ADMIN_LOGIN_CAP_ENABLED=false 或 rform-cli disable-login-cap 恢复）",
-                }),
-            ));
-        }
-        let token = body
-            .challenge_token
-            .as_deref()
-            .or(body.cap_token.as_deref())
-            .unwrap_or("")
-            .trim();
-        if token.is_empty() {
-            audit(
-                &ctx,
-                "anonymous",
-                "login_captcha_failed",
-                "admin",
-                None,
-                Some(&format!("ip={ip}")),
-            )
-            .await;
-            return Ok(json_response(
-                StatusCode::FORBIDDEN,
-                json!({
-                    "ok": false,
-                    "code": "captcha_failed",
-                    "need_captcha": true,
-                    "error": "需要验证码",
-                }),
-            ));
-        }
-        match cap::verify_detailed(token).await {
-            cap::CapVerifyResult::Valid => {}
-            cap::CapVerifyResult::Invalid => {
-                audit(
-                    &ctx,
-                    "anonymous",
-                    "login_captcha_failed",
-                    "admin",
-                    None,
-                    Some(&format!("ip={ip}")),
-                )
-                .await;
-                return Ok(json_response(
-                    StatusCode::FORBIDDEN,
-                    json!({
-                        "ok": false,
-                        "code": "captcha_failed",
-                        "need_captcha": true,
-                        "error": "需要验证码",
-                    }),
-                ));
-            }
-            cap::CapVerifyResult::ServiceUnavailable(reason) => {
-                tracing::error!(reason = %reason, "admin login Cap verification service unavailable");
-                return Ok(json_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({
-                        "ok": false,
-                        "code": "captcha_unavailable",
-                        "need_captcha": true,
-                        "error": "Cap 验证服务暂时不可用，请稍后重试（或通过 ADMIN_LOGIN_CAP_ENABLED=false / rform-cli disable-login-cap 恢复）",
-                    }),
-                ));
-            }
-        }
-    }
-
-    let email = body.email.trim().to_ascii_lowercase();
-    let password = body.password;
-    if email.is_empty() || email.len() > 320 || password.len() > 256 {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "邮箱或密码错误"));
-    }
-
-    if !ratelimit::allow(
-        &format!("login:acct:{email}"),
-        10,
-        StdDuration::from_secs(900),
-    ) {
-        return Ok(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "该账号登录尝试过多，请稍后再试",
-        ));
-    }
-
-    let admin = admins::Entity::find()
-        .filter(admins::Column::Email.eq(&email))
-        .one(&ctx.db)
-        .await?;
-
-    let hash_opt = admin.as_ref().map(|a| a.password_hash.clone());
-    let verified = verify_password_timing_safe(password, hash_opt).await;
-
-    let Some(admin) = admin.filter(|_| verified) else {
-        audit(
-            &ctx,
-            "anonymous",
-            "login_failed",
-            "admin",
-            None,
-            Some(&format!("email={email}, ip={ip}")),
-        )
-        .await;
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "邮箱或密码错误"));
+    let admin = match verify_admin_login_attempt(
+        &ctx,
+        &ip,
+        &body.email,
+        body.password,
+        body.challenge_token.as_deref(),
+        body.cap_token.as_deref(),
+        "admin_panel",
+    )
+    .await?
+    {
+        Ok(admin) => admin,
+        Err(resp) => return Ok(resp),
     };
 
     let _ = sessions::Entity::delete_many()
@@ -1511,6 +1442,9 @@ async fn api_logout_all(
         .filter(sessions::Column::AdminId.eq(&admin.id))
         .exec(&ctx.db)
         .await?;
+    if let Err(e) = api_tokens::revoke_login_tokens(&ctx.db, &admin.id).await {
+        tracing::warn!(error = %e, "failed to revoke public login tokens on logout_all");
+    }
     audit(
         &ctx,
         &admin.id,
@@ -1588,6 +1522,9 @@ async fn api_password_update(
         .filter(sessions::Column::Id.ne(&session.id))
         .exec(&ctx.db)
         .await?;
+    if let Err(e) = api_tokens::revoke_login_tokens(&ctx.db, &admin.id).await {
+        tracing::warn!(error = %e, "failed to revoke public login tokens on password change");
+    }
     audit(
         &ctx,
         &admin.id,

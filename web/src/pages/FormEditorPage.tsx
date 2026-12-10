@@ -289,7 +289,7 @@ function FormEditor({ id }: { id: string | undefined }) {
         max_length: clampMaxLength(field.maxLengthText, field.max_length),
         options: parseOptionsText(field.optionsText),
         admin_only: field.admin_only,
-        public: field.admin_only ? false : field.public,
+        public: field.public,
         ...(field.derived ? { derived: field.derived } : {}),
       })),
       settings: {
@@ -535,7 +535,7 @@ function FormEditor({ id }: { id: string | undefined }) {
             <div>
               <h2 className="card-title">字段 Schema</h2>
               <p className="card-desc">
-                仅接收以下白名单字段；勾选「仅管理员」的字段不会暴露在公开表单，仅可在后台补填或通过带权限 Token 读取
+                仅接收以下白名单字段；「仅管理员可写」控制写入权限（不暴露在公开输入表单，仅管理员或后台可写），「公开可见」控制是否在公开结果中展示，两者互相独立
               </p>
             </div>
             <button type="button" className="btn btn-sm" onClick={addField}>
@@ -552,8 +552,8 @@ function FormEditor({ id }: { id: string | undefined }) {
                     <th>显示标签</th>
                     <th className="col-type">类型</th>
                     <th className="col-req">必填</th>
-                    <th className="col-admin">仅管理员</th>
-                    <th className="col-public">在公开结果中显示</th>
+                    <th className="col-admin">仅管理员可写</th>
+                    <th className="col-public">公开可见</th>
                     <th className="col-maxlen">最大长度</th>
                     <th>下拉选项（逗号分隔）</th>
                     <th className="col-row-ops">操作</th>
@@ -621,32 +621,19 @@ function FormEditor({ id }: { id: string | undefined }) {
                           type="checkbox"
                           checked={field.admin_only}
                           disabled={Boolean(field.derived)}
-                          aria-label={`字段 ${field.name || '(未命名)'} 仅管理员`}
-                          onChange={(e) => {
-                            const adminOnly = e.target.checked;
-                            // Admin-only fields are always excluded from public
-                            // results, so clear the public flag when enabling it.
-                            updateField(
-                              index,
-                              adminOnly
-                                ? { admin_only: true, public: false }
-                                : { admin_only: false }
-                            );
-                          }}
-                          title="公开提交不接受此字段；管理员可在提交详情补填"
+                          aria-label={`字段 ${field.name || '(未命名)'} 仅管理员可写`}
+                          onChange={(e) =>
+                            updateField(index, { admin_only: e.target.checked })
+                          }
+                          title="仅管理员（含带写权限 Token 或后台）可写入；匿名提交会被剥离或拒绝，不影响是否公开展示"
                         />
                       </td>
                       <td className="col-public">
                         <input
                           type="checkbox"
-                          checked={!field.admin_only && field.public}
-                          disabled={field.admin_only}
+                          checked={field.public}
                           aria-label={`在公开结果中显示字段 ${field.name || '(未命名)'}`}
-                          title={
-                            field.admin_only
-                              ? '仅管理员字段不会出现在公开结果中'
-                              : '勾选后该字段会出现在匿名公开结果接口中'
-                          }
+                          title="勾选后该字段会出现在公开结果、作者本人列表与事件公开快照中（与仅管理员可写独立）"
                           onChange={(e) => updateField(index, { public: e.target.checked })}
                         />
                       </td>
@@ -938,7 +925,7 @@ function FormEditor({ id }: { id: string | undefined }) {
               )}
 
               {publicResults &&
-                !fields.some((f) => !f.admin_only && f.public && f.name.trim().length > 0) && (
+                !fields.some((f) => f.public && f.name.trim().length > 0) && (
                   <div className="field field-full">
                     <div className="alert alert-warn">
                       <AlertTriangle size={16} />
@@ -1012,7 +999,7 @@ function FormEditor({ id }: { id: string | undefined }) {
                   <option value="reject">直接返回 403 拒绝（reject）</option>
                 </select>
                 <span className="field-hint">
-                  仅持有有效短期管理员提交凭证（rform_sub_*）的请求允许写入 admin_only 字段。
+                  仅持有有效且具备 <code>submissions:admin_fields</code> 权限的管理员 Bearer 凭证才允许写入 admin_only 字段。
                 </span>
               </div>
               <div className="field">

@@ -1660,10 +1660,10 @@ fn filter_submission_payload(
                     continue;
                 }
             }
-            let permitted = if field.admin_only {
-                allow_admin
-            } else if field.public {
+            let permitted = if field.public {
                 true
+            } else if field.admin_only {
+                allow_admin
             } else {
                 allow_private
             };

@@ -20,6 +20,7 @@ mod m20261209_000014_form_group_apply_index;
 mod m20261209_000015_audit_indexes;
 mod m20261210_000016_webhooks_and_lifecycle;
 mod m20261210_000017_pre_hooks_and_auth;
+mod m20261210_000018_unify_admin_tokens;
 
 pub struct Migrator;
 
@@ -44,6 +45,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261209_000015_audit_indexes::Migration),
             Box::new(m20261210_000016_webhooks_and_lifecycle::Migration),
             Box::new(m20261210_000017_pre_hooks_and_auth::Migration),
+            Box::new(m20261210_000018_unify_admin_tokens::Migration),
         ]
     }
 }

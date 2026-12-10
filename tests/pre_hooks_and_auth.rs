@@ -14,8 +14,8 @@ use loco_rs::environment::Environment;
 use migration::{Migrator, MigratorTrait};
 use rform::app::App;
 use rform::models::{
-    admins, email_outbox, form_groups, forms, pre_hook_runs, submission_admin_tokens,
-    submission_events, submissions, webhook_actions, webhook_deliveries, webhook_endpoints,
+    admin_api_tokens, admins, email_outbox, form_groups, forms, pre_hook_runs, submission_events,
+    submissions, webhook_actions, webhook_deliveries, webhook_endpoints,
 };
 use rform::services::auth::hash_password_async;
 use rform::services::sanitize::{self, SanitizeProfileConfig};
@@ -24,7 +24,7 @@ use rform::services::settings::FormSettings;
 use rform::services::webhooks::{
     self, ActionInput, EndpointInput, PreHookOutcome, SubmitAuthContext,
 };
-use rform::services::{events, submission_tokens, system_settings};
+use rform::services::{api_tokens, events, system_settings};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Database, DatabaseConnection, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, Set,
@@ -1171,22 +1171,26 @@ async fn submission_admin_tokens_enforce_scope_expiry_revocation_and_never_unloc
     )
     .await;
 
-    // Issue group-scoped token with admin_submit + admin_fields
-    let (tok_model, raw_token) = submission_tokens::create(
+    // Issue group-scoped unified token with admin_submit + admin_fields
+    let (tok_model, raw_token) = api_tokens::create(
         &db,
-        &admin.id,
-        "group-admin-submit",
-        None,
-        Some(&grp.id),
-        &[
-            submission_tokens::SCOPE_ADMIN_SUBMIT.to_string(),
-            submission_tokens::SCOPE_ADMIN_FIELDS.to_string(),
-        ],
-        Some(3600),
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "group-admin-submit",
+            requested_scopes: &[
+                api_tokens::SCOPE_SUBMISSIONS_ADMIN_SUBMIT.to_string(),
+                api_tokens::SCOPE_SUBMISSIONS_ADMIN_FIELDS.to_string(),
+            ],
+            form_id: None,
+            group_id: Some(&grp.id),
+            expires_days: None,
+            ttl_seconds: Some(3600),
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
     )
     .await
     .unwrap();
-    assert!(raw_token.starts_with(submission_tokens::TOKEN_PREFIX));
+    assert!(raw_token.starts_with(api_tokens::MANUAL_TOKEN_PREFIX));
     // Server only stores SHA-256 hash, never plaintext
     assert_ne!(tok_model.token_hash, raw_token);
 
@@ -1259,8 +1263,8 @@ async fn submission_admin_tokens_enforce_scope_expiry_revocation_and_never_unloc
     assert_eq!(r_admin_cookie.status(), StatusCode::UNAUTHORIZED);
 
     // 6. Expired token returns clear 401 admin_token_expired!
-    let mut active_tok: submission_admin_tokens::ActiveModel = tok_model.clone().into();
-    active_tok.expires_at = Set(Utc::now() - ChronoDuration::seconds(10));
+    let mut active_tok: admin_api_tokens::ActiveModel = tok_model.clone().into();
+    active_tok.expires_at = Set(Some(Utc::now() - ChronoDuration::seconds(10)));
     active_tok.update(&db).await.unwrap();
     let r_expired = client
         .post(format!("{base_url}/api/forms/{}/submit", form_in_grp.slug))
@@ -1274,25 +1278,29 @@ async fn submission_admin_tokens_enforce_scope_expiry_revocation_and_never_unloc
     assert_eq!(exp_body["code"], json!("admin_token_expired"));
 
     // 7. Revoked token rejected as invalid!
-    let (_, raw_token_2) = submission_tokens::create(
+    let (_, raw_token_2) = api_tokens::create(
         &db,
-        &admin.id,
-        "to-revoke",
-        Some(&form_in_grp.id),
-        None,
-        &[submission_tokens::SCOPE_ADMIN_SUBMIT.to_string()],
-        Some(600),
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "to-revoke",
+            requested_scopes: &[api_tokens::SCOPE_SUBMISSIONS_ADMIN_SUBMIT.to_string()],
+            form_id: Some(&form_in_grp.id),
+            group_id: None,
+            expires_days: None,
+            ttl_seconds: Some(600),
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
     )
     .await
     .unwrap();
-    let list = submission_tokens::list(&db, &admin.id).await.unwrap();
+    let list = api_tokens::list(&db, &admin.id).await.unwrap();
     let revoke_id = list
         .iter()
         .find(|t| t.name == "to-revoke")
         .unwrap()
         .id
         .clone();
-    assert!(submission_tokens::revoke(&db, &admin.id, &revoke_id)
+    assert!(api_tokens::revoke(&db, &admin.id, &revoke_id)
         .await
         .unwrap());
     let r_revoked = client
@@ -1558,4 +1566,668 @@ async fn admin_login_cap_verified_before_password_handles_outage_and_supports_re
     std::env::remove_var("ADMIN_LOGIN_CAP_ENABLED");
     handle.abort();
     cap_srv.abort();
+}
+
+#[tokio::test]
+async fn admin_only_field_visibility_depends_solely_on_public_flag() {
+    let _guard = ENV_LOCK.lock().await;
+    let (db, base_url, handle) = boot_app_server().await;
+    let now = Utc::now();
+
+    let pw_hash = hash_password_async("vis-admin-password-123".to_string())
+        .await
+        .unwrap();
+    let admin = admins::Model {
+        id: Uuid::new_v4().to_string(),
+        email: "vis-admin@example.com".to_string(),
+        password_hash: pw_hash,
+        created_at: now,
+    };
+    admins::Entity::insert(admins::ActiveModel::from(admin.clone()))
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let form_schema = json!({
+        "fields": [
+            { "name": "nick", "type": "text", "required": true, "max_length": 64, "public": true, "admin_only": false },
+            { "name": "email", "type": "email", "required": false, "max_length": 200, "public": false, "admin_only": false },
+            { "name": "badge", "type": "text", "required": false, "max_length": 50, "public": true, "admin_only": true },
+            { "name": "internal_note", "type": "text", "required": false, "max_length": 200, "public": false, "admin_only": true }
+        ]
+    });
+
+    let mut settings = FormSettings {
+        public_results: true,
+        admin_only_policy: "reject".into(),
+        ..Default::default()
+    };
+    settings
+        .statuses
+        .push(rform::services::settings::StatusDefinition {
+            key: "approved".into(),
+            label: "已通过".into(),
+            public_read: true,
+            author_read: true,
+            admin_read: true,
+            webhook_read: true,
+        });
+
+    let form = insert_form(&db, "vis-form", None, form_schema, settings).await;
+
+    let (_, raw_token) = api_tokens::create(
+        &db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "vis-full-token",
+            requested_scopes: &[
+                api_tokens::SCOPE_RESULTS_READ.to_string(),
+                api_tokens::SCOPE_RESULTS_ADMIN_FIELDS.to_string(),
+                api_tokens::SCOPE_SUBMISSIONS_ADMIN_SUBMIT.to_string(),
+                api_tokens::SCOPE_SUBMISSIONS_ADMIN_FIELDS.to_string(),
+            ],
+            form_id: Some(&form.id),
+            group_id: None,
+            expires_days: None,
+            ttl_seconds: Some(3600),
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let guest_hex = "a".repeat(64);
+
+    // 1. Public input schema (`GET /api/forms/{slug}`) still hides admin_only fields from input form.
+    let meta: Value = client
+        .get(format!("{base_url}/api/forms/vis-form"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let meta_names: Vec<&str> = meta["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(meta_names.contains(&"nick"));
+    assert!(!meta_names.contains(&"badge"));
+    assert!(!meta_names.contains(&"internal_note"));
+
+    // 2. Anonymous caller STILL cannot write `badge` (`admin_only: true, public: true`) -> 403.
+    let spoof = client
+        .post(format!("{base_url}/api/forms/vis-form/submit"))
+        .json(&json!({ "nick": "Spoofer", "badge": "Owner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin submits with both `badge` (admin_only+public) and `internal_note` (admin_only+private).
+    let ok_resp = client
+        .post(format!("{base_url}/api/forms/vis-form/submit"))
+        .bearer_auth(&raw_token)
+        .header("x-submitter-token", &guest_hex)
+        .json(&json!({
+            "nick": "Blogger",
+            "email": "blogger@example.com",
+            "badge": "Admin",
+            "internal_note": "top-secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let sub_id = ok_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify event public_payload exposes `badge` (public=true) but hides `internal_note` and `email`.
+    let ev = submission_events::Entity::find()
+        .filter(submission_events::Column::SubmissionId.eq(&sub_id))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let pub_payload = &ev.payload["data"]["snapshot"]["public_payload"];
+    assert_eq!(pub_payload["nick"], json!("Blogger"));
+    assert_eq!(pub_payload["badge"], json!("Admin"));
+    assert!(pub_payload.get("internal_note").is_none());
+    assert!(pub_payload.get("email").is_none());
+
+    // Mark submission as approved so anonymous `/results` can see it.
+    let sub_model = submissions::Entity::find_by_id(sub_id.clone())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: submissions::ActiveModel = sub_model.into();
+    active.status = Set("approved".to_string());
+    active.update(&db).await.unwrap();
+
+    // 4. Anonymous `/results` sees `nick` and `badge`, hides `email` and `internal_note`.
+    let anon_results: Value = client
+        .get(format!("{base_url}/api/forms/vis-form/results"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let anon_fields = &anon_results["results"][0]["fields"];
+    assert_eq!(anon_fields["nick"], json!("Blogger"));
+    assert_eq!(anon_fields["badge"], json!("Admin"));
+    assert!(anon_fields.get("email").is_none());
+    assert!(anon_fields.get("internal_note").is_none());
+
+    // 5. Author `/submissions/mine` sees `nick`, `email`, and `badge`, still hides `internal_note`.
+    let mine_res: Value = client
+        .get(format!("{base_url}/api/forms/vis-form/submissions/mine"))
+        .header("x-submitter-token", &guest_hex)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mine_fields = &mine_res["submissions"][0]["fields"];
+    assert_eq!(mine_fields["nick"], json!("Blogger"));
+    assert_eq!(mine_fields["email"], json!("blogger@example.com"));
+    assert_eq!(mine_fields["badge"], json!("Admin"));
+    assert!(mine_fields.get("internal_note").is_none());
+
+    // 6. Admin `/results` with `results:admin_fields` sees all 4 fields.
+    let admin_results: Value = client
+        .get(format!("{base_url}/api/forms/vis-form/results"))
+        .bearer_auth(&raw_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_fields = &admin_results["results"][0]["fields"];
+    assert_eq!(admin_fields["nick"], json!("Blogger"));
+    assert_eq!(admin_fields["email"], json!("blogger@example.com"));
+    assert_eq!(admin_fields["badge"], json!("Admin"));
+    assert_eq!(admin_fields["internal_note"], json!("top-secret"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn unified_public_admin_auth_full_comment_lifecycle_and_revocation() {
+    let _guard = ENV_LOCK.lock().await;
+    std::env::set_var("CORS_ALLOW_ORIGINS", "https://blog.example.com");
+    std::env::set_var("TRUST_PROXY", "true");
+    let test_ip = "198.51.100.42";
+
+    let (db, base_url, handle) = boot_app_server().await;
+    let now = Utc::now();
+
+    let pw_hash = hash_password_async("blog-admin-secret-999".to_string())
+        .await
+        .unwrap();
+    let admin = admins::Model {
+        id: Uuid::new_v4().to_string(),
+        email: "blog-admin@example.com".to_string(),
+        password_hash: pw_hash,
+        created_at: now,
+    };
+    admins::Entity::insert(admins::ActiveModel::from(admin.clone()))
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let blog_grp = form_groups::Model {
+        id: Uuid::new_v4().to_string(),
+        slug: "blog-comments".into(),
+        name: "Blog Comments".into(),
+        template: json!({}),
+        template_version: 1,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+    };
+    let other_grp = form_groups::Model {
+        id: Uuid::new_v4().to_string(),
+        slug: "other-group".into(),
+        name: "Other Group".into(),
+        template: json!({}),
+        template_version: 1,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+    };
+    form_groups::Entity::insert(form_groups::ActiveModel::from(blog_grp.clone()))
+        .exec(&db)
+        .await
+        .unwrap();
+    form_groups::Entity::insert(form_groups::ActiveModel::from(other_grp.clone()))
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let comment_schema = json!({
+        "fields": [
+            { "name": "nick", "type": "text", "required": true, "max_length": 64, "public": true, "admin_only": false },
+            { "name": "email", "type": "email", "required": false, "max_length": 200, "public": false, "admin_only": false },
+            { "name": "content", "type": "html", "required": true, "max_length": 2000, "public": true, "admin_only": false },
+            { "name": "is_admin", "type": "text", "required": false, "max_length": 10, "public": true, "admin_only": true }
+        ]
+    });
+    let mut settings = FormSettings {
+        public_results: true,
+        admin_only_policy: "reject".into(),
+        ..Default::default()
+    };
+    settings
+        .statuses
+        .push(rform::services::settings::StatusDefinition {
+            key: "approved".into(),
+            label: "已通过".into(),
+            public_read: true,
+            author_read: true,
+            admin_read: true,
+            webhook_read: true,
+        });
+    let post_form = insert_form(
+        &db,
+        "post-hello",
+        Some(&blog_grp.id),
+        comment_schema.clone(),
+        settings.clone(),
+    )
+    .await;
+    let other_form = insert_form(
+        &db,
+        "other-post",
+        Some(&other_grp.id),
+        comment_schema,
+        settings,
+    )
+    .await;
+
+    // Event webhook: auto-approve whenever event.data.actor.type == "admin"
+    let mut ep_input = EndpointInput {
+        name: "auto-approve-admin".into(),
+        form_id: None,
+        group_id: Some(blog_grp.id.clone()),
+        phase: webhooks::PHASE_EVENT.into(),
+        position: 0,
+        event_types: vec![events::EVENT_SUBMISSION_CREATED.into()],
+        filters: json!({}),
+        permissions: vec![],
+        enabled: true,
+        max_attempts: 1,
+        backoff_secs: 30,
+        timeout_ms: 3000,
+        allow_self_events: false,
+        secret: None,
+        actions: vec![
+            ActionInput {
+                action_type: "condition".into(),
+                config: json!({
+                    "path": "event.data.actor.type",
+                    "op": "equals",
+                    "value": "admin",
+                    "on_false": "stop"
+                }),
+                enabled: true,
+            },
+            ActionInput {
+                action_type: "set_status".into(),
+                config: json!({ "status": "approved" }),
+                enabled: true,
+            },
+        ],
+    };
+    webhooks::validate_endpoint_input(&mut ep_input).unwrap();
+    let ep_id = Uuid::new_v4().to_string();
+    webhook_endpoints::Entity::insert(webhook_endpoints::ActiveModel::from(
+        webhook_endpoints::Model {
+            id: ep_id.clone(),
+            name: ep_input.name,
+            form_id: ep_input.form_id,
+            group_id: ep_input.group_id,
+            phase: ep_input.phase,
+            position: ep_input.position,
+            event_types: json!(ep_input.event_types),
+            filters: ep_input.filters,
+            secret: ep_input.secret,
+            previous_secret: None,
+            secret_rotated_at: None,
+            permissions: json!(ep_input.permissions),
+            enabled: ep_input.enabled,
+            circuit_broken_at: None,
+            max_attempts: ep_input.max_attempts,
+            backoff_secs: ep_input.backoff_secs,
+            timeout_ms: ep_input.timeout_ms,
+            allow_self_events: ep_input.allow_self_events,
+            created_at: now,
+            updated_at: now,
+        },
+    ))
+    .exec(&db)
+    .await
+    .unwrap();
+    for (idx, act) in ep_input.actions.into_iter().enumerate() {
+        webhook_actions::Entity::insert(webhook_actions::ActiveModel::from(
+            webhook_actions::Model {
+                id: Uuid::new_v4().to_string(),
+                endpoint_id: ep_id.clone(),
+                position: idx as i32,
+                action_type: act.action_type,
+                config: act.config,
+                enabled: act.enabled,
+                created_at: now,
+                updated_at: now,
+            },
+        ))
+        .exec(&db)
+        .await
+        .unwrap();
+    }
+
+    let client = reqwest::Client::new();
+
+    // 1. GET /api/auth/config respects CORS allowlist
+    let cfg_allowed = client
+        .get(format!("{base_url}/api/auth/config"))
+        .header("origin", "https://blog.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_allowed.status(), StatusCode::OK);
+    assert_eq!(
+        cfg_allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://blog.example.com")
+    );
+    let cfg_denied = client
+        .get(format!("{base_url}/api/auth/config"))
+        .header("origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(cfg_denied
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+
+    // 1b. Non-JSON Content-Type on /api/auth/token is rejected with 415 BEFORE rate limiting (forces CORS preflight)
+    let r_plain = client
+        .post(format!("{base_url}/api/auth/token"))
+        .header("content-type", "text/plain")
+        .header("x-forwarded-for", test_ip)
+        .body(r#"{"email":"blog-admin@example.com","password":"x","group":"blog-comments"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_plain.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // 2. Wrong password returns 401 BEFORE resolving nonexistent group (no enumeration)
+    let r_bad_pw = client
+        .post(format!("{base_url}/api/auth/token"))
+        .header("origin", "https://blog.example.com")
+        .header("x-forwarded-for", test_ip)
+        .json(&json!({
+            "email": "blog-admin@example.com",
+            "password": "wrong-password-123",
+            "group": "does-not-exist"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_pw.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r_bad_pw
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://blog.example.com")
+    );
+
+    // 3. Valid public login issues ONE unified token scoped to `blog-comments`
+    let r_login = client
+        .post(format!("{base_url}/api/auth/token"))
+        .header("origin", "https://blog.example.com")
+        .header("x-forwarded-for", test_ip)
+        .json(&json!({
+            "email": "blog-admin@example.com",
+            "password": "blog-admin-secret-999",
+            "group": "blog-comments"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_login.status(), StatusCode::OK);
+    assert_eq!(
+        r_login
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let login_body: Value = r_login.json().await.unwrap();
+    let unified_token = login_body["token"].as_str().unwrap().to_string();
+    assert!(unified_token.starts_with(api_tokens::LOGIN_TOKEN_PREFIX));
+    assert_eq!(login_body["scope_target"]["slug"], json!("blog-comments"));
+    assert_eq!(login_body["admin"]["is_admin"], json!(true));
+
+    // 4. GET /api/auth/status verifies validity & scope
+    let st_anon: Value = client
+        .get(format!("{base_url}/api/auth/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_anon["authenticated"], json!(false));
+
+    let st_in_scope: Value = client
+        .get(format!("{base_url}/api/auth/status?group=blog-comments"))
+        .bearer_auth(&unified_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_in_scope["authenticated"], json!(true));
+    assert_eq!(st_in_scope["is_admin"], json!(true));
+    assert_eq!(st_in_scope["in_scope"], json!(true));
+
+    let st_out_scope: Value = client
+        .get(format!("{base_url}/api/auth/status?group=other-group"))
+        .bearer_auth(&unified_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_out_scope["authenticated"], json!(true));
+    assert_eq!(st_out_scope["in_scope"], json!(false));
+
+    // 5. Same unified token reads pending submissions on `/results` AND submits with `admin_only` field!
+    let guest_submit = client
+        .post(format!("{base_url}/api/forms/{}/submit", post_form.slug))
+        .json(&json!({
+            "nick": "Reader",
+            "email": "reader@example.com",
+            "content": "<p>Pending comment</p>"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_submit.status(), StatusCode::OK);
+
+    let admin_read: Value = client
+        .get(format!("{base_url}/api/forms/{}/results", post_form.slug))
+        .bearer_auth(&unified_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_read["authenticated"], json!(true));
+    assert_eq!(admin_read["restricted_fields"], json!(true));
+    assert_eq!(admin_read["results"].as_array().unwrap().len(), 1);
+    assert_eq!(admin_read["results"][0]["status"], json!("new"));
+    assert_eq!(
+        admin_read["results"][0]["fields"]["email"],
+        json!("reader@example.com")
+    );
+
+    let admin_submit = client
+        .post(format!("{base_url}/api/forms/{}/submit", post_form.slug))
+        .bearer_auth(&unified_token)
+        .json(&json!({
+            "nick": "Blogger",
+            "email": "blog-admin@example.com",
+            "content": "<p>Official reply</p>",
+            "is_admin": "true"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_submit.status(), StatusCode::OK);
+    let admin_sub_id = admin_submit.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Run event webhook worker tick: admin comment auto-approved via event.data.actor.type == "admin"
+    webhooks::process_all_due_once(&db, None).await.unwrap();
+
+    let approved_admin_sub = submissions::Entity::find_by_id(admin_sub_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(approved_admin_sub.status, "approved");
+    assert_eq!(approved_admin_sub.payload["is_admin"], json!("true"));
+
+    // Anonymous `/results` now sees the approved admin reply INCLUDING `is_admin: "true"`,
+    // while the reader's pending comment remains hidden!
+    let anon_after: Value = client
+        .get(format!("{base_url}/api/forms/{}/results", post_form.slug))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let anon_list = anon_after["results"].as_array().unwrap();
+    assert_eq!(anon_list.len(), 1);
+    assert_eq!(anon_list[0]["fields"]["nick"], json!("Blogger"));
+    assert_eq!(anon_list[0]["fields"]["is_admin"], json!("true"));
+    assert!(anon_list[0]["fields"].get("email").is_none());
+
+    // 6. Cross-group isolation: same token CANNOT read or submit to `other_form` -> 403!
+    let cross_read = client
+        .get(format!("{base_url}/api/forms/{}/results", other_form.slug))
+        .bearer_auth(&unified_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_read.status(), StatusCode::FORBIDDEN);
+    let cross_submit = client
+        .post(format!("{base_url}/api/forms/{}/submit", other_form.slug))
+        .bearer_auth(&unified_token)
+        .json(&json!({ "nick": "Blogger", "content": "<p>cross</p>" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_submit.status(), StatusCode::FORBIDDEN);
+
+    // 7. Public login token NEVER accesses `/api/admin/*`
+    let admin_me = client
+        .get(format!("{base_url}/api/admin/me"))
+        .bearer_auth(&unified_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_me.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. POST /api/auth/logout immediately revokes token
+    let r_logout = client
+        .post(format!("{base_url}/api/auth/logout"))
+        .bearer_auth(&unified_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_logout.status(), StatusCode::OK);
+    let st_after_logout = client
+        .get(format!("{base_url}/api/auth/status"))
+        .bearer_auth(&unified_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    // 9. `revoke_login_tokens` revokes `origin = "login"` tokens while preserving manual PATs
+    let (_, manual_pat) = api_tokens::create(
+        &db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "manual-ro-pat",
+            requested_scopes: &[api_tokens::SCOPE_RESULTS_READ.to_string()],
+            form_id: None,
+            group_id: None,
+            expires_days: Some(30),
+            ttl_seconds: None,
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
+    )
+    .await
+    .unwrap();
+    let r_login_2: Value = client
+        .post(format!("{base_url}/api/auth/token"))
+        .header("x-forwarded-for", test_ip)
+        .json(&json!({
+            "email": "blog-admin@example.com",
+            "password": "blog-admin-secret-999",
+            "group": "blog-comments"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let login_tok_2 = r_login_2["token"].as_str().unwrap().to_string();
+
+    let revoked_count = api_tokens::revoke_login_tokens(&db, &admin.id)
+        .await
+        .unwrap();
+    assert_eq!(revoked_count, 1);
+    let st_revoked = client
+        .get(format!("{base_url}/api/auth/status"))
+        .bearer_auth(&login_tok_2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_revoked.status(), StatusCode::UNAUTHORIZED);
+    let st_pat_alive = client
+        .get(format!("{base_url}/api/auth/status"))
+        .bearer_auth(&manual_pat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_pat_alive.status(), StatusCode::OK);
+
+    std::env::remove_var("TRUST_PROXY");
+    std::env::remove_var("CORS_ALLOW_ORIGINS");
+    handle.abort();
 }

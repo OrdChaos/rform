@@ -72,16 +72,16 @@ impl EventActor {
 }
 
 /// Safe public-only snapshot included inside event envelopes.
-/// Private and admin-only fields are NEVER placed in the generic event
-/// snapshot; webhooks that need them must explicitly request `read_submission`
-/// with the appropriate endpoint permissions.
+/// Non-public fields are NEVER placed in the generic event snapshot; webhooks
+/// that need them must explicitly request `read_submission` with the
+/// appropriate endpoint permissions.
 pub fn build_safe_snapshot(form: &forms::Model, submission: &submissions::Model) -> Value {
     let parsed_schema = schema::parse_schema(&form.schema).ok();
     let payload_map = submission.payload.as_object();
     let mut public_payload = Map::new();
     if let (Some(parsed), Some(map)) = (parsed_schema.as_ref(), payload_map) {
         for field in &parsed.fields {
-            if field.admin_only || !field.public {
+            if !field.public {
                 continue;
             }
             if field.derived.is_some() {
