@@ -2477,8 +2477,8 @@ async fn admin_scope_token_can_access_matching_admin_api() {
         .unwrap();
     assert_eq!(substring_attack.status(), StatusCode::FORBIDDEN);
 
-    // 5. Admin write tokens CANNOT be permanent (must specify finite expiration <= 365 days)
-    assert!(api_tokens::create(
+    // 5. Admin write tokens may be explicitly permanent.
+    let (permanent_admin_write, _) = api_tokens::create(
         &db,
         api_tokens::CreateTokenInput {
             admin_id: &admin.id,
@@ -2495,7 +2495,8 @@ async fn admin_scope_token_can_access_matching_admin_api() {
         },
     )
     .await
-    .is_err());
+    .unwrap();
+    assert!(permanent_admin_write.expires_at.is_none());
 
     // 6. Admin-scoped tokens cannot be used on public `/api/auth/status` or revoked via `/api/auth/logout`
     let pub_status = client

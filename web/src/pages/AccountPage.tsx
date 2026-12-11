@@ -86,11 +86,6 @@ export function AccountPage() {
     if (hasAdminScopes && scopeKind !== 'global') setScopeKind('global');
   }, [hasAdminScopes, scopeKind]);
 
-  useEffect(() => {
-    if (hasAdminWriteScope && expiresDays === '') {
-      setExpiresDays('90');
-    }
-  }, [hasAdminWriteScope, expiresDays]);
 
   // Write scopes must always bind to a single form or form group.
   useEffect(() => {
@@ -227,14 +222,11 @@ export function AccountPage() {
     setTokenError('');
     const parsedDays = !hasWriteScope && expiresDays !== '' ? Number(expiresDays) : null;
     const parsedTtl = hasWriteScope ? Number(ttlSeconds) || 3600 : null;
-    if (
-      !hasWriteScope &&
-      parsedDays === null &&
-      !window.confirm(
-        '该只读 Token 将永不过期。一旦泄露会长期有效，且无法自动失效。确定继续创建吗？'
-      )
-    ) {
-      return;
+    if (!hasWriteScope && parsedDays === null) {
+      const message = hasAdminWriteScope
+        ? '该管理员写权限 Token 将永久有效。泄露后可直接修改表单和管理数据，且不会自动失效。确定继续创建吗？'
+        : '该只读 Token 将永不过期。一旦泄露会长期有效，且无法自动失效。确定继续创建吗？';
+      if (!window.confirm(message)) return;
     }
     setTokenBusy(true);
     try {
@@ -571,7 +563,7 @@ export function AccountPage() {
               ) : (
                 <div className="field">
                   <label htmlFor="token-expires">
-                    {hasAdminWriteScope ? '有效期（含管理员写入权限最长 365 天）' : '有效期'}
+                    {hasAdminWriteScope ? '有效期（管理员写入最长 365 天，可选永久）' : '有效期'}
                   </label>
                   <select
                     id="token-expires"
@@ -582,7 +574,7 @@ export function AccountPage() {
                     <option value="30">30 天</option>
                     <option value="90">90 天（推荐）</option>
                     <option value="365">365 天</option>
-                    {!hasAdminWriteScope && <option value="">永不过期</option>}
+                    <option value="">永不过期</option>
                   </select>
                 </div>
               )}
@@ -697,15 +689,17 @@ export function AccountPage() {
                 </div>
                 {hasAdminScopes && (
                   <span className="field-hint">
-                    管理员权限为全局权限，不能绑定单个表单或表单组；写权限会自动勾选对应读权限且禁止永不过期。所有 API Token 均禁止执行 Token 管理、密码/会话或安全设置修改操作。
+                    管理员权限为全局权限，不能绑定单个表单或表单组；写权限会自动勾选对应读权限；可选择永久有效，但泄露后风险极高。所有 API Token 均禁止执行 Token 管理、密码/会话或安全设置修改操作。
                   </span>
                 )}
               </div>
             </div>
 
-            {!hasWriteScope && !hasAdminWriteScope && expiresDays === '' && (
+            {!hasWriteScope && expiresDays === '' && (
               <div className="alert alert-warn" role="alert">
-                你选择了「永不过期」：该 Token 一旦泄露将长期有效，请仅在受控环境使用，并在泄露时手动吊销。
+                {hasAdminWriteScope
+                  ? '你选择了永久管理员写权限：该 Token 泄露后可直接修改表单和管理数据，风险极高。请仅在受控环境使用。'
+                  : '你选择了「永不过期」：该 Token 一旦泄露将长期有效，请仅在受控环境使用，并在泄露时手动吊销。'}
               </div>
             )}
 

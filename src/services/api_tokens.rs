@@ -104,7 +104,7 @@ pub const WRITE_MIN_TTL_SECS: i64 = 60;
 pub const WRITE_MAX_TTL_SECS: i64 = 86_400; // 24 hours max for public write/login tokens
 pub const MANUAL_WRITE_DEFAULT_TTL_SECS: i64 = 3_600; // 1 hour default for manual public write tokens
 pub const LOGIN_DEFAULT_TTL_SECS: i64 = 86_400; // 24 hours default for public login tokens
-pub const ADMIN_WRITE_MAX_DAYS: i64 = 365; // 1 year max for admin:*:write tokens (never permanent)
+pub const ADMIN_WRITE_MAX_DAYS: i64 = 365; // 1 year max for finite admin:*:write tokens; explicit permanent is allowed
 
 pub const MAX_ACTIVE_MANUAL_TOKENS_PER_ADMIN: u64 = 50;
 pub const MAX_ACTIVE_LOGIN_TOKENS_PER_ADMIN: usize = 25;
@@ -293,9 +293,8 @@ pub fn resolve_expiration(
             }
             return Ok(Some(Duration::days(days)));
         }
-        return Err(format!(
-            "含管理员写入权限的凭证必须设置有限有效期（1 至 {ADMIN_WRITE_MAX_DAYS} 天），禁止永不过期"
-        ));
+        // No expires_days/ttl_seconds means an explicit permanent admin token.
+        return Ok(None);
     }
 
     if let Some(ttl) = ttl_seconds {
@@ -709,8 +708,11 @@ mod tests {
             resolve_expiration(true, false, ORIGIN_MANUAL, Some(1), None).unwrap(),
             Some(Duration::seconds(86_400))
         );
-        // Admin write requires finite expiration (1..=365 days), never permanent
-        assert!(resolve_expiration(false, true, ORIGIN_MANUAL, None, None).is_err());
+        // Admin write can be finite (1..=365 days) or explicit permanent
+        assert_eq!(
+            resolve_expiration(false, true, ORIGIN_MANUAL, None, None).unwrap(),
+            None
+        );
         assert!(resolve_expiration(false, true, ORIGIN_MANUAL, Some(366), None).is_err());
         assert_eq!(
             resolve_expiration(false, true, ORIGIN_MANUAL, Some(90), None).unwrap(),
