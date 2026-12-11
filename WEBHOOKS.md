@@ -136,7 +136,7 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 | `archive` | *(无)* | 归档目标提交 |
 | `delete` | `submissions:delete` | 对当前提交执行软删除（绝不直接物理删除） |
 | `http_request` | *(无)* | 向外部 HTTPS 服务发送 JSON 请求（支持自定义 `method`/`headers`/`body` 模板、响应 JSON 解析到 `<as>.json`、SSRF 防护与 HMAC 签名） |
-| `signed_http_request` | *(无)* | 通用签名 HTTP：支持 `body_type: json\|form\|raw`、`query`、`generic_hmac` / `aliyun_rpc` signer，签名凭据仅允许 `env:` / `file:` 引用；仍受 SSRF 与主机白名单保护 |
+| `signed_http_request` | *(无)* | 通用签名 HTTP：支持 `body_type: json\|form\|raw`（`form` 支持对象自动安全 JSON 序列化）、`query`、`generic_hmac` / `aliyun_rpc` signer，签名凭据仅允许 `env:RFORM_WEBHOOK_*`（支持 `<NAME>_FILE`）；仍受 SSRF 与主机白名单保护 |
 
 ### 通用单模板邮件安全约束
 
@@ -190,9 +190,9 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 
 ```text
 body_type: json | form | raw
-query: 额外 URL query 参数
+query: 额外 URL query 参数（禁止引用环境变量）
 signing.type: generic_hmac | aliyun_rpc
-credential: env:RFORM_WEBHOOK_NAME / file:/path
+credential: env:RFORM_WEBHOOK_NAME（支持宿主机通过 RFORM_WEBHOOK_NAME_FILE 挂载密钥文件）
 ```
 
 通用 HMAC 示例：
@@ -218,7 +218,7 @@ credential: env:RFORM_WEBHOOK_NAME / file:/path
 }
 ```
 
-阿里云 RPC 示例：
+阿里云 RPC 示例（`form` 字段支持嵌套对象，服务端自动做标准 JSON 序列化，避免用户评论中的引号或 JSON 注入绕过审核）：
 
 ```json
 {
@@ -227,16 +227,17 @@ credential: env:RFORM_WEBHOOK_NAME / file:/path
     "url": "https://green-cip.cn-shanghai.aliyuncs.com",
     "method": "POST",
     "body_type": "form",
-    "query": {
-      "Action": "TextModerationPlus",
-      "Version": "2022-03-02"
-    },
     "body": {
       "Service": "ugc_moderation_byllm_ec",
-      "ServiceParameters": "{\"content\":\"{{sub.payload.content}}\",\"dataId\":\"{{sub.id}}\"}"
+      "ServiceParameters": {
+        "content": "{{sub.payload.content}}",
+        "dataId": "{{sub.id}}"
+      }
     },
     "signing": {
       "type": "aliyun_rpc",
+      "action": "TextModerationPlus",
+      "version": "2022-03-02",
       "access_key_id": "env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_ID",
       "access_key_secret": "env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_SECRET"
     },
@@ -247,10 +248,10 @@ credential: env:RFORM_WEBHOOK_NAME / file:/path
 
 安全约束：
 
-- 明文凭据会被拒绝，只接受 `env:` / `file:`。
-- `aliyun_rpc` 只允许 `*.aliyuncs.com`。
+- 明文凭据与任意 `file:/path` 均会被拒绝，只接受 `env:RFORM_WEBHOOK_*`（宿主机可通过 `<NAME>_FILE` 安全挂载密钥文件）。
+- `aliyun_rpc` 强制要求 `https`、根路径 `/` 与 `*.aliyuncs.com`，且禁止在 `query`/`body` 中覆写 `Action`/`Version`/`AccessKeyId`/`Signature*`/`Timestamp` 等保留参数。
 - 仍受 `WEBHOOK_ALLOWED_HOSTS`、HTTPS/SSRF、DNS pinning 与响应大小限制。
-- 签名失败按可重试错误处理，不记录 secret/signature 原文。
+- 签名/网络错误会剥离完整 URL Query，绝不记录 `AccessKeyId` / `secret` / `Signature` 原文。
 
 ## 6. 出站 HTTP 安全、HMAC 签名与防循环
 

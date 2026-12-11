@@ -149,13 +149,17 @@ const ACTION_DEFAULT_CONFIG: Record<string, Record<string, unknown>> = {
     url: 'https://green-cip.cn-shanghai.aliyuncs.com',
     method: 'POST',
     body_type: 'form',
-    query: { Action: 'TextModerationPlus', Version: '2022-03-02' },
     body: {
       Service: 'ugc_moderation_byllm_ec',
-      ServiceParameters: '{"content":"{{sub.payload.content}}","dataId":"{{sub.id}}"}',
+      ServiceParameters: {
+        content: '{{sub.payload.content}}',
+        dataId: '{{sub.id}}',
+      },
     },
     signing: {
       type: 'aliyun_rpc',
+      action: 'TextModerationPlus',
+      version: '2022-03-02',
       access_key_id: 'env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_ID',
       access_key_secret: 'env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_SECRET',
     },
@@ -176,7 +180,7 @@ const ACTION_HINTS: Record<string, string> = {
   reject:
     '立即中止前置 Hook 链并拒绝提交（零数据库/事件/邮件副作用）；status 仅允许 400 / 403 / 409 / 422。',
   signed_http_request:
-    '支持 generic_hmac 和 aliyun_rpc；body_type 可选 json/form/raw；签名凭据必须使用 env:RFORM_WEBHOOK_* 或 file:/path，禁止明文。',
+    '支持 generic_hmac 和 aliyun_rpc；body_type 可选 json/form/raw（form 字段值为对象/数组时自动安全序列化为 JSON，避免注入）；签名凭据仅支持 env:RFORM_WEBHOOK_*（支持 <NAME>_FILE 伴生文件挂载），禁止明文或任意路径。',
   send_email:
     'to 支持字符串或最多 20 项数组（静态邮箱或 {{parent.author_email}} / {{root.author_email}} / {{mention.author_email}}），dedupe_recipients 数组默认 true；禁止指定 from。',
 };

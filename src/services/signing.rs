@@ -1,22 +1,35 @@
 //! Declarative request signers for outbound hook HTTP calls.
 //!
-//! Signers only see the exact request that will be sent. Credentials are
-//! referenced through `env:NAME` or `file:/path`; plaintext secrets are not
-//! accepted in hook configuration.
+//! Signers only see the exact request that will be sent. Credentials MUST be
+//! referenced through `env:RFORM_WEBHOOK_*` (or legacy `env:RFORM_HOOK_*`),
+//! which automatically supports `<NAME>_FILE` via `services::secret::read_secret`.
+//! Plaintext secrets and arbitrary `file:/path` references are rejected.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
-use reqwest::header::HeaderName;
+use reqwest::header::{HeaderName, HeaderValue};
 use sha1::Sha1;
 use sha2::Sha256;
 use url::Url;
 use uuid::Uuid;
 
-use crate::services::secret;
+use crate::services::{secret, settings};
 
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
+
+pub const ALIYUN_RPC_RESERVED_PARAMS: [&str; 9] = [
+    "Action",
+    "Version",
+    "Format",
+    "AccessKeyId",
+    "Signature",
+    "SignatureMethod",
+    "SignatureVersion",
+    "SignatureNonce",
+    "Timestamp",
+];
 
 pub struct SignableRequest {
     pub method: String,
@@ -24,6 +37,43 @@ pub struct SignableRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub content_type: String,
+}
+
+pub fn is_reserved_signer_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "idempotency-key"
+            | "content-type"
+    ) || lower.starts_with("x-rform-")
+}
+
+pub fn is_aliyun_reserved_param(name: &str) -> bool {
+    ALIYUN_RPC_RESERVED_PARAMS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
+pub fn validate_aliyun_rpc_url(url: &Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err("aliyun_rpc 必须使用 https 协议".to_string());
+    }
+    let host = url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "aliyun_rpc URL 缺少 host".to_string())?;
+    if host != "aliyuncs.com" && !host.ends_with(".aliyuncs.com") {
+        return Err(format!("aliyun_rpc 只允许 aliyuncs.com 域名，拒绝: {host}"));
+    }
+    let path = url.path();
+    if !path.is_empty() && path != "/" {
+        return Err(format!("aliyun_rpc 仅支持根路径 /，拒绝自定义路径: {path}"));
+    }
+    Ok(())
 }
 
 pub fn validate_signing(signing: &serde_json::Value) -> Result<(), String> {
@@ -49,17 +99,49 @@ pub fn validate_signing(signing: &serde_json::Value) -> Result<(), String> {
             let header = cfg
                 .get("header")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("X-Signature");
-            HeaderName::from_bytes(header.as_bytes())
-                .map_err(|_| format!("generic_hmac.header 无效: {header}"))?;
+                .unwrap_or("X-Signature")
+                .trim();
+            if header.is_empty()
+                || header.len() > 128
+                || HeaderName::from_bytes(header.as_bytes()).is_err()
+            {
+                return Err(format!("generic_hmac.header 无效: {header}"));
+            }
+            if is_reserved_signer_header(header) {
+                return Err(format!("generic_hmac.header 禁止覆盖保留请求头: {header}"));
+            }
             let timestamp_header = cfg
                 .get("timestamp_header")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("X-Timestamp");
+                .unwrap_or("X-Timestamp")
+                .trim();
             if !timestamp_header.is_empty() {
-                HeaderName::from_bytes(timestamp_header.as_bytes()).map_err(|_| {
-                    format!("generic_hmac.timestamp_header 无效: {timestamp_header}")
-                })?;
+                if timestamp_header.len() > 128
+                    || HeaderName::from_bytes(timestamp_header.as_bytes()).is_err()
+                {
+                    return Err(format!(
+                        "generic_hmac.timestamp_header 无效: {timestamp_header}"
+                    ));
+                }
+                if is_reserved_signer_header(timestamp_header) {
+                    return Err(format!(
+                        "generic_hmac.timestamp_header 禁止覆盖保留请求头: {timestamp_header}"
+                    ));
+                }
+                if timestamp_header.eq_ignore_ascii_case(header) {
+                    return Err("generic_hmac.header 与 timestamp_header 不能相同".to_string());
+                }
+            }
+            if let Some(prefix_val) = cfg.get("prefix") {
+                let Some(prefix) = prefix_val.as_str() else {
+                    return Err("generic_hmac.prefix 必须是字符串".to_string());
+                };
+                if prefix.len() > 64
+                    || prefix.chars().any(char::is_control)
+                    || HeaderValue::from_str(prefix).is_err()
+                {
+                    return Err("generic_hmac.prefix 长度超限或包含非法字符".to_string());
+                }
             }
             let encoding = cfg
                 .get("encoding")
@@ -79,14 +161,26 @@ pub fn validate_signing(signing: &serde_json::Value) -> Result<(), String> {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| "aliyun_rpc.action 必填".to_string())?;
-            let _ = action;
+            if action.len() > 64 || action.chars().any(char::is_control) {
+                return Err("aliyun_rpc.action 无效".to_string());
+            }
             let version = cfg
                 .get("version")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| "aliyun_rpc.version 必填".to_string())?;
-            let _ = version;
+            if version.len() > 32 || version.chars().any(char::is_control) {
+                return Err("aliyun_rpc.version 无效".to_string());
+            }
+            if let Some(fmt_val) = cfg.get("format") {
+                let Some(fmt) = fmt_val.as_str() else {
+                    return Err("aliyun_rpc.format 必须是字符串".to_string());
+                };
+                if !matches!(fmt, "JSON" | "XML") {
+                    return Err("aliyun_rpc.format 仅支持 JSON 或 XML".to_string());
+                }
+            }
             Ok(())
         }
         other => Err(format!("不支持的 signing.type: {other}")),
@@ -119,11 +213,13 @@ fn apply_generic_hmac(
     let header = cfg
         .get("header")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("X-Signature");
+        .unwrap_or("X-Signature")
+        .trim();
     let timestamp_header = cfg
         .get("timestamp_header")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("X-Timestamp");
+        .unwrap_or("X-Timestamp")
+        .trim();
     let encoding = cfg
         .get("encoding")
         .and_then(serde_json::Value::as_str)
@@ -133,10 +229,12 @@ fn apply_generic_hmac(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
 
+    // Always write the signed timestamp to `timestamp_header` (overwriting any
+    // pre-existing header) so the transmitted header and signed payload never
+    // drift across second boundaries.
     let timestamp = Utc::now().timestamp().to_string();
-    if !timestamp_header.is_empty() && !header_exists(&req.headers, timestamp_header) {
-        req.headers
-            .push((timestamp_header.to_string(), timestamp.clone()));
+    if !timestamp_header.is_empty() {
+        set_header(&mut req.headers, timestamp_header, timestamp.clone());
     }
     let body = String::from_utf8_lossy(&req.body);
     let canonical = format!(
@@ -161,16 +259,10 @@ fn apply_aliyun_rpc(
     cfg: &serde_json::Map<String, serde_json::Value>,
     req: &mut SignableRequest,
 ) -> Result<(), String> {
-    if !matches!(req.method.as_str(), "POST") {
+    if req.method.as_str() != "POST" {
         return Err("aliyun_rpc 仅支持 POST".to_string());
     }
-    let host = req
-        .url
-        .host_str()
-        .ok_or_else(|| "aliyun_rpc URL 缺少 host".to_string())?;
-    if host != "aliyuncs.com" && !host.ends_with(".aliyuncs.com") {
-        return Err(format!("aliyun_rpc 只允许 aliyuncs.com 域名，拒绝: {host}"));
-    }
+    validate_aliyun_rpc_url(&req.url)?;
     if !req
         .content_type
         .to_ascii_lowercase()
@@ -205,41 +297,39 @@ fn apply_aliyun_rpc(
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
 
-    for (k, v) in [
-        ("Action", action),
-        ("Version", version),
-        ("Format", format),
-        ("AccessKeyId", access_key_id.as_str()),
-        ("SignatureMethod", "HMAC-SHA1"),
-        ("SignatureVersion", "1.0"),
-    ] {
-        if !query.iter().any(|(key, _)| key == k) && !body_pairs.iter().any(|(key, _)| key == k) {
-            query.push((k.to_string(), v.to_string()));
+    for (k, _) in query.iter().chain(body_pairs.iter()) {
+        if is_aliyun_reserved_param(k) {
+            return Err(format!(
+                "aliyun_rpc 禁止在 query 或 body 中预设签名保留参数: {k}"
+            ));
         }
     }
-    if !query.iter().any(|(key, _)| key == "SignatureNonce")
-        && !body_pairs.iter().any(|(key, _)| key == "SignatureNonce")
-    {
-        query.push((
-            "SignatureNonce".to_string(),
-            Uuid::new_v4().simple().to_string(),
-        ));
-    }
-    if !query.iter().any(|(key, _)| key == "Timestamp")
-        && !body_pairs.iter().any(|(key, _)| key == "Timestamp")
-    {
-        query.push((
-            "Timestamp".to_string(),
+
+    for (k, v) in [
+        ("Action", action.to_string()),
+        ("Version", version.to_string()),
+        ("Format", format.to_string()),
+        ("AccessKeyId", access_key_id),
+        ("SignatureMethod", "HMAC-SHA1".to_string()),
+        ("SignatureVersion", "1.0".to_string()),
+        ("SignatureNonce", Uuid::new_v4().simple().to_string()),
+        (
+            "Timestamp",
             Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        ));
+        ),
+    ] {
+        query.push((k.to_string(), v));
     }
 
-    let mut all: Vec<(String, String)> = query.clone();
-    all.extend(body_pairs);
-    all.sort_by(|a, b| a.0.cmp(&b.0));
-    let canonical = all
+    let mut encoded_all: Vec<(String, String)> = query
         .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .chain(body_pairs.iter())
+        .map(|(k, v)| (percent_encode(k), percent_encode(v)))
+        .collect();
+    encoded_all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let canonical = encoded_all
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
     let string_to_sign = format!("POST&%2F&{}", percent_encode(&canonical));
@@ -249,8 +339,13 @@ fn apply_aliyun_rpc(
     let signature = BASE64.encode(mac.finalize().into_bytes());
 
     query.push(("Signature".to_string(), signature));
+    let encoded_query = query
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
     let mut url = req.url.clone();
-    url.query_pairs_mut().clear().extend_pairs(query);
+    url.set_query(Some(&encoded_query));
     req.url = url;
     Ok(())
 }
@@ -278,50 +373,32 @@ fn resolve_credential(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("signing.{field} 必填"))?;
-    if let Some(name) = raw.strip_prefix("env:") {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(format!("signing.{field} env 名称为空"));
-        }
-        return secret::read_secret(name)
-            .ok_or_else(|| format!("signing.{field} 无法读取环境变量 {name}"));
-    }
-    if let Some(path) = raw.strip_prefix("file:") {
-        let path = path.trim();
-        if path.is_empty() {
-            return Err(format!("signing.{field} file 路径为空"));
-        }
-        return std::fs::read_to_string(path)
-            .map(|v| v.trim_end_matches(['\r', '\n']).to_string())
-            .map_err(|e| format!("signing.{field} 读取文件失败: {e}"))
-            .and_then(|v| {
-                if v.is_empty() {
-                    Err(format!("signing.{field} 文件为空"))
-                } else {
-                    Ok(v)
-                }
-            });
-    }
-    Err(format!(
-        "signing.{field} 必须使用 env:NAME 或 file:/path，禁止明文密钥"
-    ))
+    validate_credential_ref(raw)?;
+    let name = raw
+        .strip_prefix("env:")
+        .map(str::trim)
+        .ok_or_else(|| format!("signing.{field} 必须使用 env:RFORM_WEBHOOK_* 引用"))?;
+    secret::read_secret(name)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("signing.{field} 无法读取环境变量 {name}"))
 }
 
 fn validate_credential_ref(raw: &str) -> Result<(), String> {
     if let Some(name) = raw.strip_prefix("env:") {
         let name = name.trim();
-        if name.is_empty() {
-            return Err("签名凭据 env: 名称不能为空".to_string());
-        }
-        if !name.starts_with("RFORM_WEBHOOK_") && !name.starts_with("RFORM_HOOK_") {
-            return Err("签名凭据环境变量必须以 RFORM_WEBHOOK_ 或 RFORM_HOOK_ 开头".to_string());
+        if !settings::valid_webhook_secret_env_name(name) {
+            return Err(format!(
+                "签名凭据环境变量无效：必须以 {} 或 {} 开头且仅包含字母、数字与下划线",
+                settings::WEBHOOK_SECRET_ENV_PREFIX,
+                settings::LEGACY_HOOK_SECRET_ENV_PREFIX
+            ));
         }
         return Ok(());
     }
-    if raw.starts_with("file:") {
-        return Ok(());
-    }
-    Err("签名凭据必须使用 env:NAME 或 file:/path，禁止明文密钥".to_string())
+    Err(
+        "签名凭据仅支持 env:RFORM_WEBHOOK_*（支持 <NAME>_FILE 文件挂载），禁止明文或任意 file: 路径"
+            .to_string(),
+    )
 }
 
 fn hmac_bytes(algorithm: &str, key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
@@ -339,10 +416,6 @@ fn hmac_bytes(algorithm: &str, key: &[u8], message: &[u8]) -> Result<Vec<u8>, St
             Ok(mac.finalize().into_bytes().to_vec())
         }
     }
-}
-
-fn header_exists(headers: &[(String, String)], name: &str) -> bool {
-    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
 }
 
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
@@ -380,30 +453,79 @@ mod tests {
     }
 
     #[test]
-    fn refuses_plaintext_credentials() {
+    fn refuses_plaintext_arbitrary_files_and_non_prefixed_env_vars() {
         assert!(validate_credential_ref("secret").is_err());
-        assert!(validate_credential_ref("env:RFORM_WEBHOOK_TEST").is_ok());
+        assert!(validate_credential_ref("file:/etc/passwd").is_err());
+        assert!(validate_credential_ref("file:/tmp/x").is_err());
         assert!(validate_credential_ref("env:TEST").is_err());
-        assert!(validate_credential_ref("file:/tmp/x").is_ok());
+        assert!(validate_credential_ref("env:RFORM_WEBHOOK_").is_err());
+        assert!(validate_credential_ref("env:RFORM_WEBHOOK_BAD-CHAR").is_err());
+        assert!(validate_credential_ref("env:RFORM_WEBHOOK_TEST").is_ok());
+        assert!(validate_credential_ref("env:RFORM_HOOK_LEGACY").is_ok());
     }
 
     #[test]
-    fn aliyun_rejects_non_aliyun_host() {
-        let mut req = SignableRequest {
+    fn aliyun_rejects_non_aliyun_host_http_scheme_and_custom_path() {
+        let signing = serde_json::json!({
+            "type": "aliyun_rpc",
+            "access_key_id": "env:RFORM_WEBHOOK_TEST_AK",
+            "access_key_secret": "env:RFORM_WEBHOOK_TEST_SK",
+            "action": "TextModerationPlus",
+            "version": "2022-03-02"
+        });
+        let mut bad_host = SignableRequest {
             method: "POST".to_string(),
             url: Url::parse("https://example.com").unwrap(),
             headers: vec![],
             body: b"Service=x".to_vec(),
             content_type: "application/x-www-form-urlencoded".to_string(),
         };
-        let signing = serde_json::json!({
-            "type": "aliyun_rpc",
-            "access_key_id": "env:TEST_AK",
-            "access_key_secret": "env:TEST_SK",
-            "action": "TextModerationPlus",
-            "version": "2022-03-02"
+        let err = apply_signing(&signing, &mut bad_host).unwrap_err();
+        assert!(err.contains("aliyuncs.com"), "unexpected error: {err}");
+
+        let mut bad_scheme = SignableRequest {
+            method: "POST".to_string(),
+            url: Url::parse("http://green-cip.cn-shanghai.aliyuncs.com").unwrap(),
+            headers: vec![],
+            body: b"Service=x".to_vec(),
+            content_type: "application/x-www-form-urlencoded".to_string(),
+        };
+        let err = apply_signing(&signing, &mut bad_scheme).unwrap_err();
+        assert!(err.contains("https"), "unexpected error: {err}");
+
+        let mut bad_path = SignableRequest {
+            method: "POST".to_string(),
+            url: Url::parse("https://green-cip.cn-shanghai.aliyuncs.com/custom").unwrap(),
+            headers: vec![],
+            body: b"Service=x".to_vec(),
+            content_type: "application/x-www-form-urlencoded".to_string(),
+        };
+        let err = apply_signing(&signing, &mut bad_path).unwrap_err();
+        assert!(err.contains("根路径"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn generic_hmac_rejects_reserved_headers_and_control_prefix() {
+        let reserved_header = serde_json::json!({
+            "type": "generic_hmac",
+            "secret": "env:RFORM_WEBHOOK_S",
+            "header": "Host"
         });
-        assert!(apply_signing(&signing, &mut req).is_err());
+        assert!(validate_signing(&reserved_header).is_err());
+
+        let reserved_ts = serde_json::json!({
+            "type": "generic_hmac",
+            "secret": "env:RFORM_WEBHOOK_S",
+            "timestamp_header": "X-RForm-Timestamp"
+        });
+        assert!(validate_signing(&reserved_ts).is_err());
+
+        let crlf_prefix = serde_json::json!({
+            "type": "generic_hmac",
+            "secret": "env:RFORM_WEBHOOK_S",
+            "prefix": "sha256=\r\nInjected: 1"
+        });
+        assert!(validate_signing(&crlf_prefix).is_err());
     }
 }
 
@@ -412,8 +534,11 @@ mod signer_tests {
     use super::*;
 
     #[test]
-    fn generic_hmac_adds_timestamp_and_signature_headers() {
-        let name = format!("RFORM_WEBHOOK_SIGNER_TEST_{}", Uuid::new_v4().simple());
+    fn generic_hmac_overwrites_stale_timestamp_and_matches_signature() {
+        let name = format!(
+            "RFORM_WEBHOOK_SIGNER_TEST_{}",
+            Uuid::new_v4().simple().to_string().to_ascii_uppercase()
+        );
         std::env::set_var(&name, "test-secret");
         let signing = serde_json::json!({
             "type": "generic_hmac",
@@ -426,26 +551,47 @@ mod signer_tests {
         let mut req = SignableRequest {
             method: "POST".to_string(),
             url: Url::parse("https://example.com/hook?x=1").unwrap(),
-            headers: vec![],
+            headers: vec![("X-Test-Timestamp".to_string(), "1".to_string())],
             body: br#"{"a":1}"#.to_vec(),
             content_type: "application/json".to_string(),
         };
         apply_signing(&signing, &mut req).unwrap();
-        assert!(req
+        let ts = req
             .headers
             .iter()
-            .any(|(k, v)| { k == "X-Test-Timestamp" && !v.is_empty() }));
-        assert!(req
+            .find(|(k, _)| k == "X-Test-Timestamp")
+            .unwrap()
+            .1
+            .clone();
+        assert_ne!(ts, "1", "stale timestamp header must be overwritten");
+        let sig = req
             .headers
             .iter()
-            .any(|(k, v)| { k == "X-Test-Signature" && v.starts_with("sha256=") }));
+            .find(|(k, _)| k == "X-Test-Signature")
+            .unwrap()
+            .1
+            .clone();
+        let expected_canonical = format!("POST\n/hook\nx=1\n{ts}\n{{\"a\":1}}");
+        let expected = format!(
+            "sha256={}",
+            hex::encode(
+                hmac_bytes("sha256", b"test-secret", expected_canonical.as_bytes()).unwrap()
+            )
+        );
+        assert_eq!(sig, expected);
         std::env::remove_var(name);
     }
 
     #[test]
-    fn aliyun_rpc_adds_common_params_and_signature() {
-        let ak = format!("RFORM_WEBHOOK_ALIYUN_AK_{}", Uuid::new_v4().simple());
-        let sk = format!("RFORM_WEBHOOK_ALIYUN_SK_{}", Uuid::new_v4().simple());
+    fn aliyun_rpc_adds_common_params_and_blocks_reserved_overrides() {
+        let ak = format!(
+            "RFORM_WEBHOOK_ALIYUN_AK_{}",
+            Uuid::new_v4().simple().to_string().to_ascii_uppercase()
+        );
+        let sk = format!(
+            "RFORM_WEBHOOK_ALIYUN_SK_{}",
+            Uuid::new_v4().simple().to_string().to_ascii_uppercase()
+        );
         std::env::set_var(&ak, "test-ak");
         std::env::set_var(&sk, "test-sk");
         let signing = serde_json::json!({
@@ -455,6 +601,18 @@ mod signer_tests {
             "action": "TextModerationPlus",
             "version": "2022-03-02"
         });
+
+        // Presetting reserved param like Action or Signature must be rejected
+        let mut spoofed = SignableRequest {
+            method: "POST".to_string(),
+            url: Url::parse("https://green-cip.cn-shanghai.aliyuncs.com/?Action=DeleteUser")
+                .unwrap(),
+            headers: vec![],
+            body: b"Service=x".to_vec(),
+            content_type: "application/x-www-form-urlencoded".to_string(),
+        };
+        assert!(apply_signing(&signing, &mut spoofed).is_err());
+
         let mut req = SignableRequest {
             method: "POST".to_string(),
             url: Url::parse("https://green-cip.cn-shanghai.aliyuncs.com").unwrap(),

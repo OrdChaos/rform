@@ -831,7 +831,7 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                settings::validate_webhook_url(url)?;
+                let parsed_url = settings::validate_webhook_url(url)?;
                 let method = cfg
                     .get("method")
                     .and_then(Value::as_str)
@@ -849,12 +849,28 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                 if !matches!(body_type, "json" | "form" | "raw") {
                     return Err("signed_http_request body_type 仅支持 json/form/raw".to_string());
                 }
+                if body_type == "raw" {
+                    if let Some(ct_val) = cfg.get("content_type") {
+                        let Some(ct) = ct_val.as_str().map(str::trim) else {
+                            return Err("signed_http_request content_type 必须是字符串".to_string());
+                        };
+                        if ct.len() > 128
+                            || ct.chars().any(char::is_control)
+                            || (!ct.is_empty() && HeaderValue::from_str(ct).is_err())
+                        {
+                            return Err("signed_http_request content_type 包含非法字符".to_string());
+                        }
+                    }
+                }
                 if let Some(query) = cfg.get("query") {
                     let Some(q) = query.as_object() else {
                         return Err("signed_http_request query 必须是对象".to_string());
                     };
+                    if q.len() > 50 {
+                        return Err("signed_http_request query 不能超过 50 项".to_string());
+                    }
                     for (k, v) in q {
-                        if k.is_empty() || k.chars().any(char::is_control) {
+                        if k.is_empty() || k.len() > 128 || k.chars().any(char::is_control) {
                             return Err("signed_http_request query 参数名无效".to_string());
                         }
                         if !v.is_string() {
@@ -897,6 +913,32 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                     }
                     if method != "POST" {
                         return Err("aliyun_rpc 仅支持 POST".to_string());
+                    }
+                    signing::validate_aliyun_rpc_url(&parsed_url)?;
+                    for (k, _) in parsed_url.query_pairs() {
+                        if signing::is_aliyun_reserved_param(&k) {
+                            return Err(format!(
+                                "aliyun_rpc 禁止在 URL query 中预设签名保留参数: {k}"
+                            ));
+                        }
+                    }
+                    if let Some(q) = cfg.get("query").and_then(Value::as_object) {
+                        for k in q.keys() {
+                            if signing::is_aliyun_reserved_param(k) {
+                                return Err(format!(
+                                    "aliyun_rpc 禁止在 query 中预设签名保留参数: {k}"
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(b) = cfg.get("body").and_then(Value::as_object) {
+                        for k in b.keys() {
+                            if signing::is_aliyun_reserved_param(k) {
+                                return Err(format!(
+                                    "aliyun_rpc 禁止在 body 中预设签名保留参数: {k}"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1904,8 +1946,9 @@ async fn execute_signed_http_action(
     if let Some(query) = cfg.get("query").and_then(Value::as_object) {
         for (k, v) in query {
             let raw = v.as_str().unwrap_or("");
+            // Never expand `{{env:*}}` into URL query strings (prevents secret leakage into logs/proxies).
             let rendered = ctx
-                .render_string(raw, true)
+                .render_string(raw, false)
                 .map_err(SignedHttpError::Transient)?;
             if rendered.chars().any(char::is_control) {
                 return Err(SignedHttpError::Transient(format!(
@@ -1949,15 +1992,20 @@ async fn execute_signed_http_action(
                 };
                 let mut serializer = url::form_urlencoded::Serializer::new(String::new());
                 for (k, v) in obj {
+                    // Serialize nested objects/arrays cleanly as JSON strings so
+                    // structured fields like Aliyun `ServiceParameters` cannot
+                    // suffer JSON injection from untrusted user submissions.
                     let value = match v {
                         Value::String(s) => s.clone(),
                         Value::Number(n) => n.to_string(),
                         Value::Bool(b) => b.to_string(),
                         Value::Null => String::new(),
-                        _ => {
-                            return Err(SignedHttpError::Transient(format!(
-                                "form body 字段 {k} 必须是标量"
-                            )))
+                        Value::Object(_) | Value::Array(_) => {
+                            serde_json::to_string(v).map_err(|e| {
+                                SignedHttpError::Transient(format!(
+                                    "无法将 form 字段 {k} 序列化为 JSON: {e}"
+                                ))
+                            })?
                         }
                     };
                     serializer.append_pair(k, &value);
@@ -1971,7 +2019,7 @@ async fn execute_signed_http_action(
                 let rendered = cfg
                     .get("body")
                     .and_then(Value::as_str)
-                    .map(|s| ctx.render_string(s, true))
+                    .map(|s| ctx.render_string(s, false))
                     .transpose()
                     .map_err(SignedHttpError::Transient)?
                     .unwrap_or_default();
@@ -1981,6 +2029,14 @@ async fn execute_signed_http_action(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .unwrap_or("text/plain");
+                if ct.len() > 128
+                    || ct.chars().any(char::is_control)
+                    || HeaderValue::from_str(ct).is_err()
+                {
+                    return Err(SignedHttpError::Transient(
+                        "signed_http_request content_type 无效".to_string(),
+                    ));
+                }
                 (rendered.into_bytes(), ct.to_string())
             }
             _ => {
@@ -2048,21 +2104,39 @@ async fn execute_signed_http_action(
             .body(signable.body);
     }
 
+    // Strip URL from reqwest errors so signed query parameters (e.g. Aliyun
+    // AccessKeyId / Signature) never leak into delivery or pre-hook error logs.
     let mut resp = match req.send().await {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
-            return Err(SignedHttpError::Timeout(format!("HTTP 请求超时: {e}")))
+            return Err(SignedHttpError::Timeout(format!(
+                "HTTP 请求超时: {}",
+                e.without_url()
+            )))
         }
-        Err(e) => return Err(SignedHttpError::Transient(format!("HTTP 请求失败: {e}"))),
+        Err(e) => {
+            return Err(SignedHttpError::Transient(format!(
+                "HTTP 请求失败: {}",
+                e.without_url()
+            )))
+        }
     };
     let status = resp.status().as_u16() as i32;
     let mut buf = Vec::new();
     while let Some(chunk) = match resp.chunk().await {
         Ok(c) => c,
         Err(e) if e.is_timeout() => {
-            return Err(SignedHttpError::Timeout(format!("读取响应超时: {e}")))
+            return Err(SignedHttpError::Timeout(format!(
+                "读取响应超时: {}",
+                e.without_url()
+            )))
         }
-        Err(e) => return Err(SignedHttpError::Transient(format!("读取响应失败: {e}"))),
+        Err(e) => {
+            return Err(SignedHttpError::Transient(format!(
+                "读取响应失败: {}",
+                e.without_url()
+            )))
+        }
     } {
         let remaining = MAX_HTTP_RESPONSE_BYTES.saturating_sub(buf.len());
         if remaining == 0 {

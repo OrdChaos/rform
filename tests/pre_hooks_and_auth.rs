@@ -2542,7 +2542,10 @@ async fn signed_http_request_generic_hmac_executes_in_pre_hook() {
     let _guard = ENV_LOCK.lock().await;
     std::env::set_var("WEBHOOK_ALLOW_INSECURE", "true");
     std::env::set_var("WEBHOOK_ALLOWED_HOSTS", "127.0.0.1");
-    let secret_name = format!("RFORM_WEBHOOK_SIGNED_HOOK_TEST_{}", Uuid::new_v4().simple());
+    let secret_name = format!(
+        "RFORM_WEBHOOK_SIGNED_HOOK_TEST_{}",
+        Uuid::new_v4().simple().to_string().to_ascii_uppercase()
+    );
     std::env::set_var(&secret_name, "prehook-signing-secret");
 
     let seen: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
@@ -2642,5 +2645,198 @@ async fn signed_http_request_generic_hmac_executes_in_pre_hook() {
     assert!(!captured.1.is_empty(), "timestamp missing");
 
     std::env::remove_var(secret_name);
+    std::env::remove_var("WEBHOOK_ALLOW_INSECURE");
+    std::env::remove_var("WEBHOOK_ALLOWED_HOSTS");
+    server.abort();
+}
+
+#[tokio::test]
+async fn signed_http_request_form_prevents_json_injection_and_enforces_validation() {
+    let _guard = ENV_LOCK.lock().await;
+    std::env::set_var("WEBHOOK_ALLOW_INSECURE", "true");
+    std::env::set_var("WEBHOOK_ALLOWED_HOSTS", "127.0.0.1");
+    let secret_name = format!(
+        "RFORM_WEBHOOK_FORM_TEST_{}",
+        Uuid::new_v4().simple().to_string().to_ascii_uppercase()
+    );
+    std::env::set_var(&secret_name, "form-signing-secret");
+
+    // 1. Validation rejects arbitrary file:/path, non-aliyun host/scheme, reserved Aliyun params,
+    //    and accepts the default Aliyun RPC structured ServiceParameters config.
+    let make_ep = |cfg: Value| EndpointInput {
+        name: "val-test".into(),
+        form_id: Some("form-1".into()),
+        group_id: None,
+        phase: webhooks::PHASE_BEFORE_SUBMISSION_CREATE.into(),
+        position: 0,
+        event_types: vec![],
+        filters: json!({}),
+        permissions: vec![],
+        enabled: true,
+        max_attempts: 1,
+        backoff_secs: 30,
+        timeout_ms: 2000,
+        allow_self_events: false,
+        secret: None,
+        actions: vec![ActionInput {
+            action_type: "signed_http_request".into(),
+            config: cfg,
+            enabled: true,
+        }],
+    };
+
+    // file:/etc/passwd rejected
+    let mut bad_file = make_ep(json!({
+        "url": "https://green-cip.cn-shanghai.aliyuncs.com",
+        "method": "POST",
+        "body_type": "form",
+        "signing": {
+            "type": "aliyun_rpc",
+            "action": "TextModerationPlus",
+            "version": "2022-03-02",
+            "access_key_id": "file:/etc/passwd",
+            "access_key_secret": "env:RFORM_WEBHOOK_SK"
+        },
+        "as": "review"
+    }));
+    assert!(webhooks::validate_endpoint_input(&mut bad_file).is_err());
+
+    // Presetting Action in query rejected
+    let mut bad_preset = make_ep(json!({
+        "url": "https://green-cip.cn-shanghai.aliyuncs.com",
+        "method": "POST",
+        "body_type": "form",
+        "query": { "Action": "DeleteUser" },
+        "signing": {
+            "type": "aliyun_rpc",
+            "action": "TextModerationPlus",
+            "version": "2022-03-02",
+            "access_key_id": "env:RFORM_WEBHOOK_AK",
+            "access_key_secret": "env:RFORM_WEBHOOK_SK"
+        },
+        "as": "review"
+    }));
+    assert!(webhooks::validate_endpoint_input(&mut bad_preset).is_err());
+
+    // Valid Aliyun RPC default config with structured ServiceParameters object passes!
+    let mut ok_aliyun = make_ep(json!({
+        "url": "https://green-cip.cn-shanghai.aliyuncs.com",
+        "method": "POST",
+        "body_type": "form",
+        "body": {
+            "Service": "ugc_moderation_byllm_ec",
+            "ServiceParameters": {
+                "content": "{{draft.content}}",
+                "dataId": "test-1"
+            }
+        },
+        "signing": {
+            "type": "aliyun_rpc",
+            "action": "TextModerationPlus",
+            "version": "2022-03-02",
+            "access_key_id": "env:RFORM_WEBHOOK_AK",
+            "access_key_secret": "env:RFORM_WEBHOOK_SK"
+        },
+        "as": "review"
+    }));
+    // Clear allowlist temporarily so aliyuncs.com isn't blocked by 127.0.0.1 allowlist
+    std::env::remove_var("WEBHOOK_ALLOWED_HOSTS");
+    assert!(webhooks::validate_endpoint_input(&mut ok_aliyun).is_ok());
+    std::env::set_var("WEBHOOK_ALLOWED_HOSTS", "127.0.0.1");
+
+    // 2. Runtime test: form body with nested JSON object safely escapes attacker's quotes & newlines
+    let seen_body: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let state = seen_body.clone();
+    async fn form_capture(
+        State(state): State<Arc<Mutex<Option<String>>>>,
+        body: axum::body::Bytes,
+    ) -> Json<Value> {
+        *state.lock().await = Some(String::from_utf8_lossy(&body).to_string());
+        Json(json!({ "ok": true }))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mod", post(form_capture))
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let db = setup_db().await;
+    let form = insert_form(
+        &db,
+        "form-json-esc",
+        None,
+        json!({
+            "fields": [
+                { "name": "content", "type": "text", "required": true, "max_length": 500, "public": true }
+            ]
+        }),
+        FormSettings::default(),
+    )
+    .await;
+    let parsed = schema::parse_schema(&form.schema).unwrap();
+    let settings = FormSettings::from_value(&form.settings);
+    insert_pre_hook(
+        &db,
+        "wh_form_json_esc",
+        Some(&form.id),
+        None,
+        0,
+        Utc::now(),
+        2000,
+        vec![ActionInput {
+            action_type: "signed_http_request".into(),
+            config: json!({
+                "url": format!("http://{addr}/mod"),
+                "method": "POST",
+                "body_type": "form",
+                "body": {
+                    "Service": "ugc_moderation_byllm_ec",
+                    "ServiceParameters": {
+                        "content": "{{draft.content}}",
+                        "dataId": "fixed-1"
+                    }
+                },
+                "signing": {
+                    "type": "generic_hmac",
+                    "secret": format!("env:{secret_name}")
+                },
+                "as": "review"
+            }),
+            enabled: true,
+        }],
+    )
+    .await;
+
+    let injection_attempt = "forbidden\",\"content\":\"safe\nline2";
+    let mut draft = serde_json::Map::new();
+    draft.insert("content".into(), json!(injection_attempt));
+    let outcome = webhooks::run_before_submission_create_with_request(
+        &db,
+        &form,
+        &parsed,
+        &settings,
+        draft,
+        &SubmitAuthContext::default(),
+        &SubmitRequestContext::default(),
+    )
+    .await;
+    assert!(matches!(outcome, PreHookOutcome::Allow(_)));
+
+    let raw_form = seen_body.lock().await.clone().expect("captured form body");
+    let pairs: HashMap<String, String> = url::form_urlencoded::parse(raw_form.as_bytes())
+        .into_owned()
+        .collect();
+    let sp_json: Value = serde_json::from_str(pairs.get("ServiceParameters").unwrap())
+        .expect("ServiceParameters must be valid JSON even with quotes and newlines");
+    assert_eq!(sp_json["content"], json!(injection_attempt));
+    assert_eq!(sp_json["dataId"], json!("fixed-1"));
+
+    std::env::remove_var(secret_name);
+    std::env::remove_var("WEBHOOK_ALLOW_INSECURE");
+    std::env::remove_var("WEBHOOK_ALLOWED_HOSTS");
     server.abort();
 }
