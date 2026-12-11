@@ -2536,3 +2536,111 @@ async fn admin_scope_token_can_access_matching_admin_api() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn signed_http_request_generic_hmac_executes_in_pre_hook() {
+    let _guard = ENV_LOCK.lock().await;
+    std::env::set_var("WEBHOOK_ALLOW_INSECURE", "true");
+    std::env::set_var("WEBHOOK_ALLOWED_HOSTS", "127.0.0.1");
+    let secret_name = format!("RFORM_WEBHOOK_SIGNED_HOOK_TEST_{}", Uuid::new_v4().simple());
+    std::env::set_var(&secret_name, "prehook-signing-secret");
+
+    let seen: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let state = seen.clone();
+    #[allow(clippy::type_complexity)]
+    async fn signed_handler(
+        State(state): State<Arc<Mutex<Option<(String, String)>>>>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let signature = headers
+            .get("x-test-signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let timestamp = headers
+            .get("x-test-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        *state.lock().await = Some((signature, timestamp));
+        Json(json!({ "allowed": true, "body": body }))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/check", post(signed_handler))
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let db = setup_db().await;
+    let form = insert_form(
+        &db,
+        "signed-prehook",
+        None,
+        json!({
+            "fields": [
+                { "name": "content", "type": "text", "required": true, "max_length": 500, "public": true }
+            ]
+        }),
+        FormSettings::default(),
+    )
+    .await;
+    let parsed = schema::parse_schema(&form.schema).unwrap();
+    let settings = FormSettings::from_value(&form.settings);
+    insert_pre_hook(
+        &db,
+        "wh_signed_test",
+        Some(&form.id),
+        None,
+        0,
+        Utc::now(),
+        2000,
+        vec![ActionInput {
+            action_type: "signed_http_request".into(),
+            config: json!({
+                "url": format!("http://{addr}/check"),
+                "method": "POST",
+                "body_type": "json",
+                "body": { "content": "{{draft.content}}" },
+                "signing": {
+                    "type": "generic_hmac",
+                    "secret": format!("env:{secret_name}"),
+                    "header": "X-Test-Signature",
+                    "timestamp_header": "X-Test-Timestamp",
+                    "prefix": "sha256="
+                },
+                "as": "review"
+            }),
+            enabled: true,
+        }],
+    )
+    .await;
+
+    let mut draft = serde_json::Map::new();
+    draft.insert("content".into(), json!("hello signed hook"));
+    let outcome = webhooks::run_before_submission_create_with_request(
+        &db,
+        &form,
+        &parsed,
+        &settings,
+        draft,
+        &SubmitAuthContext::default(),
+        &SubmitRequestContext::default(),
+    )
+    .await;
+    assert!(matches!(outcome, PreHookOutcome::Allow(_)));
+    let captured = seen.lock().await.clone().unwrap();
+    assert!(
+        captured.0.starts_with("sha256="),
+        "signature missing: {}",
+        captured.0
+    );
+    assert!(!captured.1.is_empty(), "timestamp missing");
+
+    std::env::remove_var(secret_name);
+    server.abort();
+}

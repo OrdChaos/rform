@@ -136,6 +136,7 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 | `archive` | *(无)* | 归档目标提交 |
 | `delete` | `submissions:delete` | 对当前提交执行软删除（绝不直接物理删除） |
 | `http_request` | *(无)* | 向外部 HTTPS 服务发送 JSON 请求（支持自定义 `method`/`headers`/`body` 模板、响应 JSON 解析到 `<as>.json`、SSRF 防护与 HMAC 签名） |
+| `signed_http_request` | *(无)* | 通用签名 HTTP：支持 `body_type: json\|form\|raw`、`query`、`generic_hmac` / `aliyun_rpc` signer，签名凭据仅允许 `env:` / `file:` 引用；仍受 SSRF 与主机白名单保护 |
 
 ### 通用单模板邮件安全约束
 
@@ -179,6 +180,77 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 > 引用环境变量密钥时，变量名**必须**以 `RFORM_WEBHOOK_` 开头（兼容历史 `RFORM_HOOK_`），并支持对应的 `*_FILE` 文件式密钥。系统密钥（如 `DATABASE_URL`、`SMTP_PASSWORD`）无法被引用。
 
 ---
+
+
+### 使用 `signed_http_request` 调用需要请求签名的云 API
+
+`signed_http_request` 是 `http_request` 的签名版本，不改变旧 action 的行为。
+
+支持：
+
+```text
+body_type: json | form | raw
+query: 额外 URL query 参数
+signing.type: generic_hmac | aliyun_rpc
+credential: env:RFORM_WEBHOOK_NAME / file:/path
+```
+
+通用 HMAC 示例：
+
+```json
+{
+  "action_type": "signed_http_request",
+  "config": {
+    "url": "https://partner.example.com/hook",
+    "method": "POST",
+    "body_type": "json",
+    "body": { "event": "{{event.type}}", "id": "{{submission.id}}" },
+    "signing": {
+      "type": "generic_hmac",
+      "secret": "env:RFORM_WEBHOOK_PARTNER_HMAC_SECRET",
+      "algorithm": "sha256",
+      "header": "X-Signature",
+      "timestamp_header": "X-Timestamp",
+      "prefix": "sha256="
+    },
+    "as": "partner"
+  }
+}
+```
+
+阿里云 RPC 示例：
+
+```json
+{
+  "action_type": "signed_http_request",
+  "config": {
+    "url": "https://green-cip.cn-shanghai.aliyuncs.com",
+    "method": "POST",
+    "body_type": "form",
+    "query": {
+      "Action": "TextModerationPlus",
+      "Version": "2022-03-02"
+    },
+    "body": {
+      "Service": "ugc_moderation_byllm_ec",
+      "ServiceParameters": "{\"content\":\"{{sub.payload.content}}\",\"dataId\":\"{{sub.id}}\"}"
+    },
+    "signing": {
+      "type": "aliyun_rpc",
+      "access_key_id": "env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_ID",
+      "access_key_secret": "env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_SECRET"
+    },
+    "as": "review"
+  }
+}
+```
+
+安全约束：
+
+- 明文凭据会被拒绝，只接受 `env:` / `file:`。
+- `aliyun_rpc` 只允许 `*.aliyuncs.com`。
+- 仍受 `WEBHOOK_ALLOWED_HOSTS`、HTTPS/SSRF、DNS pinning 与响应大小限制。
+- 签名失败按可重试错误处理，不记录 secret/signature 原文。
 
 ## 6. 出站 HTTP 安全、HMAC 签名与防循环
 
@@ -250,7 +322,7 @@ Webhook 通过 `/admin/webhooks` 或 `/api/admin/webhooks` 管理，作用域必
 
 ### 8.2 阶段动作隔离
 
-- `before_submission_create` 仅允许：`read_payload`、`read_parent_submission`、`query_submissions`、`condition`、`sanitize`、`set_field`、`http_request`、`reject`（禁止 `send_email`、`set_status`、`archive`、`delete`）。
+- `before_submission_create` 仅允许：`read_payload`、`read_parent_submission`、`query_submissions`、`condition`、`sanitize`、`set_field`、`http_request`、`signed_http_request`、`reject`（禁止 `send_email`、`set_status`、`archive`、`delete`）。
 - `event` 阶段仍保持异步并行，禁止使用 `read_payload`、`reject`、`set_field`、`sanitize`。
 - 所有声明为 `html` 类型或配置了 `sanitize_profile` 的字段，在 `INSERT` 前由服务端基于 `ammonia` 强制执行白名单 HTML 净化（禁止 `script`/`style`/`iframe`/`object`/`svg`/`math`、`on*` 属性、`javascript:` 协议，外链自动附加 `noopener noreferrer nofollow`）。
 

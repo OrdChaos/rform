@@ -46,6 +46,7 @@ use crate::services::sanitize::{self, SanitizeProfileConfig};
 use crate::services::schema::{self, FormSchema};
 use crate::services::secret;
 use crate::services::settings::{self, FormSettings};
+use crate::services::signing::{self, SignableRequest};
 use crate::services::statuses;
 
 pub const PHASE_EVENT: &str = "event";
@@ -64,7 +65,7 @@ pub const ALL_PERMISSIONS: [&str; 4] = [
     PERM_EMAIL_VERIFIED_AUTHOR,
 ];
 
-pub const ALL_ACTION_TYPES: [&str; 10] = [
+pub const ALL_ACTION_TYPES: [&str; 11] = [
     "read_submission",
     "read_parent_submission",
     "query_submissions",
@@ -75,9 +76,10 @@ pub const ALL_ACTION_TYPES: [&str; 10] = [
     "archive",
     "delete",
     "http_request",
+    "signed_http_request",
 ];
 
-pub const PRE_HOOK_ACTION_TYPES: [&str; 8] = [
+pub const PRE_HOOK_ACTION_TYPES: [&str; 9] = [
     "read_payload",
     "read_parent_submission",
     "query_submissions",
@@ -85,6 +87,7 @@ pub const PRE_HOOK_ACTION_TYPES: [&str; 8] = [
     "sanitize",
     "set_field",
     "http_request",
+    "signed_http_request",
     "reject",
 ];
 
@@ -818,6 +821,82 @@ pub fn validate_endpoint_input(input: &mut EndpointInput) -> Result<(), String> 
                             return Err(format!("http_request 禁止覆盖保留请求头: {k}"));
                         }
                         validate_env_placeholders_in_str(val_str)?;
+                    }
+                }
+            }
+            "signed_http_request" => {
+                validate_context_output_key(cfg, "as")?;
+                let url = cfg
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                settings::validate_webhook_url(url)?;
+                let method = cfg
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("POST")
+                    .to_ascii_uppercase();
+                if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH") {
+                    return Err(format!("signed_http_request 不支持的 HTTP 方法: {method}"));
+                }
+                let body_type = cfg
+                    .get("body_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("json");
+                if !matches!(body_type, "json" | "form" | "raw") {
+                    return Err("signed_http_request body_type 仅支持 json/form/raw".to_string());
+                }
+                if let Some(query) = cfg.get("query") {
+                    let Some(q) = query.as_object() else {
+                        return Err("signed_http_request query 必须是对象".to_string());
+                    };
+                    for (k, v) in q {
+                        if k.is_empty() || k.chars().any(char::is_control) {
+                            return Err("signed_http_request query 参数名无效".to_string());
+                        }
+                        if !v.is_string() {
+                            return Err(format!("signed_http_request query.{k} 必须是字符串"));
+                        }
+                    }
+                }
+                if let Some(headers) = cfg.get("headers") {
+                    let Some(hmap) = headers.as_object() else {
+                        return Err("signed_http_request headers 必须是键值对象".to_string());
+                    };
+                    if hmap.len() > 20 {
+                        return Err("signed_http_request headers 不能超过 20 项".to_string());
+                    }
+                    for (k, v) in hmap {
+                        let Some(val_str) = v.as_str() else {
+                            return Err(format!("signed_http_request header {k} 值必须是字符串"));
+                        };
+                        if k.is_empty()
+                            || k.len() > 128
+                            || k.chars().any(char::is_control)
+                            || val_str.chars().any(char::is_control)
+                            || HeaderName::from_bytes(k.as_bytes()).is_err()
+                        {
+                            return Err(format!("signed_http_request header {k} 包含非法字符"));
+                        }
+                        if is_reserved_http_header(k) {
+                            return Err(format!("signed_http_request 禁止覆盖保留请求头: {k}"));
+                        }
+                        validate_env_placeholders_in_str(val_str)?;
+                    }
+                }
+                let signing = cfg
+                    .get("signing")
+                    .ok_or_else(|| "signed_http_request 缺少 signing".to_string())?;
+                signing::validate_signing(signing)?;
+                if signing.get("type").and_then(Value::as_str) == Some("aliyun_rpc") {
+                    if body_type != "form" {
+                        return Err("aliyun_rpc 要求 body_type=form".to_string());
+                    }
+                    if method != "POST" {
+                        return Err("aliyun_rpc 仅支持 POST".to_string());
                     }
                 }
             }
@@ -1787,6 +1866,213 @@ fn normalized_value_string(val: &Value, normalize: &str) -> String {
     } else {
         raw
     }
+}
+
+struct SignedHttpResult {
+    status: i32,
+    body: String,
+    json: Option<Value>,
+}
+
+enum SignedHttpError {
+    Timeout(String),
+    Transient(String),
+}
+
+async fn execute_signed_http_action(
+    ctx: &PipelineContext,
+    cfg: &Map<String, Value>,
+    default_body: Value,
+    base_headers: Vec<(String, String)>,
+    timeout: Duration,
+) -> std::result::Result<SignedHttpResult, SignedHttpError> {
+    let raw_url = cfg
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let mut url = settings::validate_webhook_url(raw_url).map_err(SignedHttpError::Transient)?;
+    let method_str = cfg
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("POST")
+        .trim()
+        .to_ascii_uppercase();
+    let method = reqwest::Method::from_bytes(method_str.as_bytes())
+        .map_err(|_| SignedHttpError::Transient(format!("无效 HTTP 方法: {method_str}")))?;
+
+    if let Some(query) = cfg.get("query").and_then(Value::as_object) {
+        for (k, v) in query {
+            let raw = v.as_str().unwrap_or("");
+            let rendered = ctx
+                .render_string(raw, true)
+                .map_err(SignedHttpError::Transient)?;
+            if rendered.chars().any(char::is_control) {
+                return Err(SignedHttpError::Transient(format!(
+                    "query 参数 {k} 渲染结果包含控制字符"
+                )));
+            }
+            url.query_pairs_mut().append_pair(k, &rendered);
+        }
+    }
+
+    let body_type = cfg
+        .get("body_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("json");
+    let (body_bytes, content_type) = if method == reqwest::Method::GET {
+        (Vec::new(), "application/json".to_string())
+    } else {
+        match body_type {
+            "json" => {
+                let rendered = match cfg.get("body") {
+                    Some(b) if !b.is_null() => ctx.render_json(b),
+                    _ => Ok(default_body),
+                }
+                .map_err(SignedHttpError::Transient)?;
+                let bytes = serde_json::to_vec(&rendered).map_err(|e| {
+                    SignedHttpError::Transient(format!("无法序列化 HTTP 请求体: {e}"))
+                })?;
+                (bytes, "application/json".to_string())
+            }
+            "form" => {
+                let rendered = match cfg.get("body") {
+                    Some(b) if !b.is_null() => ctx.render_json(b),
+                    _ => Ok(default_body),
+                }
+                .map_err(SignedHttpError::Transient)?;
+                let Some(obj) = rendered.as_object() else {
+                    return Err(SignedHttpError::Transient(
+                        "body_type=form 时 body 必须是对象".to_string(),
+                    ));
+                };
+                let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                for (k, v) in obj {
+                    let value = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Null => String::new(),
+                        _ => {
+                            return Err(SignedHttpError::Transient(format!(
+                                "form body 字段 {k} 必须是标量"
+                            )))
+                        }
+                    };
+                    serializer.append_pair(k, &value);
+                }
+                (
+                    serializer.finish().into_bytes(),
+                    "application/x-www-form-urlencoded".to_string(),
+                )
+            }
+            "raw" => {
+                let rendered = cfg
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(|s| ctx.render_string(s, true))
+                    .transpose()
+                    .map_err(SignedHttpError::Transient)?
+                    .unwrap_or_default();
+                let ct = cfg
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("text/plain");
+                (rendered.into_bytes(), ct.to_string())
+            }
+            _ => {
+                return Err(SignedHttpError::Transient(
+                    "body_type 仅支持 json/form/raw".to_string(),
+                ))
+            }
+        }
+    };
+    if body_bytes.len() > MAX_HTTP_REQUEST_BYTES {
+        return Err(SignedHttpError::Transient(
+            "HTTP 请求体超出 256KB 限制".to_string(),
+        ));
+    }
+
+    let mut headers = base_headers;
+    if let Some(headers_map) = cfg.get("headers").and_then(Value::as_object) {
+        for (k, v) in headers_map {
+            if is_reserved_http_header(k) {
+                return Err(SignedHttpError::Transient(format!(
+                    "禁止覆盖保留请求头: {k}"
+                )));
+            }
+            let raw = v.as_str().unwrap_or("");
+            let rendered = ctx
+                .render_string(raw, true)
+                .map_err(SignedHttpError::Transient)?;
+            if rendered.chars().any(char::is_control) {
+                return Err(SignedHttpError::Transient(format!(
+                    "请求头 {k} 渲染结果包含控制字符"
+                )));
+            }
+            HeaderName::from_bytes(k.as_bytes())
+                .map_err(|_| SignedHttpError::Transient(format!("无效请求头名称: {k}")))?;
+            headers.push((k.clone(), rendered));
+        }
+    }
+
+    let signing_cfg = cfg
+        .get("signing")
+        .ok_or_else(|| SignedHttpError::Transient("缺少 signing 配置".to_string()))?;
+    let mut signable = SignableRequest {
+        method: method_str,
+        url,
+        headers,
+        body: body_bytes,
+        content_type,
+    };
+    signing::apply_signing(signing_cfg, &mut signable).map_err(SignedHttpError::Transient)?;
+
+    let client = shared_http_client().map_err(SignedHttpError::Transient)?;
+    let mut req = client
+        .request(method.clone(), signable.url)
+        .timeout(timeout);
+    for (name, value) in &signable.headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| SignedHttpError::Transient("无效签名请求头名称".to_string()))?;
+        let value = HeaderValue::from_str(value)
+            .map_err(|_| SignedHttpError::Transient("无效签名请求头值".to_string()))?;
+        req = req.header(name, value);
+    }
+    if method != reqwest::Method::GET {
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, signable.content_type)
+            .body(signable.body);
+    }
+
+    let mut resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => {
+            return Err(SignedHttpError::Timeout(format!("HTTP 请求超时: {e}")))
+        }
+        Err(e) => return Err(SignedHttpError::Transient(format!("HTTP 请求失败: {e}"))),
+    };
+    let status = resp.status().as_u16() as i32;
+    let mut buf = Vec::new();
+    while let Some(chunk) = match resp.chunk().await {
+        Ok(c) => c,
+        Err(e) if e.is_timeout() => {
+            return Err(SignedHttpError::Timeout(format!("读取响应超时: {e}")))
+        }
+        Err(e) => return Err(SignedHttpError::Transient(format!("读取响应失败: {e}"))),
+    } {
+        let remaining = MAX_HTTP_RESPONSE_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    let body = String::from_utf8_lossy(&buf).to_string();
+    let json = serde_json::from_str(&body).ok();
+    Ok(SignedHttpResult { status, body, json })
 }
 
 fn evaluate_condition(ctx: &PipelineContext, cfg: &Map<String, Value>) -> bool {
@@ -3043,6 +3329,62 @@ async fn run_pipeline(
                     return Err(format!("Webhook HTTP 返回非 2xx 状态码: {status_code}"));
                 }
             }
+            "signed_http_request" => {
+                let timestamp = Utc::now().timestamp().to_string();
+                let base_headers = vec![
+                    ("X-RForm-Event-Id".to_string(), event.id.clone()),
+                    ("X-RForm-Event-Type".to_string(), event.event_type.clone()),
+                    ("X-RForm-Delivery-Id".to_string(), delivery.id.clone()),
+                    ("X-RForm-Timestamp".to_string(), timestamp),
+                    (
+                        "Idempotency-Key".to_string(),
+                        delivery.idempotency_key.clone(),
+                    ),
+                ];
+                let timeout = Duration::from_millis(endpoint.timeout_ms.clamp(500, 30_000) as u64);
+                let result = execute_signed_http_action(
+                    ctx,
+                    &cfg,
+                    event.payload.clone(),
+                    base_headers,
+                    timeout,
+                )
+                .await;
+                let result = match result {
+                    Ok(result) => result,
+                    Err(SignedHttpError::Timeout(e)) | Err(SignedHttpError::Transient(e)) => {
+                        return Err(e)
+                    }
+                };
+                ctx.last_http_status = Some(result.status);
+                let out_key = cfg
+                    .get("as")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("http");
+                ctx.verified_parent_emails.remove(out_key);
+                ctx.root.insert(
+                    out_key.to_string(),
+                    json!({
+                        "status": result.status,
+                        "body": result.body,
+                        "json": result.json.unwrap_or(Value::Null),
+                    }),
+                );
+                ctx.logs.push(json!({
+                    "position": action.position,
+                    "action_type": "signed_http_request",
+                    "status": if (200..300).contains(&result.status) { "ok" } else { "error" },
+                    "http_status": result.status,
+                }));
+                if !(200..300).contains(&result.status) {
+                    return Err(format!(
+                        "signed_http_request 返回非 2xx 状态码: {}",
+                        result.status
+                    ));
+                }
+            }
             other => {
                 return Err(format!("未知动作类型: {other}"));
             }
@@ -4109,6 +4451,73 @@ async fn run_pre_hook_actions(
                         "status": status_code,
                         "body": body_str,
                         "json": parsed_json,
+                    }),
+                );
+            }
+            "signed_http_request" => {
+                let timestamp = Utc::now().timestamp().to_string();
+                let base_headers = vec![
+                    (
+                        "X-RForm-Phase".to_string(),
+                        PHASE_BEFORE_SUBMISSION_CREATE.to_string(),
+                    ),
+                    ("X-RForm-Form-Id".to_string(), form.id.clone()),
+                    ("X-RForm-Hook-Id".to_string(), endpoint.id.clone()),
+                    ("X-RForm-Timestamp".to_string(), timestamp),
+                ];
+                let default_body = json!({
+                    "phase": PHASE_BEFORE_SUBMISSION_CREATE,
+                    "form": ctx.root.get("form").cloned().unwrap_or(Value::Null),
+                    "draft": Value::Object(working_draft.clone()),
+                    "auth": ctx.root.get("auth").cloned().unwrap_or(Value::Null),
+                });
+                let result = match execute_signed_http_action(
+                    &ctx,
+                    &cfg,
+                    default_body,
+                    base_headers,
+                    hook_timeout,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(SignedHttpError::Timeout(e)) => return PreHookStepOutcome::Timeout(e),
+                    Err(SignedHttpError::Transient(e)) => {
+                        return PreHookStepOutcome::TransientError(e)
+                    }
+                };
+                if !(200..300).contains(&result.status) {
+                    return PreHookStepOutcome::TransientError(format!(
+                        "signed_http_request 返回非 2xx 状态码: {}",
+                        result.status
+                    ));
+                }
+                let expect_json = cfg
+                    .get("expect_json")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if expect_json && result.json.is_none() {
+                    return PreHookStepOutcome::TransientError(
+                        "signed_http_request 响应不是合法 JSON".to_string(),
+                    );
+                }
+                let out_key = cfg
+                    .get("as")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("http");
+                if RESERVED_CONTEXT_KEYS.contains(&out_key) {
+                    return PreHookStepOutcome::TransientError(format!(
+                        "signed_http_request 输出键不能使用保留名称: {out_key}"
+                    ));
+                }
+                ctx.root.insert(
+                    out_key.to_string(),
+                    json!({
+                        "status": result.status,
+                        "body": result.body,
+                        "json": result.json.unwrap_or(Value::Null),
                     }),
                 );
             }

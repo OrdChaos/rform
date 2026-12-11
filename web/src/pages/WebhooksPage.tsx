@@ -73,6 +73,7 @@ const ACTION_LABELS: Record<string, string> = {
   archive: '归档提交 (archive)',
   delete: '软删除提交 (delete · 需授权)',
   http_request: '出站 HTTP 请求 (http_request)',
+  signed_http_request: '签名出站请求 (signed_http_request)',
 };
 
 const EVENT_PHASE_ACTIONS = [
@@ -86,6 +87,7 @@ const EVENT_PHASE_ACTIONS = [
   'archive',
   'delete',
   'http_request',
+  'signed_http_request',
 ];
 
 const PRE_HOOK_PHASE_ACTIONS = [
@@ -96,6 +98,7 @@ const PRE_HOOK_PHASE_ACTIONS = [
   'sanitize',
   'set_field',
   'http_request',
+  'signed_http_request',
   'reject',
 ];
 
@@ -142,6 +145,22 @@ const ACTION_DEFAULT_CONFIG: Record<string, Record<string, unknown>> = {
       payload: '{{submission.payload}}',
     },
   },
+  signed_http_request: {
+    url: 'https://green-cip.cn-shanghai.aliyuncs.com',
+    method: 'POST',
+    body_type: 'form',
+    query: { Action: 'TextModerationPlus', Version: '2022-03-02' },
+    body: {
+      Service: 'ugc_moderation_byllm_ec',
+      ServiceParameters: '{"content":"{{sub.payload.content}}","dataId":"{{sub.id}}"}',
+    },
+    signing: {
+      type: 'aliyun_rpc',
+      access_key_id: 'env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_ID',
+      access_key_secret: 'env:RFORM_WEBHOOK_ALIYUN_ACCESS_KEY_SECRET',
+    },
+    as: 'review',
+  },
 };
 
 const ACTION_HINTS: Record<string, string> = {
@@ -156,6 +175,8 @@ const ACTION_HINTS: Record<string, string> = {
     '仅允许替换当前表单已定义的非派生、非系统字段；修改 admin_only 字段要求后端管理员凭证；修改 HTML 字段后自动重新 sanitize。',
   reject:
     '立即中止前置 Hook 链并拒绝提交（零数据库/事件/邮件副作用）；status 仅允许 400 / 403 / 409 / 422。',
+  signed_http_request:
+    '支持 generic_hmac 和 aliyun_rpc；body_type 可选 json/form/raw；签名凭据必须使用 env:RFORM_WEBHOOK_* 或 file:/path，禁止明文。',
   send_email:
     'to 支持字符串或最多 20 项数组（静态邮箱或 {{parent.author_email}} / {{root.author_email}} / {{mention.author_email}}），dedupe_recipients 数组默认 true；禁止指定 from。',
 };

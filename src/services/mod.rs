@@ -16,6 +16,7 @@ pub mod sanitize;
 pub mod schema;
 pub mod secret;
 pub mod settings;
+pub mod signing;
 pub mod statuses;
 pub mod system_settings;
 pub mod webhooks;
