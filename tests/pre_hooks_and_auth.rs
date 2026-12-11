@@ -14,8 +14,9 @@ use loco_rs::environment::Environment;
 use migration::{Migrator, MigratorTrait};
 use rform::app::App;
 use rform::models::{
-    admin_api_tokens, admins, email_outbox, form_groups, forms, pre_hook_runs, submission_events,
-    submissions, webhook_actions, webhook_deliveries, webhook_endpoints,
+    admin_api_tokens, admins, audit_logs, email_outbox, form_groups, forms, pre_hook_runs,
+    sessions, submission_events, submissions, webhook_actions, webhook_deliveries,
+    webhook_endpoints,
 };
 use rform::services::auth::hash_password_async;
 use rform::services::sanitize::{self, SanitizeProfileConfig};
@@ -1253,7 +1254,7 @@ async fn submission_admin_tokens_enforce_scope_expiry_revocation_and_never_unloc
         .send()
         .await
         .unwrap();
-    assert_eq!(r_admin_bearer.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r_admin_bearer.status(), StatusCode::FORBIDDEN);
     let r_admin_cookie = client
         .get(format!("{base_url}/api/admin/me"))
         .header("cookie", format!("rform_session={raw_token}"))
@@ -2158,7 +2159,7 @@ async fn unified_public_admin_auth_full_comment_lifecycle_and_revocation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(admin_me.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(admin_me.status(), StatusCode::FORBIDDEN);
 
     // 8. POST /api/auth/logout immediately revokes token
     let r_logout = client
@@ -2334,7 +2335,7 @@ async fn admin_scope_token_can_access_matching_admin_api() {
         .unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
 
-    let (_, write_token) = api_tokens::create(
+    let (write_model, write_token) = api_tokens::create(
         &db,
         api_tokens::CreateTokenInput {
             admin_id: &admin.id,
@@ -2368,7 +2369,16 @@ async fn admin_scope_token_can_access_matching_admin_api() {
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
 
-    let (_, audit_token) = api_tokens::create(
+    // Bearer mutation must be recorded in audit_logs with the token_id.
+    let bearer_audits = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("bearer_mutation"))
+        .filter(audit_logs::Column::TargetId.eq(write_model.id.clone()))
+        .count(&db)
+        .await
+        .unwrap();
+    assert_eq!(bearer_audits, 1);
+
+    let (audit_model, audit_token) = api_tokens::create(
         &db,
         api_tokens::CreateTokenInput {
             admin_id: &admin.id,
@@ -2384,6 +2394,14 @@ async fn admin_scope_token_can_access_matching_admin_api() {
     .await
     .unwrap();
 
+    // 1. Audit-only token works on GET /api/admin/audit, denied on GET /api/admin/forms
+    let audit_ok = client
+        .get(format!("{base_url}/api/admin/audit"))
+        .bearer_auth(&audit_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audit_ok.status(), StatusCode::OK);
     let denied = client
         .get(format!("{base_url}/api/admin/forms"))
         .bearer_auth(&audit_token)
@@ -2391,6 +2409,129 @@ async fn admin_scope_token_can_access_matching_admin_api() {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // 2. CRITICAL REGRESSION: Bearer auth must NEVER insert any row into `sessions`,
+    //    and replaying the token as a Cookie must NEVER authenticate `/api/admin/me`!
+    let session_count = sessions::Entity::find().count(&db).await.unwrap();
+    assert_eq!(session_count, 0);
+    let escalated_cookie = client
+        .get(format!("{base_url}/api/admin/me"))
+        .header("cookie", format!("rform_session={audit_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(escalated_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. NO token may perform ANY token management operation, nor mutate security settings,
+    //    nor access account/session endpoints!
+    for (method, path) in [
+        (reqwest::Method::GET, "/api/admin/tokens"),
+        (reqwest::Method::POST, "/api/admin/tokens"),
+        (reqwest::Method::DELETE, "/api/admin/tokens/some-id"),
+        (reqwest::Method::PUT, "/api/admin/security-settings"),
+        (reqwest::Method::GET, "/api/admin/me"),
+        (reqwest::Method::POST, "/api/admin/logout"),
+        (reqwest::Method::POST, "/api/admin/logout-all"),
+        (reqwest::Method::POST, "/api/admin/account/password"),
+    ] {
+        let resp = client
+            .request(method.clone(), format!("{base_url}{path}"))
+            .bearer_auth(&write_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for {method} {path} with admin Bearer token"
+        );
+    }
+
+    // 4. Exact segment matching prevents `/api/admin/forms/submissions` from matching submissions scope!
+    let (_, sub_write_token) = api_tokens::create(
+        &db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "admin-sub-write",
+            requested_scopes: &[
+                api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ.to_string(),
+                api_tokens::ADMIN_SCOPE_SUBMISSIONS_WRITE.to_string(),
+            ],
+            form_id: None,
+            group_id: None,
+            expires_days: Some(30),
+            ttl_seconds: None,
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
+    )
+    .await
+    .unwrap();
+    let substring_attack = client
+        .delete(format!(
+            "{base_url}/api/admin/forms/submissions?confirm=true"
+        ))
+        .bearer_auth(&sub_write_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(substring_attack.status(), StatusCode::FORBIDDEN);
+
+    // 5. Admin write tokens CANNOT be permanent (must specify finite expiration <= 365 days)
+    assert!(api_tokens::create(
+        &db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "permanent-admin-write",
+            requested_scopes: &[
+                api_tokens::ADMIN_SCOPE_FORMS_READ.to_string(),
+                api_tokens::ADMIN_SCOPE_FORMS_WRITE.to_string(),
+            ],
+            form_id: None,
+            group_id: None,
+            expires_days: None,
+            ttl_seconds: None,
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
+    )
+    .await
+    .is_err());
+
+    // 6. Admin-scoped tokens cannot be used on public `/api/auth/status` or revoked via `/api/auth/logout`
+    let pub_status = client
+        .get(format!("{base_url}/api/auth/status"))
+        .bearer_auth(&read_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_status.status(), StatusCode::FORBIDDEN);
+    let pub_logout = client
+        .post(format!("{base_url}/api/auth/logout"))
+        .bearer_auth(&read_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_logout.status(), StatusCode::UNAUTHORIZED);
+    // And read_token is STILL active after rejected public logout
+    let still_ok = client
+        .get(format!("{base_url}/api/admin/forms"))
+        .bearer_auth(&read_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_ok.status(), StatusCode::OK);
+
+    // 7. Instant revocation takes effect immediately (zero stale session window)
+    assert!(api_tokens::revoke(&db, &admin.id, &audit_model.id)
+        .await
+        .unwrap());
+    let after_revoke = client
+        .get(format!("{base_url}/api/admin/audit"))
+        .bearer_auth(&audit_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
 
     handle.abort();
 }

@@ -7,9 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration as StdDuration;
 
 use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
-use axum_extra::extract::cookie::CookieJar;
 use chrono::Utc;
 use loco_rs::prelude::*;
 use sea_orm::{
@@ -21,8 +20,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::controllers::admin::{
-    api_error, api_ok, audit, current_admin, json_response, pagination_json, pagination_meta,
-    require_mutation_auth,
+    api_error, api_ok, audit, json_response, pagination_json, pagination_meta, AdminMutationAuth,
+    AdminReadAuth,
 };
 use crate::models::{
     form_groups, forms, pre_hook_runs, submission_events, webhook_actions, webhook_deliveries,
@@ -73,13 +72,9 @@ struct WebhooksQuery {
 
 async fn api_webhooks_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<WebhooksQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
-
     let mut q = webhook_endpoints::Entity::find();
     if let Some(fid) = query
         .form_id
@@ -213,14 +208,10 @@ async fn verify_scope_exists_and_capacity(
 
 async fn api_webhook_create(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Json(mut body): Json<EndpointInput>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     if let Err(err) = webhooks::validate_endpoint_input(&mut body) {
         return Ok(api_error(StatusCode::BAD_REQUEST, err));
     }
@@ -317,12 +308,9 @@ async fn api_webhook_create(
 
 async fn api_webhook_show(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let Some(endpoint) = webhook_endpoints::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -341,15 +329,11 @@ async fn api_webhook_show(
 
 async fn api_webhook_update(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(mut body): Json<EndpointInput>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = webhook_endpoints::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -449,14 +433,10 @@ async fn api_webhook_update(
 
 async fn api_webhook_delete(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = webhook_endpoints::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -496,14 +476,10 @@ async fn api_webhook_delete(
 
 async fn api_webhook_rotate_secret(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     if !ratelimit::allow(
         &format!("admin:webhook_rotate:{}", admin.id),
         10,
@@ -550,15 +526,11 @@ fn default_true_flag() -> bool {
 
 async fn api_webhook_circuit_break(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<CircuitBreakBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     match webhooks::set_circuit_breaker(&ctx.db, &id, body.trip).await {
         Ok(true) => {
             audit(
@@ -589,11 +561,8 @@ async fn api_webhook_circuit_break(
 
 async fn api_webhook_templates_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let templates = webhook_templates::Entity::find()
         .order_by_desc(webhook_templates::Column::Builtin)
         .order_by_asc(webhook_templates::Column::Key)
@@ -626,13 +595,9 @@ struct FormMetaRow {
 
 async fn api_deliveries_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<DeliveriesQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
-
     let status_filter = query
         .status
         .as_deref()
@@ -821,14 +786,10 @@ async fn api_deliveries_index(
 
 async fn api_delivery_retry(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     if !ratelimit::allow(
         &format!("admin:delivery_retry:{}", admin.id),
         30,
@@ -872,12 +833,9 @@ struct EventsQuery {
 
 async fn api_events_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<EventsQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let mut q = submission_events::Entity::find();
     if let Some(sub_id) = query
         .submission_id
@@ -922,12 +880,9 @@ struct PreHookRunsQuery {
 
 async fn api_pre_hook_runs_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<PreHookRunsQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let mut q = pre_hook_runs::Entity::find();
     if let Some(fid) = query
         .form_id

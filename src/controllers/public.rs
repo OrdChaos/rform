@@ -1835,6 +1835,15 @@ async fn auth_status_inner(
         }
     };
 
+    let token_scopes = api_tokens::scopes(&verified.token.scopes);
+    if api_tokens::has_any_admin_scope(&token_scopes) {
+        return results_json_error(
+            StatusCode::FORBIDDEN,
+            "admin_scope_forbidden",
+            "admin-scoped tokens are not accepted on public auth endpoints",
+        );
+    }
+
     let in_scope = if let Some(slug) = form_slug {
         forms::Entity::find()
             .filter(forms::Column::Slug.eq(slug))

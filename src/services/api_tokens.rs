@@ -48,9 +48,6 @@ pub const ADMIN_SCOPE_OUTBOX_READ: &str = "admin:outbox:read";
 pub const ADMIN_SCOPE_OUTBOX_WRITE: &str = "admin:outbox:write";
 pub const ADMIN_SCOPE_AUDIT_READ: &str = "admin:audit:read";
 pub const ADMIN_SCOPE_SETTINGS_READ: &str = "admin:settings:read";
-pub const ADMIN_SCOPE_SETTINGS_WRITE: &str = "admin:settings:write";
-pub const ADMIN_SCOPE_TOKENS_READ: &str = "admin:tokens:read";
-pub const ADMIN_SCOPE_TOKENS_WRITE: &str = "admin:tokens:write";
 
 pub const PUBLIC_SCOPES: [&str; 4] = [
     SCOPE_RESULTS_READ,
@@ -59,7 +56,7 @@ pub const PUBLIC_SCOPES: [&str; 4] = [
     SCOPE_SUBMISSIONS_ADMIN_FIELDS,
 ];
 
-pub const ADMIN_SCOPES: [&str; 15] = [
+pub const ADMIN_SCOPES: [&str; 12] = [
     ADMIN_SCOPE_FORMS_READ,
     ADMIN_SCOPE_FORMS_WRITE,
     ADMIN_SCOPE_GROUPS_READ,
@@ -72,12 +69,9 @@ pub const ADMIN_SCOPES: [&str; 15] = [
     ADMIN_SCOPE_OUTBOX_WRITE,
     ADMIN_SCOPE_AUDIT_READ,
     ADMIN_SCOPE_SETTINGS_READ,
-    ADMIN_SCOPE_SETTINGS_WRITE,
-    ADMIN_SCOPE_TOKENS_READ,
-    ADMIN_SCOPE_TOKENS_WRITE,
 ];
 
-pub const ALL_SCOPES: [&str; 19] = [
+pub const ALL_SCOPES: [&str; 16] = [
     SCOPE_RESULTS_READ,
     SCOPE_RESULTS_ADMIN_FIELDS,
     SCOPE_SUBMISSIONS_ADMIN_SUBMIT,
@@ -94,27 +88,23 @@ pub const ALL_SCOPES: [&str; 19] = [
     ADMIN_SCOPE_OUTBOX_WRITE,
     ADMIN_SCOPE_AUDIT_READ,
     ADMIN_SCOPE_SETTINGS_READ,
-    ADMIN_SCOPE_SETTINGS_WRITE,
-    ADMIN_SCOPE_TOKENS_READ,
-    ADMIN_SCOPE_TOKENS_WRITE,
 ];
 
 pub const PUBLIC_LOGIN_DEFAULT_SCOPES: [&str; 4] = PUBLIC_SCOPES;
 
-pub const ADMIN_PAIRS: [(&str, &str); 7] = [
+pub const ADMIN_PAIRS: [(&str, &str); 5] = [
     (ADMIN_SCOPE_FORMS_WRITE, ADMIN_SCOPE_FORMS_READ),
     (ADMIN_SCOPE_GROUPS_WRITE, ADMIN_SCOPE_GROUPS_READ),
     (ADMIN_SCOPE_SUBMISSIONS_WRITE, ADMIN_SCOPE_SUBMISSIONS_READ),
     (ADMIN_SCOPE_WEBHOOKS_WRITE, ADMIN_SCOPE_WEBHOOKS_READ),
     (ADMIN_SCOPE_OUTBOX_WRITE, ADMIN_SCOPE_OUTBOX_READ),
-    (ADMIN_SCOPE_SETTINGS_WRITE, ADMIN_SCOPE_SETTINGS_READ),
-    (ADMIN_SCOPE_TOKENS_WRITE, ADMIN_SCOPE_TOKENS_READ),
 ];
 
 pub const WRITE_MIN_TTL_SECS: i64 = 60;
-pub const WRITE_MAX_TTL_SECS: i64 = 86_400; // 24 hours max for write/login tokens
-pub const MANUAL_WRITE_DEFAULT_TTL_SECS: i64 = 3_600; // 1 hour default for manual write tokens
+pub const WRITE_MAX_TTL_SECS: i64 = 86_400; // 24 hours max for public write/login tokens
+pub const MANUAL_WRITE_DEFAULT_TTL_SECS: i64 = 3_600; // 1 hour default for manual public write tokens
 pub const LOGIN_DEFAULT_TTL_SECS: i64 = 86_400; // 24 hours default for public login tokens
+pub const ADMIN_WRITE_MAX_DAYS: i64 = 365; // 1 year max for admin:*:write tokens (never permanent)
 
 pub const MAX_ACTIVE_MANUAL_TOKENS_PER_ADMIN: u64 = 50;
 pub const MAX_ACTIVE_LOGIN_TOKENS_PER_ADMIN: usize = 25;
@@ -192,6 +182,10 @@ pub fn has_any_admin_scope(list: &[String]) -> bool {
     list.iter().any(|s| is_admin_scope(s))
 }
 
+pub fn has_any_admin_write_scope(list: &[String]) -> bool {
+    list.iter().any(|s| is_admin_write_scope(s))
+}
+
 pub fn has_any_public_scope(list: &[String]) -> bool {
     list.iter().any(|s| PUBLIC_SCOPES.contains(&s.as_str()))
 }
@@ -253,6 +247,7 @@ pub fn validate_short_ttl_seconds(ttl_seconds: i64) -> Result<i64, String> {
 
 pub fn resolve_expiration(
     require_short_lived: bool,
+    require_admin_write_expiry: bool,
     origin: &str,
     expires_days: Option<i64>,
     ttl_seconds: Option<i64>,
@@ -268,7 +263,8 @@ pub fn resolve_expiration(
                 WRITE_MAX_TTL_SECS
             } else {
                 return Err(
-                    "含写入权限或外部登录签发的凭证最长有效期为 24 小时（86400 秒）".to_string(),
+                    "含公开写入权限或外部登录签发的凭证最长有效期为 24 小时（86400 秒）"
+                        .to_string(),
                 );
             }
         } else if origin == ORIGIN_LOGIN {
@@ -277,6 +273,29 @@ pub fn resolve_expiration(
             MANUAL_WRITE_DEFAULT_TTL_SECS
         };
         return Ok(Some(Duration::seconds(secs)));
+    }
+
+    if require_admin_write_expiry {
+        let max_admin_write_secs = ADMIN_WRITE_MAX_DAYS * 86_400;
+        if let Some(ttl) = ttl_seconds {
+            if !(WRITE_MIN_TTL_SECS..=max_admin_write_secs).contains(&ttl) {
+                return Err(format!(
+                    "含管理员写入权限的凭证有效期必须在 {WRITE_MIN_TTL_SECS} 秒至 {ADMIN_WRITE_MAX_DAYS} 天之间"
+                ));
+            }
+            return Ok(Some(Duration::seconds(ttl)));
+        }
+        if let Some(days) = expires_days {
+            if !(1..=ADMIN_WRITE_MAX_DAYS).contains(&days) {
+                return Err(format!(
+                    "含管理员写入权限的凭证有效期天数必须在 1 到 {ADMIN_WRITE_MAX_DAYS} 天之间"
+                ));
+            }
+            return Ok(Some(Duration::days(days)));
+        }
+        return Err(format!(
+            "含管理员写入权限的凭证必须设置有限有效期（1 至 {ADMIN_WRITE_MAX_DAYS} 天），禁止永不过期"
+        ));
     }
 
     if let Some(ttl) = ttl_seconds {
@@ -326,6 +345,7 @@ pub async fn create(
     }
     let require_scoped_short_lived =
         !has_admin && (has_any_write_scope(&validated_scopes) || origin == ORIGIN_LOGIN);
+    let require_admin_write_expiry = has_any_admin_write_scope(&validated_scopes);
 
     let form_id = input
         .form_id
@@ -356,6 +376,7 @@ pub async fn create(
 
     let duration = resolve_expiration(
         require_scoped_short_lived,
+        require_admin_write_expiry,
         origin,
         input.expires_days,
         input.ttl_seconds,
@@ -485,8 +506,10 @@ pub async fn revoke(db: &DatabaseConnection, admin_id: &str, id: &str) -> Result
     Ok(true)
 }
 
-/// Revokes a single token presented via Bearer header (self-logout).
-/// Returns `Ok(Some((token_id, admin_id)))` when an active token was revoked.
+/// Revokes a single public-login token (`origin == "login"`) presented via
+/// Bearer header (self-logout). Manual PATs and admin-scope tokens cannot be
+/// revoked through this endpoint.
+/// Returns `Ok(Some((token_id, admin_id)))` when an active login token was revoked.
 pub async fn revoke_by_raw(
     db: &DatabaseConnection,
     raw_token: &str,
@@ -504,7 +527,7 @@ pub async fn revoke_by_raw(
     else {
         return Ok(None);
     };
-    if token.revoked_at.is_some() {
+    if token.revoked_at.is_some() || token.origin != ORIGIN_LOGIN {
         return Ok(None);
     }
     let token_id = token.id.clone();
@@ -670,32 +693,39 @@ mod tests {
 
     #[test]
     fn expiration_rules_enforce_short_ttl_for_write_and_login() {
-        // Write / login requires short TTL (60s..=86400s)
+        // Public write / login requires short TTL (60s..=86400s)
         assert_eq!(
-            resolve_expiration(true, ORIGIN_LOGIN, None, None).unwrap(),
+            resolve_expiration(true, false, ORIGIN_LOGIN, None, None).unwrap(),
             Some(Duration::seconds(LOGIN_DEFAULT_TTL_SECS))
         );
         assert_eq!(
-            resolve_expiration(true, ORIGIN_MANUAL, None, None).unwrap(),
+            resolve_expiration(true, false, ORIGIN_MANUAL, None, None).unwrap(),
             Some(Duration::seconds(MANUAL_WRITE_DEFAULT_TTL_SECS))
         );
-        assert!(resolve_expiration(true, ORIGIN_MANUAL, None, Some(59)).is_err());
-        assert!(resolve_expiration(true, ORIGIN_MANUAL, None, Some(86_401)).is_err());
-        assert!(resolve_expiration(true, ORIGIN_MANUAL, Some(2), None).is_err());
+        assert!(resolve_expiration(true, false, ORIGIN_MANUAL, None, Some(59)).is_err());
+        assert!(resolve_expiration(true, false, ORIGIN_MANUAL, None, Some(86_401)).is_err());
+        assert!(resolve_expiration(true, false, ORIGIN_MANUAL, Some(2), None).is_err());
         assert_eq!(
-            resolve_expiration(true, ORIGIN_MANUAL, Some(1), None).unwrap(),
+            resolve_expiration(true, false, ORIGIN_MANUAL, Some(1), None).unwrap(),
             Some(Duration::seconds(86_400))
+        );
+        // Admin write requires finite expiration (1..=365 days), never permanent
+        assert!(resolve_expiration(false, true, ORIGIN_MANUAL, None, None).is_err());
+        assert!(resolve_expiration(false, true, ORIGIN_MANUAL, Some(366), None).is_err());
+        assert_eq!(
+            resolve_expiration(false, true, ORIGIN_MANUAL, Some(90), None).unwrap(),
+            Some(Duration::days(90))
         );
         // Read-only manual allows non-expiring or multi-day
         assert_eq!(
-            resolve_expiration(false, ORIGIN_MANUAL, None, None).unwrap(),
+            resolve_expiration(false, false, ORIGIN_MANUAL, None, None).unwrap(),
             None
         );
         assert_eq!(
-            resolve_expiration(false, ORIGIN_MANUAL, Some(30), None).unwrap(),
+            resolve_expiration(false, false, ORIGIN_MANUAL, Some(30), None).unwrap(),
             Some(Duration::days(30))
         );
-        assert!(resolve_expiration(false, ORIGIN_MANUAL, Some(1), Some(60)).is_err());
+        assert!(resolve_expiration(false, false, ORIGIN_MANUAL, Some(1), Some(60)).is_err());
     }
 }
 
@@ -722,6 +752,13 @@ mod admin_scope_tests {
             SCOPE_RESULTS_READ.to_string(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn token_management_and_settings_write_scopes_are_rejected() {
+        assert!(validate_scopes(&["admin:tokens:read".to_string()]).is_err());
+        assert!(validate_scopes(&["admin:tokens:write".to_string()]).is_err());
+        assert!(validate_scopes(&["admin:settings:write".to_string()]).is_err());
     }
 
     #[test]

@@ -137,6 +137,20 @@ fn evict_if_needed(buckets: &mut HashMap<String, Bucket>, now: Instant, capacity
 /// With the `remote_ip` middleware configured to the `ConnectInfo` source the
 /// extractor always yields the raw peer address, so forwarded headers are only
 /// consulted when `TRUST_PROXY=true` (and were overwritten by our own nginx).
+pub fn client_ip_from_headers_and_peer(
+    headers: &axum::http::HeaderMap,
+    peer: Option<IpAddr>,
+) -> String {
+    let trust_proxy = env_bool("TRUST_PROXY", false);
+    if trust_proxy {
+        if let Some(ip) = parse_forwarded_ip(headers) {
+            return ip.to_string();
+        }
+    }
+    peer.map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 pub fn client_ip(
     headers: &axum::http::HeaderMap,
     remote: loco_rs::controller::middleware::remote_ip::RemoteIP,

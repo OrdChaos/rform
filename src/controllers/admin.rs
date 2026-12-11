@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::time::Duration as StdDuration;
 
 use ::cookie::SameSite;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Json, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, Json, Path, Query, Request, State,
+};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
@@ -454,9 +458,107 @@ pub(crate) async fn require_mutation_auth(
     Ok((admin, session))
 }
 
-/// Admin Bearer tokens can access `/api/admin/*` only through explicitly
-/// configured admin scopes. They are converted into a short-lived alias session
-/// for the existing handlers, which keeps cookie-auth and CSRF behavior intact.
+/// Authenticated admin identity attached to `request.extensions()` ONLY by
+/// `admin_bearer_auth` after verifying token hash, revocation, expiration,
+/// rate limits, and exact route scope. Never touches the `sessions` table.
+#[derive(Clone, Debug)]
+pub(crate) struct AdminBearerContext {
+    pub admin: admins::Model,
+    pub token_id: String,
+}
+
+/// Extractor for admin read endpoints that accept either an interactive
+/// browser session cookie OR a scope-verified admin Bearer token.
+pub(crate) struct AdminReadAuth {
+    pub admin: admins::Model,
+    #[allow(dead_code)]
+    pub token_id: Option<String>,
+}
+
+/// Extractor for admin mutation endpoints that accept either an interactive
+/// browser session cookie (+ same-origin + CSRF) OR a scope-verified admin
+/// Bearer token (+ same-origin when `Origin` is present).
+pub(crate) struct AdminMutationAuth {
+    pub admin: admins::Model,
+    #[allow(dead_code)]
+    pub token_id: Option<String>,
+}
+
+impl FromRequestParts<AppContext> for AdminReadAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppContext,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        if let Some(bearer) = parts.extensions.get::<AdminBearerContext>() {
+            return Ok(Self {
+                admin: bearer.admin.clone(),
+                token_id: Some(bearer.token_id.clone()),
+            });
+        }
+        // Defense-in-depth: never silently fall back to Cookie when Bearer was sent.
+        if api_tokens::bearer(&parts.headers).is_some() {
+            return Err(admin_bearer_error(
+                StatusCode::FORBIDDEN,
+                "API Token 无权访问此管理接口",
+            ));
+        }
+        let jar = CookieJar::from_headers(&parts.headers);
+        let Some((admin, _session)) = current_admin(state, &jar).await else {
+            return Err(api_error(StatusCode::UNAUTHORIZED, "未登录"));
+        };
+        Ok(Self {
+            admin,
+            token_id: None,
+        })
+    }
+}
+
+impl FromRequestParts<AppContext> for AdminMutationAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppContext,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        if let Some(bearer) = parts.extensions.get::<AdminBearerContext>() {
+            if !same_origin_ok(state, &parts.headers) {
+                return Err(admin_bearer_error(StatusCode::FORBIDDEN, "跨站请求被拒绝"));
+            }
+            return Ok(Self {
+                admin: bearer.admin.clone(),
+                token_id: Some(bearer.token_id.clone()),
+            });
+        }
+        if api_tokens::bearer(&parts.headers).is_some() {
+            return Err(admin_bearer_error(
+                StatusCode::FORBIDDEN,
+                "API Token 无权访问此管理接口",
+            ));
+        }
+        let jar = CookieJar::from_headers(&parts.headers);
+        let (admin, _session) = require_mutation_auth(state, &jar, &parts.headers).await?;
+        Ok(Self {
+            admin,
+            token_id: None,
+        })
+    }
+}
+
+fn admin_bearer_error(status: StatusCode, message: impl Into<String>) -> Response {
+    let mut resp = api_error(status, message);
+    resp.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Authorization"));
+    resp
+}
+
+/// Admin Bearer tokens can access `/api/admin/*` ONLY through explicitly
+/// configured admin scopes. Verified tokens are attached strictly in-memory via
+/// `request.extensions()` — NEVER written to `sessions` and NEVER converted
+/// into cookies. Token management (`/api/admin/tokens*`), account/session
+/// endpoints, and security-settings writes are unconditionally rejected for all
+/// Bearer tokens.
 pub async fn admin_bearer_auth(
     State(ctx): State<AppContext>,
     mut request: Request,
@@ -466,166 +568,224 @@ pub async fn admin_bearer_auth(
         return next.run(request).await;
     };
     let path = request.uri().path().to_string();
-    if !path.starts_with("/api/admin") {
+    if path != "/api/admin" && !path.starts_with("/api/admin/") {
         return next.run(request).await;
     }
-    if matches!(
-        path.as_str(),
-        "/api/admin/login"
-            | "/api/admin/login-config"
-            | "/api/admin/logout"
-            | "/api/admin/logout-all"
-            | "/api/admin/account/password"
-            | "/api/admin/me"
-    ) {
-        return next.run(request).await;
+
+    // Reject path anomalies and fail closed on any endpoint not explicitly
+    // mapped to an admin Bearer scope (including `/api/admin/tokens*`,
+    // `/api/admin/me`, `/api/admin/login*`, `/api/admin/logout*`,
+    // `/api/admin/account/*`, and `PUT /api/admin/security-settings`).
+    if path.contains("//") || path.contains("..") || path.contains("%2f") || path.contains("%2F") {
+        return admin_bearer_error(StatusCode::FORBIDDEN, "无效的管理接口路径");
     }
     let Some(required_scope) = required_admin_scope(request.method(), &path) else {
-        return next.run(request).await;
+        return admin_bearer_error(
+            StatusCode::FORBIDDEN,
+            "API Token 无权访问此管理接口，请使用管理员登录会话",
+        );
     };
+
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let ip = ratelimit::client_ip_from_headers_and_peer(request.headers(), peer_ip);
 
     let verified = match api_tokens::verify_token(&ctx.db, &raw_token).await {
         Ok(api_tokens::VerifyOutcome::Valid(verified)) => verified,
         Ok(api_tokens::VerifyOutcome::Expired) => {
-            return api_error(StatusCode::UNAUTHORIZED, "管理员 Token 已过期");
+            return admin_bearer_error(StatusCode::UNAUTHORIZED, "管理员 Token 已过期");
         }
-        Ok(api_tokens::VerifyOutcome::ScopeMismatch) => {
-            return api_error(StatusCode::FORBIDDEN, "管理员 Token 权限不足");
-        }
-        Ok(api_tokens::VerifyOutcome::Invalid) => {
-            return api_error(StatusCode::UNAUTHORIZED, "管理员 Token 无效");
+        Ok(api_tokens::VerifyOutcome::ScopeMismatch | api_tokens::VerifyOutcome::Invalid) => {
+            if !ratelimit::allow(
+                &format!("admin_bearer_fail:{ip}"),
+                10,
+                StdDuration::from_secs(60),
+            ) {
+                return admin_bearer_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "无效 Token 尝试过于频繁，请稍后再试",
+                );
+            }
+            return admin_bearer_error(StatusCode::UNAUTHORIZED, "管理员 Token 无效");
         }
         Err(e) => {
             tracing::warn!(error = %e, "admin bearer token verification failed");
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员 Token 校验失败");
+            return admin_bearer_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员 Token 校验失败");
         }
     };
-    if !api_tokens::has_scope(&verified.token, required_scope) {
-        return api_error(
+
+    if verified.token.origin != api_tokens::ORIGIN_MANUAL
+        || verified.token.form_id.is_some()
+        || verified.token.group_id.is_some()
+        || !api_tokens::has_scope(&verified.token, required_scope)
+    {
+        return admin_bearer_error(
             StatusCode::FORBIDDEN,
             format!("管理员 Token 缺少权限: {required_scope}"),
         );
     }
 
-    let csrf = match ensure_admin_alias_session(&ctx, &raw_token, &verified.admin.id).await {
-        Ok(csrf) => csrf,
-        Err(e) => {
-            tracing::warn!(error = %e, "create admin alias session failed");
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员会话初始化失败");
-        }
-    };
-    let cookie = match HeaderValue::from_str(&format!("{SESSION_COOKIE}={raw_token}")) {
-        Ok(value) => value,
-        Err(_) => return api_error(StatusCode::UNAUTHORIZED, "管理员 Token 无效"),
-    };
-    let csrf_value = match HeaderValue::from_str(&csrf) {
-        Ok(value) => value,
-        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员会话初始化失败"),
-    };
-    request.headers_mut().insert(header::COOKIE, cookie);
-    request
+    let is_mutation = request.method() != Method::GET && request.method() != Method::HEAD;
+    let method_str = request.method().as_str().to_string();
+    let admin_id = verified.admin.id.clone();
+    let token_id = verified.token.id.clone();
+
+    request.extensions_mut().insert(AdminBearerContext {
+        admin: verified.admin,
+        token_id: token_id.clone(),
+    });
+    let mut response = next.run(request).await;
+    if is_mutation && response.status().is_success() {
+        audit(
+            &ctx,
+            &admin_id,
+            "bearer_mutation",
+            "api_token",
+            Some(&token_id),
+            Some(&format!("{method_str} {path} (scope={required_scope})")),
+        )
+        .await;
+    }
+    response
         .headers_mut()
-        .insert(HeaderName::from_static("x-csrf-token"), csrf_value);
-    next.run(request).await
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Authorization"));
+    response
 }
 
 fn required_admin_scope(method: &Method, path: &str) -> Option<&'static str> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let read = method == Method::GET || method == Method::HEAD;
-    if path.contains("/submissions") {
-        return Some(if read {
-            api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ
-        } else {
-            api_tokens::ADMIN_SCOPE_SUBMISSIONS_WRITE
-        });
-    }
-    if path.starts_with("/api/admin/form-groups") {
-        return Some(if read {
-            api_tokens::ADMIN_SCOPE_GROUPS_READ
-        } else {
-            api_tokens::ADMIN_SCOPE_GROUPS_WRITE
-        });
-    }
-    if path.starts_with("/api/admin/forms") {
-        return Some(if read {
-            api_tokens::ADMIN_SCOPE_FORMS_READ
-        } else {
-            api_tokens::ADMIN_SCOPE_FORMS_WRITE
-        });
-    }
-    if path.starts_with("/api/admin/webhooks")
-        || path.starts_with("/api/admin/webhook-templates")
-        || path.starts_with("/api/admin/webhook-deliveries")
-        || path.starts_with("/api/admin/pre-hook-runs")
-        || path.starts_with("/api/admin/events")
-    {
-        return Some(if read {
-            api_tokens::ADMIN_SCOPE_WEBHOOKS_READ
-        } else {
-            api_tokens::ADMIN_SCOPE_WEBHOOKS_WRITE
-        });
-    }
-    if path.starts_with("/api/admin/outbox") {
-        return Some(if read {
-            api_tokens::ADMIN_SCOPE_OUTBOX_READ
-        } else {
-            api_tokens::ADMIN_SCOPE_OUTBOX_WRITE
-        });
-    }
-    if path.starts_with("/api/admin/audit") {
-        return Some(api_tokens::ADMIN_SCOPE_AUDIT_READ);
-    }
-    if path.starts_with("/api/admin/security-settings") {
-        return Some(if read {
-            api_tokens::ADMIN_SCOPE_SETTINGS_READ
-        } else {
-            api_tokens::ADMIN_SCOPE_SETTINGS_WRITE
-        });
-    }
-    if path.starts_with("/api/admin/tokens") {
-        return Some(if read {
-            api_tokens::ADMIN_SCOPE_TOKENS_READ
-        } else {
-            api_tokens::ADMIN_SCOPE_TOKENS_WRITE
-        });
-    }
-    None
-}
 
-async fn ensure_admin_alias_session(
-    ctx: &AppContext,
-    raw_token: &str,
-    admin_id: &str,
-) -> std::result::Result<String, String> {
-    let now = Utc::now();
-    let token_hash = hash_token(raw_token);
-    if let Some(existing) = sessions::Entity::find()
-        .filter(sessions::Column::TokenHash.eq(&token_hash))
-        .one(&ctx.db)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        if existing.expires_at > now {
-            return Ok(existing.csrf);
+    match segs.as_slice() {
+        // Submissions
+        ["api", "admin", "submissions"] if read => Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ),
+        ["api", "admin", "submissions", _] if read => {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ)
         }
-        sessions::Entity::delete_by_id(existing.id)
-            .exec(&ctx.db)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+        ["api", "admin", "submissions", _]
+            if method == Method::PATCH || method == Method::DELETE =>
+        {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_WRITE)
+        }
+        ["api", "admin", "submissions", _, "archive" | "restore"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_WRITE)
+        }
+        ["api", "admin", "submissions", _, "purge"] if method == Method::DELETE => {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_WRITE)
+        }
 
-    let csrf = random_hex(32);
-    sessions::Entity::insert(sessions::ActiveModel {
-        id: Set(Uuid::new_v4().to_string()),
-        admin_id: Set(admin_id.to_string()),
-        token_hash: Set(token_hash),
-        csrf: Set(csrf.clone()),
-        expires_at: Set(now + Duration::hours(SESSION_HOURS)),
-        created_at: Set(now),
-    })
-    .exec(&ctx.db)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(csrf)
+        // Forms & form submissions
+        ["api", "admin", "forms"] if read => Some(api_tokens::ADMIN_SCOPE_FORMS_READ),
+        ["api", "admin", "forms"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_FORMS_WRITE)
+        }
+        ["api", "admin", "forms", _] if read => Some(api_tokens::ADMIN_SCOPE_FORMS_READ),
+        ["api", "admin", "forms", _] if method == Method::PUT || method == Method::DELETE => {
+            Some(api_tokens::ADMIN_SCOPE_FORMS_WRITE)
+        }
+        ["api", "admin", "forms", _, "archive" | "reconcile-counters"]
+            if method == Method::POST =>
+        {
+            Some(api_tokens::ADMIN_SCOPE_FORMS_WRITE)
+        }
+        ["api", "admin", "forms", _, "submissions"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ)
+        }
+        ["api", "admin", "forms", _, "submissions", "export"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ)
+        }
+        ["api", "admin", "forms", _, "submissions", "bulk"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_WRITE)
+        }
+
+        // Form groups & group forms / template jobs / group submissions
+        ["api", "admin", "form-groups"] if read => Some(api_tokens::ADMIN_SCOPE_GROUPS_READ),
+        ["api", "admin", "form-groups"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_WRITE)
+        }
+        ["api", "admin", "form-groups", _] if read => Some(api_tokens::ADMIN_SCOPE_GROUPS_READ),
+        ["api", "admin", "form-groups", _] if method == Method::PUT || method == Method::DELETE => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_WRITE)
+        }
+        ["api", "admin", "form-groups", _, "template"] if method == Method::PUT => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_WRITE)
+        }
+        ["api", "admin", "form-groups", _, "template", "jobs"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_READ)
+        }
+        ["api", "admin", "form-groups", _, "template", "jobs", _] if read => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_READ)
+        }
+        ["api", "admin", "form-groups", _, "template", "jobs", _, "retry"]
+            if method == Method::POST =>
+        {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_WRITE)
+        }
+        ["api", "admin", "form-groups", _, "forms"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_READ)
+        }
+        ["api", "admin", "form-groups", _, "forms"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_WRITE)
+        }
+        ["api", "admin", "form-groups", _, "forms", "batch"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_WRITE)
+        }
+        ["api", "admin", "form-groups", _, "forms", _] if method == Method::PATCH => {
+            Some(api_tokens::ADMIN_SCOPE_GROUPS_WRITE)
+        }
+        ["api", "admin", "form-groups", _, "submissions"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ)
+        }
+
+        // Webhooks, templates, deliveries, pre-hook runs, events
+        ["api", "admin", "webhooks"] if read => Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_READ),
+        ["api", "admin", "webhooks"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_WRITE)
+        }
+        ["api", "admin", "webhooks", _] if read => Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_READ),
+        ["api", "admin", "webhooks", _] if method == Method::PUT || method == Method::DELETE => {
+            Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_WRITE)
+        }
+        ["api", "admin", "webhooks", _, "rotate-secret" | "circuit-break"]
+            if method == Method::POST =>
+        {
+            Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_WRITE)
+        }
+        ["api", "admin", "webhook-templates"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_READ)
+        }
+        ["api", "admin", "webhook-deliveries"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_READ)
+        }
+        ["api", "admin", "webhook-deliveries", _, "retry"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_WRITE)
+        }
+        ["api", "admin", "pre-hook-runs"] if read => Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_READ),
+        ["api", "admin", "events"] if read => Some(api_tokens::ADMIN_SCOPE_WEBHOOKS_READ),
+
+        // Outbox
+        ["api", "admin", "outbox"] if read => Some(api_tokens::ADMIN_SCOPE_OUTBOX_READ),
+        ["api", "admin", "outbox", _, "retry"] if method == Method::POST => {
+            Some(api_tokens::ADMIN_SCOPE_OUTBOX_WRITE)
+        }
+
+        // Audit
+        ["api", "admin", "audit"] if read => Some(api_tokens::ADMIN_SCOPE_AUDIT_READ),
+
+        // Security settings (READ-ONLY for Bearer tokens; writes require interactive cookie session)
+        ["api", "admin", "security-settings"] if read => {
+            Some(api_tokens::ADMIN_SCOPE_SETTINGS_READ)
+        }
+
+        // Token management (`/api/admin/tokens*`), account/session endpoints, and any unknown path:
+        // unconditionally forbidden for Bearer tokens.
+        _ => None,
+    }
 }
 
 pub(crate) async fn audit(
@@ -1216,11 +1376,8 @@ fn security_settings_json(status: &system_settings::AdminLoginCapStatus) -> Valu
 
 async fn api_security_settings_show(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let status = system_settings::get_admin_login_cap_status(&ctx.db).await;
     Ok(api_ok(security_settings_json(&status)))
 }
@@ -1761,13 +1918,9 @@ struct FormIndexRow {
 
 async fn api_forms_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<FormsIndexQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
-
     let mut form_query = forms::Entity::find();
     if !query.include_archived.unwrap_or(false) {
         form_query = form_query.filter(forms::Column::ArchivedAt.is_null());
@@ -2006,12 +2159,9 @@ fn form_detail_json(ctx: &AppContext, form: &forms::Model) -> Value {
 
 async fn api_form_show(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let Some(form) = forms::Entity::find_by_id(id).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
@@ -2098,14 +2248,10 @@ fn prepare_form_upsert(
 
 async fn api_form_create(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Json(body): Json<FormUpsertBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let (name, slug, description, is_active, schema_value, settings) =
         match prepare_form_upsert(body) {
             Ok(v) => v,
@@ -2156,15 +2302,11 @@ async fn api_form_create(
 
 async fn api_form_update(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<FormUpsertBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
@@ -2209,14 +2351,10 @@ async fn api_form_update(
 
 async fn api_form_reconcile_counters(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(form) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
@@ -2260,15 +2398,11 @@ struct FormArchiveBody {
 
 async fn api_form_archive(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<FormArchiveBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
@@ -2304,15 +2438,11 @@ struct ConfirmQuery {
 
 async fn api_form_delete(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Query(query): Query<ConfirmQuery>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
@@ -2460,13 +2590,10 @@ fn submission_filter(
 
 async fn api_submissions_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
     Query(query): Query<SubmissionsQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let Some(form) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
@@ -2846,13 +2973,11 @@ fn download_response(body: Body, content_type: &'static str, disposition: String
 
 async fn api_submissions_export(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    auth: AdminReadAuth,
     Path(id): Path<String>,
     Query(query): Query<ExportQuery>,
 ) -> Result<Response> {
-    let Some((admin, _session)) = current_admin(&ctx, &jar).await else {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    };
+    let admin = auth.admin;
     let Some(form) = forms::Entity::find_by_id(id.clone()).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "表单不存在"));
     };
@@ -2935,15 +3060,11 @@ struct BulkBody {
 
 async fn api_submissions_bulk(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(form_id): Path<String>,
     Json(body): Json<BulkBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     if !ratelimit::allow(
         &format!("admin:bulk:{}", admin.id),
         30,
@@ -3233,12 +3354,9 @@ fn next_uuid_prefix_upper(prefix: &str) -> Option<String> {
 
 async fn api_submission_lookup(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<LookupQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
     if q.is_empty() {
         return Ok(api_ok(json!({ "matches": [], "exact": null })));
@@ -3477,12 +3595,9 @@ async fn submission_detail_payload(
 
 async fn api_submission_show(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let Some(submission) = submissions::Entity::find_by_id(id).one(&ctx.db).await? else {
         return Ok(api_error(StatusCode::NOT_FOUND, "记录不存在"));
     };
@@ -3508,15 +3623,11 @@ struct SubmissionUpdateBody {
 
 async fn api_submission_update(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<SubmissionUpdateBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -3663,14 +3774,10 @@ async fn api_submission_update(
 
 async fn api_submission_archive(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -3754,14 +3861,10 @@ async fn api_submission_archive(
 /// `submission.deleted`, keeps recovery window until purge).
 async fn api_submission_delete(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -3835,14 +3938,10 @@ async fn api_submission_delete(
 
 async fn api_submission_restore(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(existing) = submissions::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -3899,15 +3998,11 @@ async fn api_submission_restore(
 /// Stage 2 deletion: permanent physical purge (requires `confirm=true`).
 async fn api_submission_purge(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Query(query): Query<ConfirmQuery>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     if query.confirm != Some(true) {
         return Ok(api_error(
             StatusCode::BAD_REQUEST,
@@ -3979,12 +4074,9 @@ struct AdminEmailRow {
 
 async fn api_outbox_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<PageQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let mut q = email_outbox::Entity::find();
     let cursor_raw = query
         .cursor
@@ -4074,14 +4166,10 @@ async fn api_outbox_index(
 
 async fn api_outbox_retry(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     match email::retry_outbox_row(&ctx.db, &id).await {
         Ok(true) => {
             audit(&ctx, &admin.id, "retry", "email_outbox", Some(&id), None).await;
@@ -4103,12 +4191,9 @@ async fn api_outbox_retry(
 
 async fn api_audit_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<PageQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let mut q = audit_logs::Entity::find();
     let cursor_raw = query
         .cursor

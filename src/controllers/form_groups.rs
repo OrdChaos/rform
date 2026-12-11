@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration as StdDuration;
 
 use axum::response::Response;
-use axum_extra::extract::cookie::CookieJar;
 use chrono::Utc;
 use loco_rs::prelude::*;
 use sea_orm::{
@@ -22,9 +21,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::controllers::admin::{
-    api_error, api_ok, audit, current_admin, json_response, like_contains, pagination_json,
-    pagination_json_with_size, pagination_meta, pagination_meta_with_size, require_mutation_auth,
-    search_condition,
+    api_error, api_ok, audit, json_response, like_contains, pagination_json,
+    pagination_json_with_size, pagination_meta, pagination_meta_with_size, search_condition,
+    AdminMutationAuth, AdminReadAuth,
 };
 use crate::models::{
     email_outbox, form_group_template_applies, form_group_template_versions, form_groups, forms,
@@ -247,12 +246,9 @@ async fn form_counts_by_group(
 
 async fn api_groups_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Query(query): Query<PageQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let mut base = form_groups::Entity::find().filter(form_groups::Column::DeletedAt.is_null());
     let cursor_raw = query
         .cursor
@@ -336,14 +332,10 @@ async fn api_groups_index(
 
 async fn api_group_create(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Json(body): Json<GroupCreateBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let name = match validate_group_name(&body.name) {
         Ok(name) => name,
         Err(err) => return Ok(api_error(StatusCode::BAD_REQUEST, err)),
@@ -425,12 +417,9 @@ async fn api_group_create(
 
 async fn api_group_show(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let group = match find_group(&ctx, &id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -441,15 +430,11 @@ async fn api_group_show(
 
 async fn api_group_update(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<GroupUpdateBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let group = match find_group(&ctx, &id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -495,15 +480,11 @@ async fn api_group_update(
 
 async fn api_group_delete(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Query(query): Query<GroupDeleteQuery>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let Some(group) = form_groups::Entity::find_by_id(id.clone())
         .one(&ctx.db)
         .await?
@@ -608,15 +589,11 @@ async fn api_group_delete(
 
 async fn api_group_template_update(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<TemplateUpdateBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let group = match find_group(&ctx, &id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -741,13 +718,10 @@ async fn api_group_template_update(
 
 async fn api_group_template_jobs(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let group = match find_group(&ctx, &id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -830,12 +804,9 @@ async fn api_group_template_jobs(
 
 async fn api_group_template_job(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path((group_id, job_id)): Path<(String, String)>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let group = match find_group(&ctx, &group_id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -854,14 +825,10 @@ async fn api_group_template_job(
 
 async fn api_group_template_job_retry(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Path((group_id, job_id)): Path<(String, String)>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let group = match find_group(&ctx, &group_id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -901,13 +868,10 @@ async fn api_group_template_job_retry(
 
 async fn api_group_forms_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
     Query(query): Query<FormsQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let group = match find_group(&ctx, &id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -994,15 +958,11 @@ async fn api_group_forms_index(
 
 async fn api_group_form_create(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<FormCreateBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let group = match find_group(&ctx, &id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -1052,15 +1012,11 @@ async fn api_group_form_create(
 
 async fn api_group_form_update(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Path((group_id, form_id)): Path<(String, String)>,
     Json(body): Json<FormPatchBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     let group = match find_group(&ctx, &group_id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
@@ -1123,15 +1079,11 @@ async fn api_group_form_update(
 
 async fn api_group_form_batch(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    auth: AdminMutationAuth,
     Path(id): Path<String>,
     Json(body): Json<FormBatchBody>,
 ) -> Result<Response> {
-    let (admin, _session) = match require_mutation_auth(&ctx, &jar, &headers).await {
-        Ok(pair) => pair,
-        Err(resp) => return Ok(resp),
-    };
+    let admin = auth.admin;
     if !ratelimit::allow(
         &format!("admin:group_batch:{}", admin.id),
         20,
@@ -1235,13 +1187,10 @@ fn summarize_payload(payload: &Value) -> String {
 
 async fn api_group_submissions_index(
     State(ctx): State<AppContext>,
-    jar: CookieJar,
+    _auth: AdminReadAuth,
     Path(id): Path<String>,
     Query(query): Query<GroupSubmissionsQuery>,
 ) -> Result<Response> {
-    if current_admin(&ctx, &jar).await.is_none() {
-        return Ok(api_error(StatusCode::UNAUTHORIZED, "未登录"));
-    }
     let group = match find_group(&ctx, &id).await {
         Ok(group) => group,
         Err(resp) => return Ok(resp),
