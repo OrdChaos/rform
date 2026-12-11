@@ -22,7 +22,7 @@ use rform::services::sanitize::{self, SanitizeProfileConfig};
 use rform::services::schema;
 use rform::services::settings::FormSettings;
 use rform::services::webhooks::{
-    self, ActionInput, EndpointInput, PreHookOutcome, SubmitAuthContext,
+    self, ActionInput, EndpointInput, PreHookOutcome, SubmitAuthContext, SubmitRequestContext,
 };
 use rform::services::{api_tokens, events, system_settings};
 use sea_orm::{
@@ -2230,4 +2230,76 @@ async fn unified_public_admin_auth_full_comment_lifecycle_and_revocation() {
     std::env::remove_var("TRUST_PROXY");
     std::env::remove_var("CORS_ALLOW_ORIGINS");
     handle.abort();
+}
+
+#[tokio::test]
+async fn pre_hook_can_read_backend_request_ip_and_user_agent() {
+    let db = setup_db().await;
+    let form_schema = json!({
+        "fields": [
+            { "name": "content", "type": "text", "required": true, "max_length": 200, "public": true },
+            { "name": "ip_copy", "type": "text", "required": false, "max_length": 64, "public": true },
+            { "name": "ua_copy", "type": "text", "required": false, "max_length": 256, "public": true }
+        ]
+    });
+    let form = insert_form(
+        &db,
+        "request-context-test",
+        None,
+        form_schema,
+        FormSettings::default(),
+    )
+    .await;
+    let parsed_schema = schema::parse_schema(&form.schema).unwrap();
+    let settings = FormSettings::from_value(&form.settings);
+    let now = Utc::now();
+    insert_pre_hook(
+        &db,
+        "wh_request_context",
+        Some(&form.id),
+        None,
+        0,
+        now,
+        1000,
+        vec![
+            ActionInput {
+                action_type: "set_field".into(),
+                config: json!({ "field": "ip_copy", "value": "{{request.ip}}" }),
+                enabled: true,
+            },
+            ActionInput {
+                action_type: "set_field".into(),
+                config: json!({ "field": "ua_copy", "value": "{{request.user_agent}}" }),
+                enabled: true,
+            },
+        ],
+    )
+    .await;
+
+    let mut draft = serde_json::Map::new();
+    draft.insert("content".into(), json!("hello"));
+
+    let request = SubmitRequestContext {
+        ip: "203.0.113.9".into(),
+        user_agent: Some("rform-test-agent".into()),
+    };
+    let outcome = webhooks::run_before_submission_create_with_request(
+        &db,
+        &form,
+        &parsed_schema,
+        &settings,
+        draft,
+        &SubmitAuthContext::default(),
+        &request,
+    )
+    .await;
+
+    let final_draft = match outcome {
+        PreHookOutcome::Allow(map) => map,
+        PreHookOutcome::Reject { code, message, .. } => {
+            panic!("expected Allow, got Reject({code}: {message})");
+        }
+    };
+    assert_eq!(final_draft.get("ip_copy"), Some(&json!("203.0.113.9")));
+    assert_eq!(final_draft.get("ua_copy"), Some(&json!("rform-test-agent")));
 }

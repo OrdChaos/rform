@@ -119,8 +119,10 @@ const MAX_TEMPLATE_OUTPUT_BYTES: usize = 32 * 1024;
 const SECRET_ROTATION_GRACE_HOURS: i64 = 24;
 const MAX_EMAIL_RECIPIENTS: usize = 20;
 
-const RESERVED_CONTEXT_KEYS: [&str; 6] = ["event", "form", "vars", "parent", "auth", "draft"];
-const RESERVED_PARENT_ALIAS_KEYS: [&str; 7] = [
+const RESERVED_CONTEXT_KEYS: [&str; 7] = [
+    "event", "form", "vars", "parent", "auth", "draft", "request",
+];
+const RESERVED_PARENT_ALIAS_KEYS: [&str; 8] = [
     "event",
     "form",
     "submission",
@@ -128,6 +130,7 @@ const RESERVED_PARENT_ALIAS_KEYS: [&str; 7] = [
     "parent",
     "auth",
     "draft",
+    "request",
 ];
 const BUILTIN_TRUSTED_PARENT_ALIASES: [&str; 3] = ["parent", "root", "mention"];
 
@@ -230,7 +233,7 @@ fn parse_verified_parent_email_placeholder(raw: &str) -> Option<&str> {
     }
     if matches!(
         alias,
-        "event" | "form" | "submission" | "vars" | "auth" | "draft"
+        "event" | "form" | "submission" | "vars" | "auth" | "draft" | "request"
     ) {
         return None;
     }
@@ -3059,6 +3062,14 @@ pub struct SubmitAuthContext {
     pub token_id: Option<String>,
 }
 
+/// Read-only request metadata exposed to `before_submission_create` pre-hooks as
+/// `request.ip` and `request.user_agent`. Never accepted from the submitted payload.
+#[derive(Debug, Clone, Default)]
+pub struct SubmitRequestContext {
+    pub ip: String,
+    pub user_agent: Option<String>,
+}
+
 /// Result of running the synchronous serial `before_submission_create` pre-hook chain.
 #[derive(Debug, Clone)]
 pub enum PreHookOutcome {
@@ -3135,6 +3146,8 @@ async fn record_pre_hook_run(
 /// Different submissions execute concurrently (no global lock). Any `reject`
 /// immediately stops the chain before INSERT with zero submission/event/outbox
 /// side effects.
+///
+/// Compatibility wrapper for callers that do not have request metadata.
 pub async fn run_before_submission_create(
     db: &DatabaseConnection,
     form: &forms::Model,
@@ -3142,6 +3155,28 @@ pub async fn run_before_submission_create(
     form_settings: &FormSettings,
     initial_draft: Map<String, Value>,
     auth: &SubmitAuthContext,
+) -> PreHookOutcome {
+    let request = SubmitRequestContext::default();
+    run_before_submission_create_with_request(
+        db,
+        form,
+        form_schema,
+        form_settings,
+        initial_draft,
+        auth,
+        &request,
+    )
+    .await
+}
+
+pub async fn run_before_submission_create_with_request(
+    db: &DatabaseConnection,
+    form: &forms::Model,
+    form_schema: &FormSchema,
+    form_settings: &FormSettings,
+    initial_draft: Map<String, Value>,
+    auth: &SubmitAuthContext,
+    request: &SubmitRequestContext,
 ) -> PreHookOutcome {
     let mut scope = Condition::any().add(webhook_endpoints::Column::FormId.eq(&form.id));
     if let Some(gid) = &form.group_id {
@@ -3255,6 +3290,7 @@ pub async fn run_before_submission_create(
                 &actions,
                 &mut working_draft,
                 auth,
+                request,
                 hook_timeout,
             ),
         )
@@ -3407,6 +3443,7 @@ async fn run_pre_hook_actions(
     actions: &[webhook_actions::Model],
     working_draft: &mut Map<String, Value>,
     auth: &SubmitAuthContext,
+    request: &SubmitRequestContext,
     hook_timeout: Duration,
 ) -> PreHookStepOutcome {
     let perms = endpoint_permissions(endpoint);
@@ -3426,6 +3463,13 @@ async fn run_pre_hook_actions(
         json!({
             "is_admin": auth.is_admin,
             "admin_id": auth.admin_id,
+        }),
+    );
+    root.insert(
+        "request".to_string(),
+        json!({
+            "ip": request.ip.clone(),
+            "user_agent": request.user_agent.clone(),
         }),
     );
     root.insert("draft".to_string(), Value::Object(working_draft.clone()));

@@ -940,14 +940,23 @@ async fn submit_inner(
         }
     };
 
+    let request_context = webhooks::SubmitRequestContext {
+        ip: ip.clone(),
+        user_agent: headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.chars().take(512).collect::<String>()),
+    };
+
     // Step 6: Synchronous serial `before_submission_create` pre-hooks.
-    let post_hook_draft = match webhooks::run_before_submission_create(
+    let post_hook_draft = match webhooks::run_before_submission_create_with_request(
         &ctx.db,
         &form,
         &form_schema,
         &settings,
         draft_payload,
         &auth_ctx,
+        &request_context,
     )
     .await
     {
