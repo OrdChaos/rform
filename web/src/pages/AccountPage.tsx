@@ -15,6 +15,24 @@ import type {
 
 type ScopeTargetKind = 'global' | 'form' | 'group';
 
+const ADMIN_SCOPE_OPTIONS: { scope: string; label: string }[] = [
+  { scope: 'admin:forms:read', label: '表单读取' },
+  { scope: 'admin:forms:write', label: '表单写入/建表' },
+  { scope: 'admin:groups:read', label: '表单组读取' },
+  { scope: 'admin:groups:write', label: '表单组写入' },
+  { scope: 'admin:submissions:read', label: '提交读取' },
+  { scope: 'admin:submissions:write', label: '提交管理' },
+  { scope: 'admin:webhooks:read', label: 'Webhook 读取' },
+  { scope: 'admin:webhooks:write', label: 'Webhook 管理' },
+  { scope: 'admin:outbox:read', label: '发件箱读取' },
+  { scope: 'admin:outbox:write', label: '发件箱重试' },
+  { scope: 'admin:audit:read', label: '审计日志读取' },
+  { scope: 'admin:settings:read', label: '安全设置读取' },
+  { scope: 'admin:settings:write', label: '安全设置写入' },
+  { scope: 'admin:tokens:read', label: 'Token 读取' },
+  { scope: 'admin:tokens:write', label: 'Token 管理' },
+];
+
 export function AccountPage() {
   const { session, setSession, logoutAll, notify } = useAuth();
   const navigate = useNavigate();
@@ -55,6 +73,7 @@ export function AccountPage() {
   const hasWriteScope =
     tokenScopes.includes('submissions:admin_submit') ||
     tokenScopes.includes('submissions:admin_fields');
+  const hasAdminScopes = tokenScopes.some((scope) => scope.startsWith('admin:'));
 
   useEffect(() => {
     return () => {
@@ -62,6 +81,10 @@ export function AccountPage() {
       tokensAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (hasAdminScopes && scopeKind !== 'global') setScopeKind('global');
+  }, [hasAdminScopes, scopeKind]);
 
   // Write scopes must always bind to a single form or form group.
   useEffect(() => {
@@ -138,22 +161,27 @@ export function AccountPage() {
 
   const toggleReadScope = (checked: boolean) => {
     setTokenScopes((prev) => {
-      if (checked) return Array.from(new Set([...prev, 'results:read']));
-      return prev.filter((s) => s !== 'results:read' && s !== 'results:admin_fields');
+      const base = prev.filter((s) => !s.startsWith('admin:'));
+      if (checked) return Array.from(new Set([...base, 'results:read']));
+      return base.filter((s) => s !== 'results:read' && s !== 'results:admin_fields');
     });
   };
 
   const toggleReadAdminFieldsScope = (checked: boolean) => {
     setTokenScopes((prev) => {
-      if (checked) return Array.from(new Set([...prev, 'results:read', 'results:admin_fields']));
-      return prev.filter((s) => s !== 'results:admin_fields');
+      const base = prev.filter((s) => !s.startsWith('admin:'));
+      if (checked) {
+        return Array.from(new Set([...base, 'results:read', 'results:admin_fields']));
+      }
+      return base.filter((s) => s !== 'results:admin_fields');
     });
   };
 
   const toggleSubmitScope = (checked: boolean) => {
     setTokenScopes((prev) => {
-      if (checked) return Array.from(new Set([...prev, 'submissions:admin_submit']));
-      return prev.filter(
+      const base = prev.filter((s) => !s.startsWith('admin:'));
+      if (checked) return Array.from(new Set([...base, 'submissions:admin_submit']));
+      return base.filter(
         (s) => s !== 'submissions:admin_submit' && s !== 'submissions:admin_fields'
       );
     });
@@ -161,12 +189,30 @@ export function AccountPage() {
 
   const toggleSubmitAdminFieldsScope = (checked: boolean) => {
     setTokenScopes((prev) => {
+      const base = prev.filter((s) => !s.startsWith('admin:'));
       if (checked) {
         return Array.from(
-          new Set([...prev, 'submissions:admin_submit', 'submissions:admin_fields'])
+          new Set([...base, 'submissions:admin_submit', 'submissions:admin_fields'])
         );
       }
-      return prev.filter((s) => s !== 'submissions:admin_fields');
+      return base.filter((s) => s !== 'submissions:admin_fields');
+    });
+  };
+
+  const toggleAdminScope = (scope: string, checked: boolean) => {
+    setTokenScopes((prev) => {
+      if (!checked) {
+        const isRead = scope.endsWith(':read');
+        return prev.filter((s) => {
+          if (s === scope) return false;
+          if (isRead && s === scope.replace(':read', ':write')) return false;
+          return true;
+        });
+      }
+      const base = prev.filter((s) => !s.startsWith('admin:'));
+      const next = new Set([...base, scope]);
+      if (scope.endsWith(':write')) next.add(scope.replace(':write', ':read'));
+      return Array.from(next);
     });
   };
 
@@ -191,8 +237,8 @@ export function AccountPage() {
         body: {
           name: tokenName,
           scopes: tokenScopes.length > 0 ? tokenScopes : ['results:read'],
-          form_id: scopeKind === 'form' ? selectedFormId : null,
-          group_id: scopeKind === 'group' ? selectedGroupId : null,
+          form_id: !hasAdminScopes && scopeKind === 'form' ? selectedFormId : null,
+          group_id: !hasAdminScopes && scopeKind === 'group' ? selectedGroupId : null,
           expires_days: parsedDays,
           ttl_seconds: parsedTtl,
         },
@@ -451,7 +497,7 @@ export function AccountPage() {
           <div>
             <h2 className="card-title">管理员外部 API 凭证</h2>
             <p className="card-desc">
-              统一管理用于公开结果读取（<code>GET /api/forms/&#123;slug&#125;/results</code>）与管理员身份提交（<code>POST /api/forms/&#123;slug&#125;/submit</code>）的 Bearer Token，含手动签发与外部登录（<code>POST /api/auth/token</code>）签发的凭证。所有外部凭证<strong>均不能</strong>访问 <code>/api/admin/*</code> 管理接口。
+              统一管理公开结果、管理员身份提交及后台管理接口的 Bearer Token。公开 API scope 与管理员权限 scope 不能混用；勾选管理员权限后可直接调用 <code>/api/admin/*</code>，请按最小权限申请。
             </p>
           </div>
         </div>
@@ -538,6 +584,7 @@ export function AccountPage() {
                 <select
                   id="token-scope-kind"
                   className="select"
+                  disabled={hasAdminScopes}
                   value={scopeKind}
                   onChange={(e) => setScopeKind(e.target.value as ScopeTargetKind)}
                 >
@@ -623,6 +670,28 @@ export function AccountPage() {
                     <span>写入 admin_only 字段（<code>submissions:admin_fields</code>）</span>
                   </label>
                 </div>
+              </div>
+              <div className="field field-full">
+                <label>管理员权限（勾选后可直接调用 /api/admin/*，与公开 API 权限二选一）</label>
+                <div className="filter-controls">
+                  {ADMIN_SCOPE_OPTIONS.map((option) => (
+                    <label className="checkbox-row" key={option.scope}>
+                      <input
+                        type="checkbox"
+                        checked={tokenScopes.includes(option.scope)}
+                        onChange={(e) => toggleAdminScope(option.scope, e.target.checked)}
+                      />
+                      <span>
+                        {option.label}（<code>{option.scope}</code>）
+                      </span>
+                    </label>
+                  ))}
+                </div>
+                {hasAdminScopes && (
+                  <span className="field-hint">
+                    管理员权限为全局权限，不能绑定单个表单或表单组；写权限会自动勾选对应读权限。
+                  </span>
+                )}
               </div>
             </div>
 

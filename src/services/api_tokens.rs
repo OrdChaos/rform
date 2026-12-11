@@ -36,14 +36,80 @@ pub const SCOPE_RESULTS_ADMIN_FIELDS: &str = "results:admin_fields";
 pub const SCOPE_SUBMISSIONS_ADMIN_SUBMIT: &str = "submissions:admin_submit";
 pub const SCOPE_SUBMISSIONS_ADMIN_FIELDS: &str = "submissions:admin_fields";
 
-pub const ALL_SCOPES: [&str; 4] = [
+pub const ADMIN_SCOPE_FORMS_READ: &str = "admin:forms:read";
+pub const ADMIN_SCOPE_FORMS_WRITE: &str = "admin:forms:write";
+pub const ADMIN_SCOPE_GROUPS_READ: &str = "admin:groups:read";
+pub const ADMIN_SCOPE_GROUPS_WRITE: &str = "admin:groups:write";
+pub const ADMIN_SCOPE_SUBMISSIONS_READ: &str = "admin:submissions:read";
+pub const ADMIN_SCOPE_SUBMISSIONS_WRITE: &str = "admin:submissions:write";
+pub const ADMIN_SCOPE_WEBHOOKS_READ: &str = "admin:webhooks:read";
+pub const ADMIN_SCOPE_WEBHOOKS_WRITE: &str = "admin:webhooks:write";
+pub const ADMIN_SCOPE_OUTBOX_READ: &str = "admin:outbox:read";
+pub const ADMIN_SCOPE_OUTBOX_WRITE: &str = "admin:outbox:write";
+pub const ADMIN_SCOPE_AUDIT_READ: &str = "admin:audit:read";
+pub const ADMIN_SCOPE_SETTINGS_READ: &str = "admin:settings:read";
+pub const ADMIN_SCOPE_SETTINGS_WRITE: &str = "admin:settings:write";
+pub const ADMIN_SCOPE_TOKENS_READ: &str = "admin:tokens:read";
+pub const ADMIN_SCOPE_TOKENS_WRITE: &str = "admin:tokens:write";
+
+pub const PUBLIC_SCOPES: [&str; 4] = [
     SCOPE_RESULTS_READ,
     SCOPE_RESULTS_ADMIN_FIELDS,
     SCOPE_SUBMISSIONS_ADMIN_SUBMIT,
     SCOPE_SUBMISSIONS_ADMIN_FIELDS,
 ];
 
-pub const PUBLIC_LOGIN_DEFAULT_SCOPES: [&str; 4] = ALL_SCOPES;
+pub const ADMIN_SCOPES: [&str; 15] = [
+    ADMIN_SCOPE_FORMS_READ,
+    ADMIN_SCOPE_FORMS_WRITE,
+    ADMIN_SCOPE_GROUPS_READ,
+    ADMIN_SCOPE_GROUPS_WRITE,
+    ADMIN_SCOPE_SUBMISSIONS_READ,
+    ADMIN_SCOPE_SUBMISSIONS_WRITE,
+    ADMIN_SCOPE_WEBHOOKS_READ,
+    ADMIN_SCOPE_WEBHOOKS_WRITE,
+    ADMIN_SCOPE_OUTBOX_READ,
+    ADMIN_SCOPE_OUTBOX_WRITE,
+    ADMIN_SCOPE_AUDIT_READ,
+    ADMIN_SCOPE_SETTINGS_READ,
+    ADMIN_SCOPE_SETTINGS_WRITE,
+    ADMIN_SCOPE_TOKENS_READ,
+    ADMIN_SCOPE_TOKENS_WRITE,
+];
+
+pub const ALL_SCOPES: [&str; 19] = [
+    SCOPE_RESULTS_READ,
+    SCOPE_RESULTS_ADMIN_FIELDS,
+    SCOPE_SUBMISSIONS_ADMIN_SUBMIT,
+    SCOPE_SUBMISSIONS_ADMIN_FIELDS,
+    ADMIN_SCOPE_FORMS_READ,
+    ADMIN_SCOPE_FORMS_WRITE,
+    ADMIN_SCOPE_GROUPS_READ,
+    ADMIN_SCOPE_GROUPS_WRITE,
+    ADMIN_SCOPE_SUBMISSIONS_READ,
+    ADMIN_SCOPE_SUBMISSIONS_WRITE,
+    ADMIN_SCOPE_WEBHOOKS_READ,
+    ADMIN_SCOPE_WEBHOOKS_WRITE,
+    ADMIN_SCOPE_OUTBOX_READ,
+    ADMIN_SCOPE_OUTBOX_WRITE,
+    ADMIN_SCOPE_AUDIT_READ,
+    ADMIN_SCOPE_SETTINGS_READ,
+    ADMIN_SCOPE_SETTINGS_WRITE,
+    ADMIN_SCOPE_TOKENS_READ,
+    ADMIN_SCOPE_TOKENS_WRITE,
+];
+
+pub const PUBLIC_LOGIN_DEFAULT_SCOPES: [&str; 4] = PUBLIC_SCOPES;
+
+pub const ADMIN_PAIRS: [(&str, &str); 7] = [
+    (ADMIN_SCOPE_FORMS_WRITE, ADMIN_SCOPE_FORMS_READ),
+    (ADMIN_SCOPE_GROUPS_WRITE, ADMIN_SCOPE_GROUPS_READ),
+    (ADMIN_SCOPE_SUBMISSIONS_WRITE, ADMIN_SCOPE_SUBMISSIONS_READ),
+    (ADMIN_SCOPE_WEBHOOKS_WRITE, ADMIN_SCOPE_WEBHOOKS_READ),
+    (ADMIN_SCOPE_OUTBOX_WRITE, ADMIN_SCOPE_OUTBOX_READ),
+    (ADMIN_SCOPE_SETTINGS_WRITE, ADMIN_SCOPE_SETTINGS_READ),
+    (ADMIN_SCOPE_TOKENS_WRITE, ADMIN_SCOPE_TOKENS_READ),
+];
 
 pub const WRITE_MIN_TTL_SECS: i64 = 60;
 pub const WRITE_MAX_TTL_SECS: i64 = 86_400; // 24 hours max for write/login tokens
@@ -103,15 +169,31 @@ pub fn has_scope(token: &admin_api_tokens::Model, scope: &str) -> bool {
     scopes(&token.scopes).iter().any(|s| s == scope)
 }
 
+pub fn is_admin_scope(scope: &str) -> bool {
+    ADMIN_SCOPES.contains(&scope)
+}
+
+pub fn is_admin_write_scope(scope: &str) -> bool {
+    ADMIN_PAIRS.iter().any(|(write, _)| *write == scope)
+}
+
 pub fn is_write_scope(scope: &str) -> bool {
     matches!(
         scope,
         SCOPE_SUBMISSIONS_ADMIN_SUBMIT | SCOPE_SUBMISSIONS_ADMIN_FIELDS
-    )
+    ) || is_admin_write_scope(scope)
 }
 
 pub fn has_any_write_scope(list: &[String]) -> bool {
     list.iter().any(|s| is_write_scope(s))
+}
+
+pub fn has_any_admin_scope(list: &[String]) -> bool {
+    list.iter().any(|s| is_admin_scope(s))
+}
+
+pub fn has_any_public_scope(list: &[String]) -> bool {
+    list.iter().any(|s| PUBLIC_SCOPES.contains(&s.as_str()))
 }
 
 pub fn validate_scopes(requested: &[String]) -> Result<Vec<String>, String> {
@@ -127,6 +209,17 @@ pub fn validate_scopes(requested: &[String]) -> Result<Vec<String>, String> {
     }
     if result.is_empty() {
         result.push(SCOPE_RESULTS_READ.to_string());
+    }
+
+    let admin_scopes = result.iter().filter(|s| is_admin_scope(s)).count();
+    if admin_scopes > 0 && admin_scopes != result.len() {
+        return Err("管理员权限与公开 API 权限不能混在同一把 Token 中".to_string());
+    }
+
+    for (write, read) in ADMIN_PAIRS {
+        if result.iter().any(|s| s == write) && !result.iter().any(|s| s == read) {
+            return Err(format!("{write} 需要同时具备 {read}"));
+        }
     }
     if result.iter().any(|s| s == SCOPE_RESULTS_ADMIN_FIELDS)
         && !result.iter().any(|s| s == SCOPE_RESULTS_READ)
@@ -225,8 +318,14 @@ pub async fn create(
 
     let validated_scopes =
         validate_scopes(input.requested_scopes).map_err(CreateTokenError::Validation)?;
+    let has_admin = has_any_admin_scope(&validated_scopes);
+    if has_admin && origin == ORIGIN_LOGIN {
+        return Err(CreateTokenError::Validation(
+            "管理员权限只能由后台手动签发".to_string(),
+        ));
+    }
     let require_scoped_short_lived =
-        has_any_write_scope(&validated_scopes) || origin == ORIGIN_LOGIN;
+        !has_admin && (has_any_write_scope(&validated_scopes) || origin == ORIGIN_LOGIN);
 
     let form_id = input
         .form_id
@@ -239,6 +338,11 @@ pub async fn create(
         .filter(|v| !v.is_empty())
         .map(ToString::to_string);
 
+    if has_admin && (form_id.is_some() || group_id.is_some()) {
+        return Err(CreateTokenError::Validation(
+            "管理员权限 Token 不能绑定单个表单或表单组".to_string(),
+        ));
+    }
     if form_id.is_some() && group_id.is_some() {
         return Err(CreateTokenError::Validation(
             "凭证不能同时绑定表单和表单组，请二选一".to_string(),
@@ -592,5 +696,40 @@ mod tests {
             Some(Duration::days(30))
         );
         assert!(resolve_expiration(false, ORIGIN_MANUAL, Some(1), Some(60)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod admin_scope_tests {
+    use super::*;
+
+    #[test]
+    fn admin_write_scope_requires_matching_read_scope() {
+        assert!(validate_scopes(&[ADMIN_SCOPE_FORMS_WRITE.to_string()]).is_err());
+        let scopes = validate_scopes(&[
+            ADMIN_SCOPE_FORMS_READ.to_string(),
+            ADMIN_SCOPE_FORMS_WRITE.to_string(),
+        ])
+        .unwrap();
+        assert!(scopes.contains(&ADMIN_SCOPE_FORMS_READ.to_string()));
+        assert!(scopes.contains(&ADMIN_SCOPE_FORMS_WRITE.to_string()));
+    }
+
+    #[test]
+    fn admin_and_public_scopes_cannot_mix() {
+        assert!(validate_scopes(&[
+            ADMIN_SCOPE_FORMS_READ.to_string(),
+            SCOPE_RESULTS_READ.to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn admin_scope_is_recognized_and_is_write() {
+        assert!(is_admin_scope(ADMIN_SCOPE_FORMS_READ));
+        assert!(is_admin_scope(ADMIN_SCOPE_FORMS_WRITE));
+        assert!(is_admin_write_scope(ADMIN_SCOPE_FORMS_WRITE));
+        assert!(!is_admin_write_scope(ADMIN_SCOPE_FORMS_READ));
+        assert!(has_any_admin_scope(&[ADMIN_SCOPE_AUDIT_READ.to_string()]));
     }
 }

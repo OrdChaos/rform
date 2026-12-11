@@ -1609,6 +1609,17 @@ async fn auth_token_inner(
         parsed.scopes
     };
 
+    if requested_scopes
+        .iter()
+        .any(|scope| api_tokens::is_admin_scope(scope))
+    {
+        return Ok(results_json_error(
+            StatusCode::FORBIDDEN,
+            "admin_scope_forbidden",
+            "admin scopes can only be issued from the admin panel",
+        ));
+    }
+
     let (model, raw) = match api_tokens::create(
         &ctx.db,
         api_tokens::CreateTokenInput {

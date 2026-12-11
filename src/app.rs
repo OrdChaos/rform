@@ -91,12 +91,17 @@ impl Hooks for App {
         create_app::<Self, Migrator>(mode, environment, config).await
     }
 
-    async fn after_routes(router: axum::Router, _ctx: &AppContext) -> Result<axum::Router> {
+    async fn after_routes(router: axum::Router, ctx: &AppContext) -> Result<axum::Router> {
         // Loco's secure_headers middleware is static, while Cap needs a fresh
         // CSP nonce for its `srcdoc` instrumentation frame on every admin page
         // response. The base policy is applied here; the admin HTML handler
         // replaces it with a nonce-bearing policy.
-        Ok(router.layer(axum::middleware::from_fn(csp_headers)))
+        Ok(router
+            .layer(axum::middleware::from_fn_with_state(
+                ctx.clone(),
+                controllers::admin::admin_bearer_auth,
+            ))
+            .layer(axum::middleware::from_fn(csp_headers)))
     }
 
     fn routes(_ctx: &AppContext) -> AppRoutes {

@@ -4,8 +4,9 @@ use std::time::Duration as StdDuration;
 
 use ::cookie::SameSite;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Json, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
 use chrono::{Duration, Utc};
@@ -451,6 +452,180 @@ pub(crate) async fn require_mutation_auth(
         return Err(api_error(StatusCode::FORBIDDEN, "CSRF 校验失败"));
     }
     Ok((admin, session))
+}
+
+/// Admin Bearer tokens can access `/api/admin/*` only through explicitly
+/// configured admin scopes. They are converted into a short-lived alias session
+/// for the existing handlers, which keeps cookie-auth and CSRF behavior intact.
+pub async fn admin_bearer_auth(
+    State(ctx): State<AppContext>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(raw_token) = api_tokens::bearer(request.headers()) else {
+        return next.run(request).await;
+    };
+    let path = request.uri().path().to_string();
+    if !path.starts_with("/api/admin") {
+        return next.run(request).await;
+    }
+    if matches!(
+        path.as_str(),
+        "/api/admin/login"
+            | "/api/admin/login-config"
+            | "/api/admin/logout"
+            | "/api/admin/logout-all"
+            | "/api/admin/account/password"
+            | "/api/admin/me"
+    ) {
+        return next.run(request).await;
+    }
+    let Some(required_scope) = required_admin_scope(request.method(), &path) else {
+        return next.run(request).await;
+    };
+
+    let verified = match api_tokens::verify_token(&ctx.db, &raw_token).await {
+        Ok(api_tokens::VerifyOutcome::Valid(verified)) => verified,
+        Ok(api_tokens::VerifyOutcome::Expired) => {
+            return api_error(StatusCode::UNAUTHORIZED, "管理员 Token 已过期");
+        }
+        Ok(api_tokens::VerifyOutcome::ScopeMismatch) => {
+            return api_error(StatusCode::FORBIDDEN, "管理员 Token 权限不足");
+        }
+        Ok(api_tokens::VerifyOutcome::Invalid) => {
+            return api_error(StatusCode::UNAUTHORIZED, "管理员 Token 无效");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "admin bearer token verification failed");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员 Token 校验失败");
+        }
+    };
+    if !api_tokens::has_scope(&verified.token, required_scope) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            format!("管理员 Token 缺少权限: {required_scope}"),
+        );
+    }
+
+    let csrf = match ensure_admin_alias_session(&ctx, &raw_token, &verified.admin.id).await {
+        Ok(csrf) => csrf,
+        Err(e) => {
+            tracing::warn!(error = %e, "create admin alias session failed");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员会话初始化失败");
+        }
+    };
+    let cookie = match HeaderValue::from_str(&format!("{SESSION_COOKIE}={raw_token}")) {
+        Ok(value) => value,
+        Err(_) => return api_error(StatusCode::UNAUTHORIZED, "管理员 Token 无效"),
+    };
+    let csrf_value = match HeaderValue::from_str(&csrf) {
+        Ok(value) => value,
+        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员会话初始化失败"),
+    };
+    request.headers_mut().insert(header::COOKIE, cookie);
+    request
+        .headers_mut()
+        .insert(HeaderName::from_static("x-csrf-token"), csrf_value);
+    next.run(request).await
+}
+
+fn required_admin_scope(method: &Method, path: &str) -> Option<&'static str> {
+    let read = method == Method::GET || method == Method::HEAD;
+    if path.contains("/submissions") {
+        return Some(if read {
+            api_tokens::ADMIN_SCOPE_SUBMISSIONS_READ
+        } else {
+            api_tokens::ADMIN_SCOPE_SUBMISSIONS_WRITE
+        });
+    }
+    if path.starts_with("/api/admin/form-groups") {
+        return Some(if read {
+            api_tokens::ADMIN_SCOPE_GROUPS_READ
+        } else {
+            api_tokens::ADMIN_SCOPE_GROUPS_WRITE
+        });
+    }
+    if path.starts_with("/api/admin/forms") {
+        return Some(if read {
+            api_tokens::ADMIN_SCOPE_FORMS_READ
+        } else {
+            api_tokens::ADMIN_SCOPE_FORMS_WRITE
+        });
+    }
+    if path.starts_with("/api/admin/webhooks")
+        || path.starts_with("/api/admin/webhook-templates")
+        || path.starts_with("/api/admin/webhook-deliveries")
+        || path.starts_with("/api/admin/pre-hook-runs")
+        || path.starts_with("/api/admin/events")
+    {
+        return Some(if read {
+            api_tokens::ADMIN_SCOPE_WEBHOOKS_READ
+        } else {
+            api_tokens::ADMIN_SCOPE_WEBHOOKS_WRITE
+        });
+    }
+    if path.starts_with("/api/admin/outbox") {
+        return Some(if read {
+            api_tokens::ADMIN_SCOPE_OUTBOX_READ
+        } else {
+            api_tokens::ADMIN_SCOPE_OUTBOX_WRITE
+        });
+    }
+    if path.starts_with("/api/admin/audit") {
+        return Some(api_tokens::ADMIN_SCOPE_AUDIT_READ);
+    }
+    if path.starts_with("/api/admin/security-settings") {
+        return Some(if read {
+            api_tokens::ADMIN_SCOPE_SETTINGS_READ
+        } else {
+            api_tokens::ADMIN_SCOPE_SETTINGS_WRITE
+        });
+    }
+    if path.starts_with("/api/admin/tokens") {
+        return Some(if read {
+            api_tokens::ADMIN_SCOPE_TOKENS_READ
+        } else {
+            api_tokens::ADMIN_SCOPE_TOKENS_WRITE
+        });
+    }
+    None
+}
+
+async fn ensure_admin_alias_session(
+    ctx: &AppContext,
+    raw_token: &str,
+    admin_id: &str,
+) -> std::result::Result<String, String> {
+    let now = Utc::now();
+    let token_hash = hash_token(raw_token);
+    if let Some(existing) = sessions::Entity::find()
+        .filter(sessions::Column::TokenHash.eq(&token_hash))
+        .one(&ctx.db)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        if existing.expires_at > now {
+            return Ok(existing.csrf);
+        }
+        sessions::Entity::delete_by_id(existing.id)
+            .exec(&ctx.db)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let csrf = random_hex(32);
+    sessions::Entity::insert(sessions::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        admin_id: Set(admin_id.to_string()),
+        token_hash: Set(token_hash),
+        csrf: Set(csrf.clone()),
+        expires_at: Set(now + Duration::hours(SESSION_HOURS)),
+        created_at: Set(now),
+    })
+    .exec(&ctx.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(csrf)
 }
 
 pub(crate) async fn audit(

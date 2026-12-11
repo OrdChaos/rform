@@ -2303,3 +2303,94 @@ async fn pre_hook_can_read_backend_request_ip_and_user_agent() {
     assert_eq!(final_draft.get("ip_copy"), Some(&json!("203.0.113.9")));
     assert_eq!(final_draft.get("ua_copy"), Some(&json!("rform-test-agent")));
 }
+
+#[tokio::test]
+async fn admin_scope_token_can_access_matching_admin_api() {
+    let (db, base_url, handle) = boot_app_server().await;
+    let admin = insert_admin(&db, "admin-scope@example.com", "super-secret-password-123").await;
+    let client = reqwest::Client::new();
+
+    let (_, read_token) = api_tokens::create(
+        &db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "admin-forms-read",
+            requested_scopes: &[api_tokens::ADMIN_SCOPE_FORMS_READ.to_string()],
+            form_id: None,
+            group_id: None,
+            expires_days: Some(30),
+            ttl_seconds: None,
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
+    )
+    .await
+    .unwrap();
+
+    let ok = client
+        .get(format!("{base_url}/api/admin/forms"))
+        .bearer_auth(&read_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    let (_, write_token) = api_tokens::create(
+        &db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "admin-forms-write",
+            requested_scopes: &[
+                api_tokens::ADMIN_SCOPE_FORMS_READ.to_string(),
+                api_tokens::ADMIN_SCOPE_FORMS_WRITE.to_string(),
+            ],
+            form_id: None,
+            group_id: None,
+            expires_days: Some(30),
+            ttl_seconds: None,
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
+    )
+    .await
+    .unwrap();
+    let created = client
+        .post(format!("{base_url}/api/admin/forms"))
+        .bearer_auth(&write_token)
+        .json(&json!({
+            "name": "Token-created form",
+            "slug": "token-created-form",
+            "fields": [
+                { "name": "nick", "type": "text", "required": true, "public": true, "max_length": 64 }
+            ],
+            "settings": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let (_, audit_token) = api_tokens::create(
+        &db,
+        api_tokens::CreateTokenInput {
+            admin_id: &admin.id,
+            name: "admin-audit-only",
+            requested_scopes: &[api_tokens::ADMIN_SCOPE_AUDIT_READ.to_string()],
+            form_id: None,
+            group_id: None,
+            expires_days: Some(30),
+            ttl_seconds: None,
+            origin: api_tokens::ORIGIN_MANUAL,
+        },
+    )
+    .await
+    .unwrap();
+
+    let denied = client
+        .get(format!("{base_url}/api/admin/forms"))
+        .bearer_auth(&audit_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    handle.abort();
+}
